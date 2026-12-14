@@ -7,6 +7,7 @@
 #include <gl/DrawBuffer.hpp>
 #include <gl/GeometryBuffer.hpp>
 #include <gl/TextureData.hpp>
+#include <rw/types.hpp>
 
 SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
 }
@@ -204,5 +205,68 @@ void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
     for (int i = 1; i + 1 < n; ++i) {
         stats.trianglesDrawn++;
         rasterizer.triangle(st, v0, project(poly[i]), project(poly[i + 1]));
+    }
+}
+
+void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
+                             const TextureData* td) {
+    if (!heights || !tiles || !td || td->pixels.empty()) {
+        return;
+    }
+    soft::Texture texture;
+    texture.texels = td->pixels.data();
+    texture.width = td->getSize().x;
+    texture.height = td->getSize().y;
+    soft::State st;
+    st.texture = &texture;
+    st.depthTest = false;
+    st.depthWrite = false;
+    st.fogR = scene.fogColour.r * 255.f;
+    st.fogG = scene.fogColour.g * 255.f;
+    st.fogB = scene.fogColour.b * 255.f;
+
+    constexpr int edge = WATER_HQ_DATA_SIZE;
+    constexpr float tile = WATER_WORLD_SIZE / edge;
+    constexpr float origin = -WATER_WORLD_SIZE / 2.f;
+    const glm::vec3 campos = glm::vec3(scene.campos);
+    const float fogRange = std::max(scene.fogEnd - scene.fogStart, 1e-3f);
+    const float radius = scene.fogEnd + tile;
+    auto cell = [&](float w) {
+        return std::clamp(int(std::floor((w - origin) / tile)), 0, edge - 1);
+    };
+    const int x0 = cell(campos.x - radius), x1 = cell(campos.x + radius);
+    const int y0 = cell(campos.y - radius), y1 = cell(campos.y + radius);
+
+    auto corner = [&](float x, float y, float z) {
+        ClipVertex v;
+        const glm::vec4 pos(x, y, z, 1.f);
+        v.clip = viewProjection * pos;
+        v.uv = glm::vec2(x, y) * (1.f / 5.f);  // as the GL water shader
+        v.colour = glm::vec4(255.f);
+        const float dist = glm::length(glm::vec3(pos) - campos);
+        v.fog = 1.f - glm::clamp((scene.fogEnd - dist) / fogRange, 0.f, 1.f);
+        return v;
+    };
+
+    for (int x = x0; x <= x1; ++x) {
+        for (int y = y0; y <= y1; ++y) {
+            const uint8_t i = tiles[x * WATER_HQ_DATA_SIZE + y];
+            if (i >= NO_WATER_INDEX) continue;
+            const float ax = origin + x * tile, ay = origin + y * tile;
+            // Nearest point of the tile to the camera, in the plane.
+            const float nx = std::clamp(campos.x, ax, ax + tile);
+            const float ny = std::clamp(campos.y, ay, ay + tile);
+            if (glm::length(glm::vec2(nx - campos.x, ny - campos.y)) > scene.fogEnd) {
+                continue;
+            }
+            const float h = heights[i];
+            const ClipVertex c00 = corner(ax, ay, h);
+            const ClipVertex c10 = corner(ax + tile, ay, h);
+            const ClipVertex c11 = corner(ax + tile, ay + tile, h);
+            const ClipVertex c01 = corner(ax, ay + tile, h);
+            stats.trianglesIn += 2;
+            triangle(st, c00, c10, c11);
+            triangle(st, c00, c11, c01);
+        }
     }
 }

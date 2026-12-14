@@ -224,6 +224,15 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
         glm::vec4{camera.position, 0.f},
         weather.fogStart,
         _camera.frustum.far};
+    // A shorter draw distance (RW_DRAWSCALE) pulls the fog in with it, so
+    // buildings fade out instead of popping out at the edge.
+    {
+        const float scale = ObjectRenderer::drawDistanceFactor() / 1.5f;
+        if (scale < 1.f) {
+            sceneParams.fogStart *= scale;
+            sceneParams.fogEnd *= scale;
+        }
+    }
 
     renderer->setSceneParameters(sceneParams);
 
@@ -251,6 +260,9 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
         softRenderer->beginFrame(sceneParams, weather.skyTopColor,
                                  weather.skyBottomColor);
         RenderList renderList = createObjectRenderList(world);
+        softRenderer->drawWater(
+            world->data->waterHeights, world->data->realWater,
+            world->data->findSlotTexture("particle", "water_old"));
         softRenderer->drawList(renderList);
         if (std::getenv("RW_SOFTSTATS")) {
             static int frame = 0;

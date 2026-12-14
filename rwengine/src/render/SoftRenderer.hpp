@@ -10,6 +10,7 @@
 #include "render/SoftRasterizer.hpp"
 
 class DrawBuffer;
+class TextureData;
 
 /**
  * Draws OpenRW's world render list on the CPU with soft::Rasterizer.
@@ -28,6 +29,12 @@ public:
 
     void draw(const glm::mat4& model, DrawBuffer* dbuff,
               const Renderer::DrawParameters& p);
+
+    /// The sea and the canals, from OpenRW's 128x128 water table: one flat
+    /// quad per tile within fog range, drawn first without depth, as the GL
+    /// water pass does.
+    void drawWater(const float* heights, const uint8_t* tiles,
+                   const TextureData* texture);
 
     void drawList(const Renderer::RenderList& list) {
         for (const auto& ri : list) {
