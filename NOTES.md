@@ -102,13 +102,23 @@ Playtest 2026-12-14 (human, 5 min, new game, on foot and driving through Portlan
 8. 2026-12-14 `0aaa365c`: compact soft meshes (int16 position and UV per mesh, colour, uint16 indices: 14 B a vertex, was 36 + 2 x 4 B an index). 5.8 -> 2.5 MB. PSNR 38-49 dB.
 
 9. 2026-12-14: `RW_NO_GL` build (`host/build.sh nogl`, `build/host-nogl`): generated GL stubs (rwcore/gl/gen_gl_stub.py), no OpenGL linked, soft renderer always on, frame to the window through an SDL surface. Same Staunton frames. Test location, RW_TEXHALF=1, RW_DRAWSCALE=0.4: peak 45.1 MB = 18.6 host only + 24.4 engine. Engine: textures 4.0, COL 3.9, models 3.8, InstanceObjects 3.75, other 2.3, IFP 1.8, Bullet 1.2, IMG dir 1.1, IDE 0.9, render list 0.6, 400x240 raster 0.55, GXT 0.4. Next cuts: stream COL, compact InstanceObject.
+10. 2026-12-15 `11c7ccfd`: `RW_SOFT_AUDIO` (on in `host/build.sh nogl`): no OpenAL, no FFmpeg. A mixer with one voice per SoundBuffer; decoders stream from the file (PCM and IMA ADPCM WAV, MP3 with minimp3). The Steam audio is IMA ADPCM WAV (radio, mission clips, City.wav), MP3 (cutscenes) and PCM in sfx.RAW, so the badge can play it from the card as it is: no re-encode. Against FFmpeg: IMA 67-72 dB PSNR, MP3 bit-exact but the last frame (26 ms) is lost. New game, 45 s: the BET cutscene MP3 then City.wav play (`RW_AUDIODUMP` copy: scratchpad audiotest/newgame-soft-mix.wav), 67 clipped samples. Heap: SoundManager 204 MB -> 0.42 MB. New game peak 49.2 MB with about 19 MB host only; ScriptMachine 4.4 and cutscene animations raise it over the test location.
 Test location (`-t`, RW_DRAWSCALE=0.4, 60 s) after build 4: heap peak 49.3 MB. Of that, host only: GL shaders, window and other GL about 9 MB, OpenAL 3.4 MB. The 8.3 MB under loadTextureArchive is Mesa's CPU copy, allocated from inside TextureLoader (libgallium frames). Model geometry 5.4 MB (4.1 MB CPU arrays). Estimate for the badge, with 8-bit paletted textures and no GL: about 20 to 22 MB of heap. Not yet measured as such: that needs the software renderer.
 
 Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 of it btDefaultCollisionConfiguration pools), animations (loadIFP) 4.4, all COL data 3.9, 8689 InstanceObjects 3.75, OpenAL 3.4, models 2.6.
 
+## Questions for the human
+
+(none open; the work goes on without an answer)
+
 ## Badge protocol
 
 (not yet: no badge work so far)
+
+- Broker: the Tanmatsu skills session. Claim with badge_claim, install with
+  appfs_install, release after.
+- badge_look needs no claim. The room is dark: pass exposure 140 and time
+  the picture from app_start (broker, 2026-12-14 23:54).
 
 ## Builds
 
@@ -128,3 +138,5 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 - On the host a big cache hides what a smaller texture format gains: 8-bit textures and half size changed the host frame time by under 2%. Judge them by bytes, and time them on the badge. Source: softbench runs, 2026-12-14. Badge: no. Belongs: diagnostics.md.
 - A software renderer behind a GL engine wants the GL engine's sort reversed: OpenRW draws opaque far to near (fine with a GPU's early depth), soft wants near to far so the depth test skips the texel read. Source: GameRenderer.cpp soft branch (e9d8ed95). Badge: no. Belongs: symptoms/6-slow.md.
 - Mesa's own heap is only about 3 MB of a GL game's peak. RSS (250 MB here) overstates the engine; use heaptrack's peak with the driver frames filtered out. Badge: no. Belongs: storage-memory.md.
+- GTA 3 PC audio is IMA ADPCM WAV and MP3: a 4-bit ADPCM decoder (60 lines) and minimp3 replace FFmpeg, and the files stream from the card as shipped. OpenRW decoded a whole radio WAV into RAM (204 MB). Source: rwengine/src/audio/SoftAudio.cpp (11c7ccfd). Badge: no. Belongs: audio.md.
+- Check a new decoder against FFmpeg on the real data, offset-searched PSNR, before anyone listens: tools/... in the scratchpad took a minute and showed MP3 bit-exact and IMA at 67-72 dB. Source: NOTES build 10. Badge: no. Belongs: diagnostics.md.

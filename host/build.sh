@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build OpenRW for the host (Linux), with Bullet and glm from source.
 # Usage: host/build.sh            (configure if needed, then build)
-#        host/build.sh nogl       (build/host-nogl: RW_NO_GL, no OpenGL at all)
+#        host/build.sh nogl       (build/host-nogl: RW_NO_GL + RW_SOFT_AUDIO, no OpenGL, OpenAL or FFmpeg)
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEPS="$ROOT/build/host-deps"
@@ -27,10 +27,11 @@ B="$ROOT/build/host"
 EXTRA=""
 if [ "${1:-}" = nogl ]; then
     B="$ROOT/build/host-nogl"
-    EXTRA="-DRW_NO_GL=ON"
+    EXTRA="-DRW_NO_GL=ON -DRW_SOFT_AUDIO=ON"
 fi
-if [ ! -f "$B/build.ninja" ]; then
+# Configure every time, so a new option in EXTRA reaches an old build folder.
+if true; then
     cmake -S "$ROOT/engine/openrw" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-        -DCMAKE_PREFIX_PATH="$DEPS" -DBULLET_ROOT="$DEPS" -DBUILD_VIEWER=OFF -DBUILD_TESTS=OFF $EXTRA
+        -DCMAKE_PREFIX_PATH="$DEPS" -DBULLET_ROOT="$DEPS" -DBUILD_VIEWER=OFF -DBUILD_TESTS=OFF $EXTRA >/dev/null
 fi
 ninja -C "$B"
