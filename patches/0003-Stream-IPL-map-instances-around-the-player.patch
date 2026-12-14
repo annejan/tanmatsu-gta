@@ -1,7 +1,7 @@
 From a7c12eabcd74aa8dc11e32b4c082564d4e50ede6 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 13:13:08 +0100
-Subject: [PATCH 03/15] Stream IPL map instances around the player
+Subject: [PATCH 03/16] Stream IPL map instances around the player
 
 Map instances no longer load their model at new game. A Streamer brings
 an instance in (model, atomic, collision body) when the player or camera
