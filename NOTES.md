@@ -9,6 +9,8 @@
 
 ## Decisions
 
+- 2026-12-14: stay on OpenRW (human's choice). ngagesdk/gta3 (dca3, re3-based) runs the whole game on an N-Gage at 12-20 fps in a 6.2 MB heap, but its game code is re3 (no licence file, Take-Two lawsuit), so it cannot be published. Take no code from it or from re3/dca3; its docs only as a hint of what fits (traffic caps, small baked textures, island-only buildings, a collision cache).
+
 - Engine for GTA 3: OpenRW, commit 5c5f266b (2025-06-18).
 - Host build: `host/build.sh` builds Bullet 3.25 and glm 1.0.1 from source into `build/host-deps` (the system has no `libbullet-devel` or `glm-devel`), then OpenRW into `build/host`. `host/run.sh [-n|-t|-b benchmarks/staunton.txt]` runs it against the Steam data.
 - Engine: `engine/openrw` is a submodule at upstream 5c5f266b, with our changes on its local branch `tanmatsu`. That branch is not pushed anywhere; `patches/` holds the same commits (`git format-patch 5c5f266b..tanmatsu`) and is the durable copy. Refresh it after every engine commit.
