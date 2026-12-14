@@ -12,6 +12,24 @@
 SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
 }
 
+namespace {
+bool softTexture(const TextureData* td, soft::Texture& out) {
+    if (!td || td->cpu.empty()) {
+        return false;
+    }
+    const auto& c = td->cpu;
+    out.width = c.width;
+    out.height = c.height;
+    if (!c.indices.empty()) {
+        out.indices = c.indices.data();
+        out.palette = c.palette.data();
+    } else {
+        out.texels = c.pixels.data();
+    }
+    return true;
+}
+}  // namespace
+
 void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
                               const glm::vec3& skyTop,
                               const glm::vec3& skyBottom) {
@@ -66,13 +84,8 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
 
     soft::Texture texture;
     soft::State st;
-    if (auto td = TextureData::lookup(p.textures[0])) {
-        if (!td->pixels.empty()) {
-            texture.texels = td->pixels.data();
-            texture.width = td->getSize().x;
-            texture.height = td->getSize().y;
-            st.texture = &texture;
-        }
+    if (softTexture(TextureData::lookup(p.textures[0]), texture)) {
+        st.texture = &texture;
     }
     switch (p.blendMode) {
         case BlendMode::BLEND_ALPHA:
@@ -210,13 +223,10 @@ void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
 
 void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
                              const TextureData* td) {
-    if (!heights || !tiles || !td || td->pixels.empty()) {
+    soft::Texture texture;
+    if (!heights || !tiles || !softTexture(td, texture)) {
         return;
     }
-    soft::Texture texture;
-    texture.texels = td->pixels.data();
-    texture.width = td->getSize().x;
-    texture.height = td->getSize().y;
     soft::State st;
     st.texture = &texture;
     st.depthTest = false;

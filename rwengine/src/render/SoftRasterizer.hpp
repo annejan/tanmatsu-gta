@@ -17,9 +17,14 @@
 namespace soft {
 
 struct Texture {
-    const uint32_t* texels = nullptr;  ///< R G B A bytes, row 0 first
+    const uint32_t* texels = nullptr;   ///< R G B A bytes, row 0 first
+    const uint8_t* indices = nullptr;   ///< or: 8-bit indices, row 0 first
+    const uint32_t* palette = nullptr;  ///< R G B A bytes, for indices
     int width = 0;
     int height = 0;
+    uint32_t at(size_t i) const {
+        return indices ? palette[indices[i]] : texels[i];
+    }
 };
 
 enum class Blend { None, Alpha, Additive };
@@ -79,6 +84,10 @@ public:
     }
 
 private:
+    template <bool Paletted>
+    void span(const State& st, const float* f, const float* dfdx, int x,
+              int xEnd, uint16_t* crow, float* zrow);
+
     int w, h;
     std::vector<uint16_t> fb;
     std::vector<float> zb;

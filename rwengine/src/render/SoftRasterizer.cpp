@@ -65,6 +65,112 @@ void Rasterizer::clearRows(const uint16_t* rowColours) {
     std::fill(zb.begin(), zb.end(), 0.f);
 }
 
+// One row of a textured triangle with power-of-two texture sides. The
+// texture coordinates are exact (u/w divided by 1/w) every kSpan pixels and
+// linear in between; colour, alpha and fog step in 16.16 fixed point. The
+// depth test comes first, so a hidden pixel costs no texel read.
+template <bool Paletted>
+void Rasterizer::span(const State& st, const float* f, const float* dfdx,
+                      int x, int xEnd, uint16_t* crow, float* zrow) {
+    constexpr int kSpan = 16;
+    const Texture& tex = *st.texture;
+    const uint32_t* texels = tex.texels;
+    const uint8_t* indices = tex.indices;
+    const uint32_t* palette = tex.palette;
+    const int shiftW = __builtin_ctz(unsigned(tex.width));
+    const uint32_t maskU = uint32_t(tex.width - 1);
+    const uint32_t maskV = uint32_t(tex.height - 1);
+    const float tw = float(tex.width), th = float(tex.height);
+
+    auto fix = [](float v) { return int32_t(v * 65536.f); };
+    int32_t r = fix(f[3]), g = fix(f[4]), b = fix(f[5]), a = fix(f[6]);
+    const int32_t dr = fix(dfdx[3]), dg = fix(dfdx[4]), db = fix(dfdx[5]),
+                  da = fix(dfdx[6]);
+    // Fog as 0..256 in 16.16, clamped per pixel.
+    int32_t fog = fix(f[7] * 256.f);
+    const int32_t dfog = fix(dfdx[7] * 256.f);
+    const int fogR = clampByte(st.fogR), fogG = clampByte(st.fogG),
+              fogB = clampByte(st.fogB);
+
+    float z = f[0];
+    const float dz = dfdx[0];
+    float uw = f[1], vw = f[2];
+    const float duw = dfdx[1], dvw = dfdx[2];
+
+    // Texture position at the start of the first run.
+    float rw = 1.f / z;
+    float u0 = uw * rw * tw, v0 = vw * rw * th;
+
+    while (x < xEnd) {
+        const int n = std::min(kSpan, xEnd - x);
+        const float zEnd = z + dz * float(n);
+        const float rwEnd = 1.f / zEnd;
+        const float u1 = (uw + duw * float(n)) * rwEnd * tw;
+        const float v1 = (vw + dvw * float(n)) * rwEnd * th;
+        // Keep the 16.16 values small: drop whole texture repeats.
+        const float bu = std::floor(u0 / tw) * tw, bv = std::floor(v0 / th) * th;
+        uint32_t u = uint32_t(fix(u0 - bu)), v = uint32_t(fix(v0 - bv));
+        const uint32_t du = uint32_t(fix((u1 - u0) / float(n)));
+        const uint32_t dv = uint32_t(fix((v1 - v0) / float(n)));
+
+        for (int i = 0; i < n; ++i, ++x) {
+            if (!st.depthTest || z > zrow[x]) {
+                const uint32_t i =
+                    (((v >> 16) & maskV) << shiftW) | ((u >> 16) & maskU);
+                const uint32_t t = Paletted ? palette[indices[i]] : texels[i];
+                const int ta = int(t >> 24);
+                const int va = std::clamp(a >> 16, 0, 255);
+                if (va * ta > 255 * 1) {  // the shader discards alpha <= 1/255
+                    int cr = (std::clamp(r >> 16, 0, 511) * int(t & 0xFF) * 257) >> 16;
+                    int cg = (std::clamp(g >> 16, 0, 511) * int((t >> 8) & 0xFF) * 257) >> 16;
+                    int cb = (std::clamp(b >> 16, 0, 511) * int((t >> 16) & 0xFF) * 257) >> 16;
+                    cr = std::min(cr, 255);
+                    cg = std::min(cg, 255);
+                    cb = std::min(cb, 255);
+                    const int fg = std::clamp(fog >> 16, 0, 256);
+                    cr += ((fogR - cr) * fg) >> 8;
+                    cg += ((fogG - cg) * fg) >> 8;
+                    cb += ((fogB - cb) * fg) >> 8;
+                    if (st.blend != Blend::None) {
+                        const uint16_t d = crow[x];
+                        const int dr8 = ((d >> 11) & 0x1F) * 255 / 31;
+                        const int dg8 = ((d >> 5) & 0x3F) * 255 / 63;
+                        const int db8 = (d & 0x1F) * 255 / 31;
+                        if (st.blend == Blend::Alpha) {
+                            const int sa = (va * ta * 257) >> 16;
+                            cr = (cr * sa + dr8 * (255 - sa)) / 255;
+                            cg = (cg * sa + dg8 * (255 - sa)) / 255;
+                            cb = (cb * sa + db8 * (255 - sa)) / 255;
+                        } else {
+                            cr = std::min(255, cr + dr8);
+                            cg = std::min(255, cg + dg8);
+                            cb = std::min(255, cb + db8);
+                        }
+                    }
+                    crow[x] = pack565(cr, cg, cb);
+                    if (st.depthWrite) {
+                        zrow[x] = z;
+                    }
+                    stats.pixels++;
+                }
+            }
+            z += dz;
+            u += du;
+            v += dv;
+            r += dr;
+            g += dg;
+            b += db;
+            a += da;
+            fog += dfog;
+        }
+        uw += duw * float(n);
+        vw += dvw * float(n);
+        z = zEnd;  // no drift across runs
+        u0 = u1;
+        v0 = v1;
+    }
+}
+
 void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
                           const Vertex& v2) {
     const float area =
@@ -101,9 +207,12 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
     const int yEnd = std::min(h, int(std::ceil(c->y - 0.5f)));
 
     const Texture* tex = st.texture;
-    const bool textured = tex && tex->texels && tex->width > 0 && tex->height > 0;
+    const bool textured = tex && (tex->texels || (tex->indices && tex->palette)) &&
+                          tex->width > 0 && tex->height > 0;
     const float tw = textured ? float(tex->width) : 0.f;
     const float th = textured ? float(tex->height) : 0.f;
+    const bool fast = textured && (tex->width & (tex->width - 1)) == 0 &&
+                      (tex->height & (tex->height - 1)) == 0;
 
     for (int y = yStart; y < yEnd; ++y) {
         const float py = float(y) + 0.5f;
@@ -126,6 +235,14 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
 
         uint16_t* crow = fb.data() + size_t(y) * w;
         float* zrow = zb.data() + size_t(y) * w;
+        if (fast) {
+            if (tex->indices) {
+                span<true>(st, f, dfdx, xStart, xEnd, crow, zrow);
+            } else {
+                span<false>(st, f, dfdx, xStart, xEnd, crow, zrow);
+            }
+            continue;
+        }
         for (int x = xStart; x < xEnd; ++x) {
             const float invW = f[0];
             if (!st.depthTest || invW > zrow[x]) {
@@ -134,7 +251,7 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
                     const float wv = 1.f / invW;
                     const int tx = wrap(int(std::floor(f[1] * wv * tw)), tex->width);
                     const int ty = wrap(int(std::floor(f[2] * wv * th)), tex->height);
-                    const uint32_t t = tex->texels[size_t(ty) * tex->width + tx];
+                    const uint32_t t = tex->at(size_t(ty) * tex->width + tx);
                     r *= float(t & 0xFF) * (1.f / 255.f);
                     g *= float((t >> 8) & 0xFF) * (1.f / 255.f);
                     bl *= float((t >> 16) & 0xFF) * (1.f / 255.f);

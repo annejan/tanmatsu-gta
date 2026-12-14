@@ -3,6 +3,7 @@
 #include "render/GameRenderer.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <cmath>
 #include <string>
@@ -259,17 +260,30 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
     if (softRenderer) {
         softRenderer->beginFrame(sceneParams, weather.skyTopColor,
                                  weather.skyBottomColor);
+        const auto t0 = std::chrono::steady_clock::now();
         RenderList renderList = createObjectRenderList(world);
+        // GL draws opaque far to near. Near to far lets the depth test
+        // reject hidden pixels before their texel is read.
+        std::sort(renderList.begin(), renderList.end(),
+                  [](const Renderer::RenderInstruction& a,
+                     const Renderer::RenderInstruction& b) {
+                      const bool ao = a.drawInfo.blendMode == BlendMode::BLEND_NONE;
+                      const bool bo = b.drawInfo.blendMode == BlendMode::BLEND_NONE;
+                      if (ao != bo) return ao;
+                      return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
+                  });
         softRenderer->drawWater(
             world->data->waterHeights, world->data->realWater,
             world->data->findSlotTexture("particle", "water_old"));
         softRenderer->drawList(renderList);
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - t0).count();
         if (std::getenv("RW_SOFTSTATS")) {
             static int frame = 0;
             if (++frame % 60 == 0) {
                 const auto& st = softRenderer->stats;
-                std::fprintf(stderr, "SOFT list %zu draws %llu tris in %llu drawn %llu pixels %llu\n",
-                             renderList.size(), (unsigned long long)st.draws,
+                std::fprintf(stderr, "SOFT us %lld list %zu draws %llu tris in %llu drawn %llu pixels %llu\n",
+                             static_cast<long long>(us), renderList.size(), static_cast<unsigned long long>(st.draws),
                              (unsigned long long)st.trianglesIn,
                              (unsigned long long)st.trianglesDrawn,
                              (unsigned long long)softRenderer->raster().stats.pixels);

@@ -50,9 +50,31 @@ public:
         return std::make_unique<TextureData>(name, size, transparent);
     }
 
-    /// CPU copy of the texels, R G B A bytes per texel (the software
-    /// renderer's input). Empty for textures made without one.
-    std::vector<uint32_t> pixels;
+    /// CPU copy of the texels for the software renderer: 8-bit indices
+    /// into a 256-entry palette when the source is paletted, else R G B A
+    /// bytes per texel. May be smaller than getSize() (RW_TEXHALF). Empty
+    /// for textures made without one.
+    struct CpuTexels {
+        int width = 0;
+        int height = 0;
+        std::vector<uint8_t> indices;
+        std::vector<uint32_t> palette;  ///< R G B A bytes, up to the highest index used
+        std::vector<uint32_t> pixels;   ///< R G B A bytes, when not paletted
+        bool empty() const {
+            return indices.empty() && pixels.empty();
+        }
+    };
+    CpuTexels cpu;
+
+    /// Bytes held by the CPU texel copies of all live textures.
+    static std::size_t cpuBytesTotal() {
+        std::size_t n = 0;
+        for (const auto& kv : registry()) {
+            const auto& c = kv.second->cpu;
+            n += c.indices.size() + (c.palette.size() + c.pixels.size()) * 4;
+        }
+        return n;
+    }
 
     /// The TextureData that owns a GL texture name, or null.
     static TextureData* lookup(GLuint name) {

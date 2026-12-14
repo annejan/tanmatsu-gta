@@ -490,7 +490,28 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
                              std::to_string(s.slotsLoaded) + " pending " +
                              std::to_string(s.pendingLoads) + " loads " +
                              std::to_string(s.modelLoadsTotal) + " unloads " +
-                             std::to_string(s.modelUnloadsTotal));
+                             std::to_string(s.modelUnloadsTotal) +
+                             " texels " +
+                             std::to_string(TextureData::cpuBytesTotal() >> 10) +
+                             "K vertices " +
+                             std::to_string(GeometryBuffer::cpuBytesTotal() >> 10) +
+                             "K");
+                if (std::getenv("RW_SLOTDUMP")) {
+                    std::vector<std::pair<std::size_t, std::string>> v;
+                    for (const auto& kv : data.textureSlots) {
+                        std::size_t n = 0, pal = 0, rgba = 0;
+                        for (const auto& t : kv.second) {
+                            const auto& c = t.second->cpu;
+                            n += c.indices.size() + (c.palette.size() + c.pixels.size()) * 4;
+                            pal += c.palette.size() * 4; rgba += c.pixels.size() * 4;
+                        }
+                        v.emplace_back(n, kv.first + " (" + std::to_string(kv.second.size()) + " tex, pal " + std::to_string(pal >> 10) + "K rgba " + std::to_string(rgba >> 10) + "K)");
+                    }
+                    std::sort(v.rbegin(), v.rend());
+                    for (std::size_t i = 0; i < v.size() && i < 20; ++i)
+                        std::fprintf(stderr, "SLOT %6zuK %s\n", v[i].first >> 10, v[i].second.c_str());
+                    std::fprintf(stderr, "SLOTS %zu\n", v.size());
+                }
             }
         }
 

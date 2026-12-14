@@ -55,6 +55,12 @@ public:
 
     ~GeometryBuffer();
 
+    /// Bytes held by all CPU vertex copies (for the memory log).
+    static std::size_t& cpuBytesTotal() {
+        static std::size_t n = 0;
+        return n;
+    }
+
     GLuint getVBOName() const {
         return vbo;
     }
