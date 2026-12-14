@@ -14,6 +14,7 @@
 #include <render/TextRenderer.hpp>
 #include <render/ViewCamera.hpp>
 #include <render/WaterRenderer.hpp>
+#include <render/SoftRenderer.hpp>
 
 class Logger;
 class GameData;
@@ -116,6 +117,12 @@ public:
     void setupRender();
     void renderPostProcess();
 
+    /// The CPU renderer for the world (RW_SOFT=1: 400x240, RW_SOFT=2:
+    /// 800x480), or null for GL.
+    std::unique_ptr<SoftRenderer> softRenderer;
+    /// Scale the software frame onto the current GL framebuffer.
+    void presentSoft();
+
     Renderer& getRenderer() {
         return *renderer;
     }
@@ -154,6 +161,7 @@ public:
     }
 
 private:
+    GLuint softTexture = 0;
     /// Hard-coded models to use for each of the special models
     ClumpPtr specialmodels_[SpecialModel::SpecialModelCount];
     ClumpPtr getSpecialModel(SpecialModel usage) const {

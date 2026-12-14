@@ -267,6 +267,11 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
         glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, sg.start * sizeof(uint32_t),
                         sizeof(uint32_t) * sg.numIndices, sg.indices.data());
     }
+    geom->dbuff.indices.assign(icount, 0u);
+    for (auto &sg : geom->subgeom) {
+        std::copy(sg.indices.begin(), sg.indices.end(),
+                  geom->dbuff.indices.begin() + sg.start);
+    }
 
     return geom;
 }

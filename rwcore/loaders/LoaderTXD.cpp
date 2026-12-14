@@ -80,6 +80,7 @@ static std::unique_ptr<TextureData> createTexture(
     }
 
     GLuint textureName = 0;
+    std::vector<uint32_t> cpuPixels;
 
     if (isPal8) {
         std::vector<uint32_t> fullColor(texNative.width * texNative.height);
@@ -91,6 +92,7 @@ static std::unique_ptr<TextureData> createTexture(
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texNative.width,
                      texNative.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      fullColor.data());
+        cpuPixels = std::move(fullColor);
     } else if (isFulc) {
         auto coldata = rootSection.raw() + sizeof(RW::BSTextureNative);
         coldata += sizeof(uint32_t);
@@ -119,6 +121,27 @@ static std::unique_ptr<TextureData> createTexture(
         glBindTexture(GL_TEXTURE_2D, textureName);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texNative.width,
                      texNative.height, 0, format, type, coldata);
+
+        // The same texels as GL gets, as R G B A bytes.
+        const size_t n = size_t(texNative.width) * texNative.height;
+        cpuPixels.resize(n);
+        const auto* src = reinterpret_cast<const uint8_t*>(coldata);
+        if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
+            for (size_t i = 0; i < n; ++i) {
+                const uint16_t p = uint16_t(src[i * 2] | (src[i * 2 + 1] << 8));
+                const uint32_t r = (p & 0x1F) * 255 / 31;
+                const uint32_t g = ((p >> 5) & 0x1F) * 255 / 31;
+                const uint32_t b = ((p >> 10) & 0x1F) * 255 / 31;
+                const uint32_t a = (p & 0x8000) ? 255 : 0;
+                cpuPixels[i] = r | (g << 8) | (b << 16) | (a << 24);
+            }
+        } else {  // BGRA bytes
+            for (size_t i = 0; i < n; ++i) {
+                const uint8_t* p = src + i * 4;
+                cpuPixels[i] = uint32_t(p[2]) | (uint32_t(p[1]) << 8) |
+                               (uint32_t(p[0]) << 16) | (uint32_t(p[3]) << 24);
+            }
+        }
     } else {
         return getErrorTexture();
     }
@@ -169,8 +192,10 @@ static std::unique_ptr<TextureData> createTexture(
 
     glGenerateMipmap(GL_TEXTURE_2D);
 
-    return TextureData::create(textureName, {texNative.width, texNative.height},
-                               transparent);
+    auto texture = TextureData::create(
+        textureName, {texNative.width, texNative.height}, transparent);
+    texture->pixels = std::move(cpuPixels);
+    return texture;
 }
 
 bool TextureLoader::loadFromMemory(const FileContentsInfo& file,

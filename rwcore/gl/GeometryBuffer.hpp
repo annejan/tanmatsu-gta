@@ -3,6 +3,7 @@
 
 #include <gl/gl_core_3_3.h>
 
+#include <cstdint>
 #include <vector>
 
 /**
@@ -41,6 +42,9 @@ class GeometryBuffer {
     GLsizei num = 0;
 
     AttributeList attributes{};
+    /// CPU copy of the vertices, for the software renderer.
+    std::vector<uint8_t> cpuData{};
+    std::size_t cpuStride = 0;
 
 public:
     GeometryBuffer() = default;
@@ -76,6 +80,13 @@ public:
      * Uploads raw memory into the buffer.
      */
     void uploadVertices(GLsizei num, GLsizeiptr size, const GLvoid* mem);
+
+    const uint8_t* getCpuData() const {
+        return cpuData.data();
+    }
+    std::size_t getCpuStride() const {
+        return cpuStride;
+    }
 
     const AttributeList& getDataAttributes() const {
         return attributes;

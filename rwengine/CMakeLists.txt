@@ -124,6 +124,10 @@ set(RWENGINE_SOURCES
     src/render/MapRenderer.hpp
     src/render/ObjectRenderer.cpp
     src/render/ObjectRenderer.hpp
+    src/render/SoftRasterizer.cpp
+    src/render/SoftRasterizer.hpp
+    src/render/SoftRenderer.cpp
+    src/render/SoftRenderer.hpp
     src/render/OpenGLRenderer.cpp
     src/render/OpenGLRenderer.hpp
     src/render/TextRenderer.cpp

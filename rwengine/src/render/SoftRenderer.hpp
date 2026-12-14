@@ -1,0 +1,73 @@
+#ifndef _RWENGINE_SOFTRENDERER_HPP_
+#define _RWENGINE_SOFTRENDERER_HPP_
+
+#include <cstdint>
+#include <vector>
+
+#include <glm/glm.hpp>
+
+#include "render/OpenGLRenderer.hpp"
+#include "render/SoftRasterizer.hpp"
+
+class DrawBuffer;
+
+/**
+ * Draws OpenRW's world render list on the CPU with soft::Rasterizer.
+ *
+ * It reads the CPU copies that rwcore keeps of vertices (GeometryBuffer),
+ * indices (DrawBuffer) and texels (TextureData), and lights each vertex
+ * like OpenRW's world shader: (vertex colour + ambient * ambient factor)
+ * * material colour, with linear fog by distance from the camera.
+ */
+class SoftRenderer {
+public:
+    SoftRenderer(int width, int height);
+
+    void beginFrame(const Renderer::SceneUniformData& scene,
+                    const glm::vec3& skyTop, const glm::vec3& skyBottom);
+
+    void draw(const glm::mat4& model, DrawBuffer* dbuff,
+              const Renderer::DrawParameters& p);
+
+    void drawList(const Renderer::RenderList& list) {
+        for (const auto& ri : list) {
+            draw(ri.model, ri.dbuff, ri.drawInfo);
+        }
+    }
+
+    soft::Rasterizer& raster() {
+        return rasterizer;
+    }
+
+    struct Stats {
+        uint64_t draws = 0;
+        uint64_t trianglesIn = 0;    ///< before culling and clipping
+        uint64_t trianglesDrawn = 0; ///< handed to the rasterizer
+        uint64_t pixels = 0;
+    };
+    /// Counts for the last frame (reset by beginFrame).
+    Stats stats;
+
+private:
+    struct ClipVertex {
+        glm::vec4 clip;
+        glm::vec2 uv;
+        glm::vec4 colour;  ///< 0..255
+        float fog;
+    };
+
+    void triangle(const soft::State& st, const ClipVertex& a,
+                  const ClipVertex& b, const ClipVertex& c);
+    soft::Vertex project(const ClipVertex& v) const;
+
+    soft::Rasterizer rasterizer;
+    Renderer::SceneUniformData scene{};
+    glm::mat4 viewProjection{1.f};
+
+    std::vector<uint16_t> skyRows;
+    std::vector<ClipVertex> cache;
+    std::vector<uint32_t> cacheStamp;
+    uint32_t stamp = 0;
+};
+
+#endif

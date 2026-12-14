@@ -15,6 +15,7 @@ DrawBuffer::~DrawBuffer() {
 }
 
 void DrawBuffer::addGeometry(GeometryBuffer* gbuff) {
+    geometry = gbuff;
     if (vao == 0) {
         glGenVertexArrays(1, &vao);
     }

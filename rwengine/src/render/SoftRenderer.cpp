@@ -1,0 +1,208 @@
+#include "render/SoftRenderer.hpp"
+
+#include <algorithm>
+#include <cstring>
+
+#include <data/Clump.hpp>
+#include <gl/DrawBuffer.hpp>
+#include <gl/GeometryBuffer.hpp>
+#include <gl/TextureData.hpp>
+
+SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
+}
+
+void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
+                              const glm::vec3& skyTop,
+                              const glm::vec3& skyBottom) {
+    scene = sceneData;
+    viewProjection = scene.projection * scene.view;
+    stats = {};
+    rasterizer.stats = {};
+    // The sky like OpenRW's sky dome shader: mix(bottom, top, clamp(z)),
+    // with z the height of the view ray through the middle of each row.
+    const glm::mat4 rotationOnly = scene.projection * glm::mat4(glm::mat3(scene.view));
+    const glm::mat4 inverse = glm::inverse(rotationOnly);
+    const int h = rasterizer.height();
+    skyRows.resize(size_t(h));
+    for (int y = 0; y < h; ++y) {
+        const float ndcY = 1.f - 2.f * (float(y) + 0.5f) / float(h);
+        glm::vec4 p = inverse * glm::vec4(0.f, ndcY, 1.f, 1.f);
+        const glm::vec3 dir = glm::normalize(glm::vec3(p) / p.w);
+        const glm::vec3 c =
+            glm::mix(skyBottom, skyTop, glm::clamp(dir.z, 0.f, 1.f)) * 255.f;
+        skyRows[size_t(y)] = soft::Rasterizer::pack565(
+            int(glm::clamp(c.r, 0.f, 255.f)), int(glm::clamp(c.g, 0.f, 255.f)),
+            int(glm::clamp(c.b, 0.f, 255.f)));
+    }
+    rasterizer.clearRows(skyRows.data());
+}
+
+void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
+                        const Renderer::DrawParameters& p) {
+    if (!dbuff || dbuff->indices.empty()) {
+        return;
+    }
+    const GeometryBuffer* gbuff = dbuff->getGeometry();
+    if (!gbuff || gbuff->getCpuStride() != sizeof(GeometryVertex)) {
+        return;  // not a world mesh (sky, particles, 2D)
+    }
+    const auto* vertices =
+        reinterpret_cast<const GeometryVertex*>(gbuff->getCpuData());
+    const auto vertexCount = static_cast<size_t>(gbuff->getCount());
+    if (p.start + p.count > dbuff->indices.size()) {
+        return;
+    }
+    stats.draws++;
+
+    if (cache.size() < vertexCount) {
+        cache.resize(vertexCount);
+        cacheStamp.resize(vertexCount, 0);
+    }
+    if (++stamp == 0) {
+        std::fill(cacheStamp.begin(), cacheStamp.end(), 0);
+        stamp = 1;
+    }
+
+    soft::Texture texture;
+    soft::State st;
+    if (auto td = TextureData::lookup(p.textures[0])) {
+        if (!td->pixels.empty()) {
+            texture.texels = td->pixels.data();
+            texture.width = td->getSize().x;
+            texture.height = td->getSize().y;
+            st.texture = &texture;
+        }
+    }
+    switch (p.blendMode) {
+        case BlendMode::BLEND_ALPHA:
+            st.blend = soft::Blend::Alpha;
+            break;
+        case BlendMode::BLEND_ADDITIVE:
+            st.blend = soft::Blend::Additive;
+            break;
+        default:
+            st.blend = soft::Blend::None;
+            break;
+    }
+    st.depthTest = p.depthMode != DepthMode::OFF;
+    st.depthWrite = p.depthWrite;
+    st.fogR = scene.fogColour.r * 255.f;
+    st.fogG = scene.fogColour.g * 255.f;
+    st.fogB = scene.fogColour.b * 255.f;
+
+    const glm::mat4 mvp = viewProjection * model;
+    const glm::vec4 material = glm::vec4(p.colour) * (1.f / 255.f);
+    const glm::vec3 ambient = glm::vec3(scene.ambient) * p.ambient;
+    const glm::vec3 campos = glm::vec3(scene.campos);
+    const float fogRange = std::max(scene.fogEnd - scene.fogStart, 1e-3f);
+
+    auto fetch = [&](uint32_t i) -> const ClipVertex& {
+        ClipVertex& cv = cache[i];
+        if (cacheStamp[i] != stamp) {
+            cacheStamp[i] = stamp;
+            const GeometryVertex& v = vertices[i];
+            const glm::vec4 pos(v.position, 1.f);
+            cv.clip = mvp * pos;
+            cv.uv = v.texcoord;
+            glm::vec4 c = glm::vec4(v.colour) * (1.f / 255.f);
+            c += glm::vec4(ambient, 0.f);
+            c *= material;
+            cv.colour = c * 255.f;
+            const glm::vec3 world = glm::vec3(model * pos);
+            const float dist = glm::length(world - campos);
+            cv.fog = 1.f - glm::clamp((scene.fogEnd - dist) / fogRange, 0.f, 1.f);
+        }
+        return cv;
+    };
+
+    const uint32_t* idx = dbuff->indices.data() + p.start;
+    const bool strip = dbuff->getFaceType() == GL_TRIANGLE_STRIP;
+    if (strip) {
+        for (size_t i = 0; i + 2 < p.count; ++i) {
+            uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
+            if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+            if (i & 1) std::swap(i1, i2);
+            stats.trianglesIn++;
+            triangle(st, fetch(i0), fetch(i1), fetch(i2));
+        }
+    } else {
+        for (size_t i = 0; i + 2 < p.count; i += 3) {
+            const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
+            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+            stats.trianglesIn++;
+            triangle(st, fetch(i0), fetch(i1), fetch(i2));
+        }
+    }
+    stats.pixels = rasterizer.stats.pixels;
+}
+
+soft::Vertex SoftRenderer::project(const ClipVertex& v) const {
+    const float invW = 1.f / v.clip.w;
+    soft::Vertex out;
+    out.x = (v.clip.x * invW * 0.5f + 0.5f) * float(rasterizer.width());
+    out.y = (0.5f - v.clip.y * invW * 0.5f) * float(rasterizer.height());
+    out.invW = invW;
+    out.uOverW = v.uv.x * invW;
+    out.vOverW = v.uv.y * invW;
+    out.r = v.colour.r;
+    out.g = v.colour.g;
+    out.b = v.colour.b;
+    out.a = v.colour.a;
+    out.fog = v.fog;
+    return out;
+}
+
+void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
+                            const ClipVertex& b, const ClipVertex& c) {
+    // Trivial rejects against the side, top, bottom and far planes.
+    auto outside = [&](int axis, float sign) {
+        return sign * a.clip[axis] > a.clip.w && sign * b.clip[axis] > b.clip.w &&
+               sign * c.clip[axis] > c.clip.w;
+    };
+    if (outside(0, 1.f) || outside(0, -1.f) || outside(1, 1.f) ||
+        outside(1, -1.f) || outside(2, 1.f)) {
+        return;
+    }
+
+    // Clip against the near plane, z >= -w (GL clip space).
+    const ClipVertex* in[3] = {&a, &b, &c};
+    float d[3];
+    int insideCount = 0;
+    for (int i = 0; i < 3; ++i) {
+        d[i] = in[i]->clip.z + in[i]->clip.w;
+        if (d[i] >= 0.f) insideCount++;
+    }
+    if (insideCount == 0) {
+        return;
+    }
+    if (insideCount == 3) {
+        stats.trianglesDrawn++;
+        rasterizer.triangle(st, project(a), project(b), project(c));
+        return;
+    }
+
+    ClipVertex poly[4];
+    int n = 0;
+    for (int i = 0; i < 3; ++i) {
+        const int j = (i + 1) % 3;
+        const ClipVertex& p = *in[i];
+        const ClipVertex& q = *in[j];
+        if (d[i] >= 0.f) {
+            poly[n++] = p;
+        }
+        if ((d[i] >= 0.f) != (d[j] >= 0.f)) {
+            const float t = d[i] / (d[i] - d[j]);
+            ClipVertex& r = poly[n++];
+            r.clip = p.clip + (q.clip - p.clip) * t;
+            r.uv = p.uv + (q.uv - p.uv) * t;
+            r.colour = p.colour + (q.colour - p.colour) * t;
+            r.fog = p.fog + (q.fog - p.fog) * t;
+        }
+    }
+    const soft::Vertex v0 = project(poly[0]);
+    for (int i = 1; i + 1 < n; ++i) {
+        stats.trianglesDrawn++;
+        rasterizer.triangle(st, v0, project(poly[i]), project(poly[i + 1]));
+    }
+}

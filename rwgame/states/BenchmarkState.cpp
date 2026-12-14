@@ -1,3 +1,6 @@
+#include <cstdio>
+#include <cstdlib>
+#include <gl/gl_core_3_3.h>
 #include <algorithm>
 #include <vector>
 #include <render/OpenGLRenderer.hpp>
@@ -97,11 +100,34 @@ void BenchmarkState::tick(float dt) {
     }
 }
 
+static void dumpFramebuffer(const std::string& path) {
+    GLint vp[4];
+    glGetIntegerv(GL_VIEWPORT, vp);
+    std::vector<unsigned char> px(size_t(vp[2]) * vp[3] * 3);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    glReadPixels(vp[0], vp[1], vp[2], vp[3], GL_RGB, GL_UNSIGNED_BYTE, px.data());
+    FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return;
+    std::fprintf(f, "P6\n%d %d\n255\n", vp[2], vp[3]);
+    for (int y = vp[3] - 1; y >= 0; --y)
+        std::fwrite(px.data() + size_t(y) * vp[2] * 3, 1, size_t(vp[2]) * 3, f);
+    std::fclose(f);
+}
+
 void BenchmarkState::draw(GameRenderer& r) {
     frameCounter++;
     statTris.push_back(g_statTris); statDraws.push_back(g_statDraws); statObj.push_back(g_statObjTris); g_statObjTris = 0;
     g_statTris = 0; g_statDraws = 0;
     State::draw(r);
+    // RW_DUMP=dir: screenshots at 3, 8, 13, 18 and 23 s of the flight.
+    if (const char* dir = std::getenv("RW_DUMP")) {
+        static int next = 0;
+        static const float times[] = {3.f, 8.f, 13.f, 18.f, 23.f};
+        if (next < 5 && benchmarkTime >= times[next]) {
+            dumpFramebuffer(std::string(dir) + "/shot" + std::to_string(next) + ".ppm");
+            next++;
+        }
+    }
 }
 
 void BenchmarkState::handleEvent(const SDL_Event& e) {

@@ -1,3 +1,5 @@
+#include <cstdio>
+#include <cstdlib>
 #include "render/GameRenderer.hpp"
 
 #include <algorithm>
@@ -235,6 +237,34 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
 
     culled = 0;
 
+    if (!softRenderer) {
+        if (const char* s = std::getenv("RW_SOFT")) {
+            if (s[0] == '2') {
+                softRenderer = std::make_unique<SoftRenderer>(800, 480);
+            } else if (s[0] != '0') {
+                softRenderer = std::make_unique<SoftRenderer>(400, 240);
+            }
+        }
+    }
+
+    if (softRenderer) {
+        softRenderer->beginFrame(sceneParams, weather.skyTopColor,
+                                 weather.skyBottomColor);
+        RenderList renderList = createObjectRenderList(world);
+        softRenderer->drawList(renderList);
+        if (std::getenv("RW_SOFTSTATS")) {
+            static int frame = 0;
+            if (++frame % 60 == 0) {
+                const auto& st = softRenderer->stats;
+                std::fprintf(stderr, "SOFT list %zu draws %llu tris in %llu drawn %llu pixels %llu\n",
+                             renderList.size(), (unsigned long long)st.draws,
+                             (unsigned long long)st.trianglesIn,
+                             (unsigned long long)st.trianglesDrawn,
+                             (unsigned long long)softRenderer->raster().stats.pixels);
+            }
+        }
+        presentSoft();
+    } else {
     renderer->pushDebugGroup("Water");
 
     water.render(*this, world);
@@ -264,6 +294,7 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
     renderer->pushDebugGroup("Effects");
     renderEffects(world);
     profEffects = renderer->popDebugGroup();
+    }  // !softRenderer
 
     glDisable(GL_DEPTH_TEST);
 
@@ -291,6 +322,42 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
     }
 
     renderPostProcess();
+}
+
+void GameRenderer::presentSoft() {
+    auto& raster = softRenderer->raster();
+    const GLsizei w = raster.width(), h = raster.height();
+
+    if (softTexture == 0) {
+        glGenTextures(1, &softTexture);
+        glBindTexture(GL_TEXTURE_2D, softTexture);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB,
+                     GL_UNSIGNED_SHORT_5_6_5, nullptr);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    }
+    glBindTexture(GL_TEXTURE_2D, softTexture);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB,
+                    GL_UNSIGNED_SHORT_5_6_5, raster.colour());
+    renderer->invalidate();
+
+    // A full-screen quad with the screen-space rectangle shader: colour
+    // (0, 0, 0, 1) is its textured mode, and it maps row 0 to the top.
+    renderer->useProgram(ssRectProg.get());
+    renderer->setUniform(ssRectProg.get(), "colour", glm::vec4{0.f, 0.f, 0.f, 1.f});
+    renderer->setUniform(ssRectProg.get(), "size", glm::vec2{1.f, 1.f});
+    renderer->setUniform(ssRectProg.get(), "offset", glm::vec2{0.f, 0.f});
+
+    Renderer::DrawParameters dp;
+    dp.depthMode = DepthMode::OFF;
+    dp.depthWrite = false;
+    dp.blendMode = BlendMode::BLEND_NONE;
+    dp.count = ssRectGeom.getCount();
+    dp.textures = {{softTexture}};
+    renderer->drawArrays(glm::mat4(1.0f), &ssRectDraw, dp);
 }
 
 void GameRenderer::renderObjects(const GameWorld *world) {
