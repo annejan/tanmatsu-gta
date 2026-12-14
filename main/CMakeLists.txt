@@ -3,6 +3,7 @@
 idf_component_register(
 	SRCS
 		"main.c"
+		"entry.c"
 	PRIV_REQUIRES
 		esp_app_format
 		fatfs
@@ -18,3 +19,7 @@ idf_component_register(
 if(RW_TANMATSU_RELEASE)
 	target_compile_definitions(${COMPONENT_LIB} PRIVATE RW_TANMATSU_RELEASE=1)
 endif()
+# Our own entry point drops stale flash cache lines left by the AppFS
+# bootloader, then calls call_start_cpu0 (entry.c). -e on the command line
+# takes precedence over ENTRY() in ESP-IDF's linker script.
+target_link_libraries(${COMPONENT_LIB} INTERFACE "-Wl,-e,rw_call_start_cpu0" "-Wl,-u,rw_call_start_cpu0")
