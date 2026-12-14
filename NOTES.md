@@ -16,6 +16,7 @@
 
 - Build: Bullet and glm from source, then `cmake -DBUILD_VIEWER=OFF -DBUILD_TESTS=OFF`. It compiled with no errors on GCC 16.2.1.
 - `rwgame -n` (new game): data loaded in 990 ms, the mission script runs and spawns cars, and there was no crash in 45 s. Two errors: `Failed to load cutscene anim: cat` and `col1`.
+- The human played the heaptrack run: walked around a bit, then quit from the game. It is playable on the host.
 - `rwgame -t` (test location), heaptrack, 59 s: the heap peak is 138.5 MB. The GL driver accounts for only 2.7 MB; the engine itself uses 135.8 MB:
 
   | MB | Where |
