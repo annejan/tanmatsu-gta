@@ -1,7 +1,11 @@
 #ifndef _RWENGINE_SOUND_BUFFER_HPP_
 #define _RWENGINE_SOUND_BUFFER_HPP_
 
+#ifdef RW_SOFT_AUDIO
+#include "audio/SoftAudio.hpp"
+#else
 #include <al.h>
+#endif
 #include <glm/vec3.hpp>
 
 class SoundSource;
@@ -33,10 +37,15 @@ struct SoundBuffer {
         Playing
     };
 
-    ALuint source;
     State state = State::Created;
+#ifdef RW_SOFT_AUDIO
+protected:
+    softaudio::Voice voice;
+#else
+    ALuint source;
 private:
     ALuint buffer;
+#endif
 };
 
 #endif

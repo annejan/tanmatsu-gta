@@ -6,6 +6,49 @@
 
 #include <SDL.h>
 
+#ifdef RW_SOFT_AUDIO
+#include <audio/SoftAudio.hpp>
+
+namespace {
+SDL_AudioDeviceID gAudioDevice = 0;
+FILE* gAudioDump = nullptr;  // RW_AUDIODUMP=file: raw s16le stereo copy
+
+void softAudioCallback(void*, Uint8* stream, int len) {
+    softaudio::mix(reinterpret_cast<int16_t*>(stream),
+                   static_cast<size_t>(len) / (2 * sizeof(int16_t)));
+    if (gAudioDump) std::fwrite(stream, 1, static_cast<size_t>(len), gAudioDump);
+}
+
+/// On the host the soft mixer plays through SDL; the badge pulls it itself.
+void openSoftAudio(Logger& log) {
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) < 0) {
+        log.error("Game", std::string("No audio: ") + SDL_GetError());
+        return;
+    }
+    SDL_AudioSpec want{}, have{};
+    want.freq = 44100;
+    want.format = AUDIO_S16SYS;
+    want.channels = 2;
+    want.samples = 1024;
+    want.callback = softAudioCallback;
+    gAudioDevice = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
+    if (gAudioDevice == 0) {
+        log.error("Game", std::string("No audio: ") + SDL_GetError());
+        return;
+    }
+    softaudio::setOutputRate(static_cast<uint32_t>(have.freq));
+    if (const char* dump = std::getenv("RW_AUDIODUMP")) {
+        gAudioDump = std::fopen(dump, "wb");
+    }
+    log.info("Game", "Soft audio: " + std::to_string(have.freq) + " Hz, " +
+                         std::to_string(have.samples) + " frames a callback");
+    SDL_PauseAudioDevice(gAudioDevice, 0);
+}
+}  // namespace
+#endif
+
+#include <cstdio>
+#include <cstdlib>
 #include <iostream>
 
 // Use first 8 chars of git hash as the build string
@@ -24,6 +67,10 @@ GameBase::GameBase(Logger &inlog, const std::optional<RWArgConfigLayer> &args) :
         throw std::runtime_error("Failed to initialize SDL2!");
 
     window.create(kWindowTitle + " [" + kBuildStr + "]", w, h, fullscreen);
+
+#ifdef RW_SOFT_AUDIO
+    openSoftAudio(log);
+#endif
 
     SET_RW_ABORT_CB([this]() {window.showCursor();},
             [this]() {window.hideCursor();});
@@ -83,6 +130,10 @@ RWConfig GameBase::buildConfig(const std::optional<RWArgConfigLayer> &args) {
 GameBase::~GameBase() {
     window.close();
 
+#ifdef RW_SOFT_AUDIO
+    if (gAudioDevice) SDL_CloseAudioDevice(gAudioDevice);
+    if (gAudioDump) std::fclose(gAudioDump);
+#endif
     SDL_Quit();
 
     log.info("Game", "Done cleaning up");

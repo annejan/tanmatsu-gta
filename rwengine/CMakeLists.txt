@@ -12,19 +12,14 @@ set(RWENGINE_SOURCES
     src/ai/TrafficDirector.cpp
     src/ai/TrafficDirector.hpp
 
-    src/audio/alCheck.cpp
-    src/audio/alCheck.hpp
     src/audio/SfxParameters.cpp
     src/audio/SfxParameters.hpp
     src/audio/Sound.cpp
     src/audio/Sound.hpp
-    src/audio/SoundBuffer.cpp
     src/audio/SoundBuffer.hpp
-    src/audio/SoundBufferStreamed.cpp
     src/audio/SoundBufferStreamed.hpp
     src/audio/SoundManager.cpp
     src/audio/SoundManager.hpp
-    src/audio/SoundSource.cpp
     src/audio/SoundSource.hpp
 
     src/core/Logger.cpp
@@ -155,6 +150,21 @@ set(RWENGINE_SOURCES
     src/script/modules/GTA3ModuleImpl.inl
     )
 
+if(RW_SOFT_AUDIO)
+    list(APPEND RWENGINE_SOURCES
+        src/audio/SoftAudio.cpp
+        src/audio/SoftAudio.hpp
+        )
+else()
+    list(APPEND RWENGINE_SOURCES
+        src/audio/alCheck.cpp
+        src/audio/alCheck.hpp
+        src/audio/SoundBuffer.cpp
+        src/audio/SoundBufferStreamed.cpp
+        src/audio/SoundSource.cpp
+        )
+endif()
+
 add_library(rwengine
     ${RWENGINE_SOURCES}
 )
@@ -163,10 +173,22 @@ target_link_libraries(rwengine
     PUBLIC
         rwcore
         bullet::bullet
-        ffmpeg::ffmpeg
         glm::glm
-        OpenAL::OpenAL
     )
+
+if(RW_SOFT_AUDIO)
+    target_compile_definitions(rwengine PUBLIC RW_SOFT_AUDIO)
+    target_include_directories(rwengine SYSTEM
+        PRIVATE
+            "${PROJECT_SOURCE_DIR}/external/minimp3"
+        )
+else()
+    target_link_libraries(rwengine
+        PUBLIC
+            ffmpeg::ffmpeg
+            OpenAL::OpenAL
+        )
+endif()
 
 if (ENABLE_PROFILING)
     target_link_libraries(rwengine

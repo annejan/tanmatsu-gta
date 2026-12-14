@@ -3,7 +3,9 @@
 
 #include "audio/Sound.hpp"
 
+#ifndef RW_SOFT_AUDIO
 #include <alc.h>
+#endif
 
 #include <glm/vec3.hpp>
 
@@ -93,8 +95,10 @@ private:
 
     void deinitializeOpenAL();
 
+#ifndef RW_SOFT_AUDIO
     ALCcontext* alContext = nullptr;
     ALCdevice* alDevice = nullptr;
+#endif
 
     /// Containers for sounds
     std::unordered_map<std::string, Sound> sounds;

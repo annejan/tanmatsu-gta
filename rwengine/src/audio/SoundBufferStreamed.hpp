@@ -6,6 +6,10 @@
 #include <array>
 #include <future>
 
+#ifdef RW_SOFT_AUDIO
+/// The soft mixer streams every file voice from its decoder.
+struct SoundBufferStreamed : public SoundBuffer {};
+#else
 struct SoundBufferStreamed : public SoundBuffer {
     static constexpr unsigned int kNrBuffersStreaming = 4;
     static constexpr unsigned int kSizeOfChunk = 4096;
@@ -28,5 +32,6 @@ private:
     std::array<ALuint, kNrBuffersStreaming> buffers;
     std::future<void> bufferingThread;
 };
+#endif
 
 #endif

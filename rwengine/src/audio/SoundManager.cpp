@@ -1,17 +1,23 @@
 #include "audio/SoundManager.hpp"
 
+#ifndef RW_SOFT_AUDIO
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
 #include <libavutil/avutil.h>
 }
+#endif
 
 #include "audio/Sound.hpp"
 #include "audio/SoundBuffer.hpp"
 #include "audio/SoundBufferStreamed.hpp"
 #include "audio/SoundSource.hpp"
+#ifdef RW_SOFT_AUDIO
+#include "audio/SoftAudio.hpp"
+#else
 #include "audio/alCheck.hpp"
+#endif
 #include "engine/GameData.hpp"
 #include "engine/GameWorld.hpp"
 #include "render/ViewCamera.hpp"
@@ -54,6 +60,19 @@ SoundManager::~SoundManager() {
     deinitializeOpenAL();
 }
 
+#ifdef RW_SOFT_AUDIO
+bool SoundManager::initializeOpenAL() {
+    return true;  // the platform pulls softaudio::mix()
+}
+
+void SoundManager::initializeAVCodec() {
+}
+
+void SoundManager::deinitializeOpenAL() {
+    sounds.clear();
+    buffers.clear();
+}
+#else
 bool SoundManager::initializeOpenAL() {
     alDevice = alcOpenDevice(nullptr);
     if (!alDevice) {
@@ -109,6 +128,8 @@ void SoundManager::deinitializeOpenAL() {
     }
     alDevice = nullptr;
 }
+
+#endif  // RW_SOFT_AUDIO
 
 bool SoundManager::loadSound(const std::string& name,
                              const std::string& fileName, bool streamed) {
@@ -320,12 +341,16 @@ void SoundManager::updateListenerTransform(const ViewCamera& cam) {
     // Orientation
     auto up = cam.rotation * glm::vec3(0.f, 0.f, 1.f);
     auto at = cam.rotation * glm::vec3(1.f, 0.f, 0.f);
+#ifdef RW_SOFT_AUDIO
+    softaudio::setListener(cam.position, at, up);
+#else
     float orientation[6] = {at.x, at.y, at.z, up.x, up.y, up.z};
     alListenerfv(AL_ORIENTATION, orientation);
 
     // Position
     float position[3] = {cam.position.x, cam.position.y, cam.position.z};
     alListenerfv(AL_POSITION, position);
+#endif
 
     // @todo ShFil119 it should be implemented
     // Velocity
@@ -336,8 +361,7 @@ void SoundManager::updateListenerTransform(const ViewCamera& cam) {
 void SoundManager::setSoundPosition(const std::string& name,
                                     const glm::vec3& position) {
     if (sounds.find(name) != sounds.end()) {
-        alCheck(alSource3f(sounds[name].buffer->source, AL_POSITION, position.x,
-                           position.y, position.z));
+        sounds[name].buffer->setPosition(position);
     }
 }
 

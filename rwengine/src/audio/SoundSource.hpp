@@ -1,6 +1,46 @@
 #ifndef _RWENGINE_SOUND_SOURCE_HPP_
 #define _RWENGINE_SOUND_SOURCE_HPP_
 
+#ifdef RW_SOFT_AUDIO
+#include "audio/SoftAudio.hpp"
+
+#include <cstddef>
+#include <cstdint>
+#include <filesystem>
+#include <memory>
+#include <vector>
+
+class LoaderSDT;
+
+/// Raw sound for the soft mixer: PCM in memory for effects, a path for
+/// files, which stream from their decoder.
+class SoundSource {
+    friend class SoundManager;
+    friend struct SoundBuffer;
+    friend struct SoundBufferStreamed;
+
+public:
+    /// Load sound from mp3/wav file
+    void loadFromFile(const std::filesystem::path& filePath, bool streaming = false);
+
+    /// Load sound from sdt file
+    void loadSfx(LoaderSDT& sdt, std::size_t index, bool asWave = true,
+                 bool streaming = false);
+
+    std::unique_ptr<softaudio::Decoder> openDecoder() const;
+
+    unsigned int decodedFrames = 0u;
+
+private:
+    std::vector<int16_t> data;
+    std::filesystem::path path;
+    std::uint32_t channels = 1;
+    std::uint32_t sampleRate = 22050;
+    bool positional = false;
+    bool valid = false;
+};
+
+#else
 extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/avutil.h>
@@ -104,5 +144,7 @@ private:
     std::mutex mutex;
     std::future<void> loadingThread;
 };
+
+#endif  // RW_SOFT_AUDIO
 
 #endif

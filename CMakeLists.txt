@@ -42,10 +42,12 @@ else()
     # Do not link to SDL2main library
     set(SDL2_BUILDING_LIBRARY TRUE)
 
-    find_package(OpenAL REQUIRED)
+    if(NOT RW_SOFT_AUDIO)
+        find_package(OpenAL REQUIRED)
+        find_package(FFmpeg REQUIRED)
+    endif()
     find_package(Bullet REQUIRED)
     find_package(GLM REQUIRED)
-    find_package(FFmpeg REQUIRED)
     find_package(SDL2 REQUIRED)
 
     rwdep_wrap_find_packages()
