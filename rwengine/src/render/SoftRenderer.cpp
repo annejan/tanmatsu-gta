@@ -58,17 +58,13 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
 
 void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
                         const Renderer::DrawParameters& p) {
-    if (!dbuff || dbuff->indices.empty()) {
-        return;
-    }
-    const GeometryBuffer* gbuff = dbuff->getGeometry();
-    if (!gbuff || gbuff->getCpuStride() != sizeof(GeometryVertex)) {
+    if (!dbuff || dbuff->soft.indices.empty()) {
         return;  // not a world mesh (sky, particles, 2D)
     }
-    const auto* vertices =
-        reinterpret_cast<const GeometryVertex*>(gbuff->getCpuData());
-    const auto vertexCount = static_cast<size_t>(gbuff->getCount());
-    if (p.start + p.count > dbuff->indices.size()) {
+    const auto& mesh = dbuff->soft;
+    const auto* vertices = mesh.vertices.data();
+    const auto vertexCount = mesh.vertices.size();
+    if (p.start + p.count > mesh.indices.size()) {
         return;
     }
     stats.draws++;
@@ -114,11 +110,13 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
         ClipVertex& cv = cache[i];
         if (cacheStamp[i] != stamp) {
             cacheStamp[i] = stamp;
-            const GeometryVertex& v = vertices[i];
-            const glm::vec4 pos(v.position, 1.f);
+            const DrawBuffer::SoftVertex& v = vertices[i];
+            const glm::vec4 pos(mesh.origin[0] + float(v.x) * mesh.posScale,
+                                mesh.origin[1] + float(v.y) * mesh.posScale,
+                                mesh.origin[2] + float(v.z) * mesh.posScale, 1.f);
             cv.clip = mvp * pos;
-            cv.uv = v.texcoord;
-            glm::vec4 c = glm::vec4(v.colour) * (1.f / 255.f);
+            cv.uv = glm::vec2(float(v.u), float(v.v)) * mesh.uvScale;
+            glm::vec4 c = glm::vec4(v.r, v.g, v.b, v.a) * (1.f / 255.f);
             c += glm::vec4(ambient, 0.f);
             c *= material;
             cv.colour = c * 255.f;
@@ -129,7 +127,7 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
         return cv;
     };
 
-    const uint32_t* idx = dbuff->indices.data() + p.start;
+    const uint16_t* idx = mesh.indices.data() + p.start;
     const bool strip = dbuff->getFaceType() == GL_TRIANGLE_STRIP;
     if (strip) {
         for (size_t i = 0; i + 2 < p.count; ++i) {

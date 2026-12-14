@@ -1,5 +1,8 @@
 ﻿#include "RWGame.hpp"
 
+#include <gl/DrawBuffer.hpp>
+#include <gl/TextureData.hpp>
+
 #include <glm/gtx/norm.hpp>
 
 #include "RWImGui.hpp"
@@ -494,7 +497,7 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
                              " texels " +
                              std::to_string(TextureData::cpuBytesTotal() >> 10) +
                              "K vertices " +
-                             std::to_string(GeometryBuffer::cpuBytesTotal() >> 10) +
+                             std::to_string(DrawBuffer::SoftMesh::total() >> 10) +
                              "K");
                 if (std::getenv("RW_SLOTDUMP")) {
                     std::vector<std::pair<std::size_t, std::string>> v;

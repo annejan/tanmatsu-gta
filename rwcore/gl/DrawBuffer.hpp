@@ -42,8 +42,39 @@ public:
         return geometry;
     }
 
-    /// CPU copy of the element buffer, for the software renderer.
-    std::vector<uint32_t> indices;
+    /// A compact CPU copy of a world mesh, for the software renderer:
+    /// position and texture coordinates as int16 scaled per mesh, the
+    /// prelit colour, and 16-bit indices (DFF meshes have fewer than 65536
+    /// vertices). Empty for buffers that are not world meshes.
+    struct SoftVertex {
+        int16_t x, y, z;
+        int16_t u, v;
+        uint8_t r, g, b, a;
+    };
+    struct SoftMesh {
+        std::vector<SoftVertex> vertices;
+        std::vector<uint16_t> indices;
+        float origin[3] = {0.f, 0.f, 0.f};
+        float posScale = 1.f;  ///< position = origin + q * posScale
+        float uvScale = 1.f;   ///< uv = q * uvScale
+
+        std::size_t bytes() const {
+            return vertices.size() * sizeof(SoftVertex) +
+                   indices.size() * sizeof(uint16_t);
+        }
+        /// Bytes held by all live soft meshes (for the memory log).
+        static std::size_t& total() {
+            static std::size_t n = 0;
+            return n;
+        }
+        SoftMesh() = default;
+        SoftMesh(const SoftMesh&) = delete;
+        SoftMesh& operator=(const SoftMesh&) = delete;
+        ~SoftMesh() {
+            total() -= bytes();
+        }
+    };
+    SoftMesh soft;
 };
 
 #endif

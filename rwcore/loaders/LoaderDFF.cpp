@@ -267,10 +267,53 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
         glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, sg.start * sizeof(uint32_t),
                         sizeof(uint32_t) * sg.numIndices, sg.indices.data());
     }
-    geom->dbuff.indices.assign(icount, 0u);
+    // The software renderer's copy. GL has the full one now, so the
+    // per-split index lists are not kept.
+    auto& soft = geom->dbuff.soft;
+    if (numVerts > 0 && numVerts <= 65536) {
+        glm::vec3 lo = verts[0].position, hi = lo;
+        float uvMax = 0.f;
+        for (const auto& v : verts) {
+            lo = glm::min(lo, v.position);
+            hi = glm::max(hi, v.position);
+            uvMax = std::max({uvMax, std::abs(v.texcoord.x), std::abs(v.texcoord.y)});
+        }
+        const glm::vec3 origin = (lo + hi) * 0.5f;
+        const glm::vec3 half = (hi - lo) * 0.5f;
+        const float extent = std::max({half.x, half.y, half.z, 1e-6f});
+        soft.posScale = extent / 32767.f;
+        soft.uvScale = std::max(uvMax, 1e-6f) / 32767.f;
+        soft.origin[0] = origin.x;
+        soft.origin[1] = origin.y;
+        soft.origin[2] = origin.z;
+        auto q = [](float v, float scale) {
+            return int16_t(std::clamp(std::lround(v / scale), -32767l, 32767l));
+        };
+        soft.vertices.resize(numVerts);
+        for (size_t i = 0; i < numVerts; ++i) {
+            const auto& v = verts[i];
+            auto& s = soft.vertices[i];
+            s.x = q(v.position.x - origin.x, soft.posScale);
+            s.y = q(v.position.y - origin.y, soft.posScale);
+            s.z = q(v.position.z - origin.z, soft.posScale);
+            s.u = q(v.texcoord.x, soft.uvScale);
+            s.v = q(v.texcoord.y, soft.uvScale);
+            s.r = v.colour.r;
+            s.g = v.colour.g;
+            s.b = v.colour.b;
+            s.a = v.colour.a;
+        }
+        soft.indices.assign(icount, 0u);
+        for (auto &sg : geom->subgeom) {
+            for (size_t i = 0; i < sg.indices.size(); ++i) {
+                soft.indices[sg.start + i] = uint16_t(sg.indices[i]);
+            }
+        }
+        DrawBuffer::SoftMesh::total() += soft.bytes();
+    }
     for (auto &sg : geom->subgeom) {
-        std::copy(sg.indices.begin(), sg.indices.end(),
-                  geom->dbuff.indices.begin() + sg.start);
+        sg.indices.clear();
+        sg.indices.shrink_to_fit();
     }
 
     return geom;
