@@ -91,6 +91,10 @@ GL also leaks into GameRenderer, WaterRenderer, MapRenderer, DebugDraw and the
 
 Playtest 2026-12-14 (human, 5 min, new game, on foot and driving through Portland, RW_DRAWSCALE=0.4, build 3): no crash, no fall-through; "some pop-ins, as expected". Heap peak 272 MB, of which 204 MB is OpenRW decoding a whole radio-station WAV into memory (`SoundSource::decodeAndResampleFrames`). The badge streams audio from the card, so that does not count. Without it and the host-only GL, window and OpenAL parts: about 42 MB. Largest: textures 7.6, animations 7.5 (cutscene animations included), Bullet 5.1, COL 3.9, instances 3.8, models 2.9. Up to 448 of 8689 instances and 342 models resident.
 
+4. 2026-12-14: packed animation keyframes (ped.ifp 4.4 -> 1.8 MB); Bullet pools 4096 -> 256 (Bullet 5.1 -> 1.2 MB).
+
+Test location (`-t`, RW_DRAWSCALE=0.4, 60 s) after build 4: heap peak 49.3 MB. Of that, host only: GL shaders, window and other GL about 9 MB, OpenAL 3.4 MB. The 8.3 MB under loadTextureArchive is Mesa's CPU copy, allocated from inside TextureLoader (libgallium frames). Model geometry 5.4 MB (4.1 MB CPU arrays). Estimate for the badge, with 8-bit paletted textures and no GL: about 20 to 22 MB of heap. Not yet measured as such: that needs the software renderer.
+
 Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 of it btDefaultCollisionConfiguration pools), animations (loadIFP) 4.4, all COL data 3.9, 8689 InstanceObjects 3.75, OpenAL 3.4, models 2.6.
 
 ## Badge protocol

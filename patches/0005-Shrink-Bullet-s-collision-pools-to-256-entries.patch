@@ -1,0 +1,37 @@
+From 49ff9686bb5e1a30a96c8024baf66732e25d0442 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Mon, 14 Dec 2026 13:21:01 +0100
+Subject: [PATCH 5/5] Shrink Bullet's collision pools to 256 entries
+
+btDefaultCollisionConfiguration preallocates 4096 persistent manifolds
+and 4096 collision algorithms (4.2 MB). With streaming, only the bodies
+near the player exist; past the pool Bullet allocates from the heap.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/engine/GameWorld.cpp | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index c9001aeb..57b8520e 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -83,7 +83,14 @@ GameWorld::GameWorld(Logger* log, GameData* dat)
+     : logger(log), data(dat), sound(this) {
+     data->engine = this;
+ 
+-    collisionConfig = std::make_unique<btDefaultCollisionConfiguration>();
++    // Bullet's default pools hold 4096 manifolds and 4096 collision
++    // algorithms (4.2 MB). Past the pool it allocates from the heap, and a
++    // streamed world has a few hundred bodies near the player.
++    btDefaultCollisionConstructionInfo collisionInfo;
++    collisionInfo.m_defaultMaxPersistentManifoldPoolSize = 256;
++    collisionInfo.m_defaultMaxCollisionAlgorithmPoolSize = 256;
++    collisionConfig =
++        std::make_unique<btDefaultCollisionConfiguration>(collisionInfo);
+     collisionDispatcher =
+         std::make_unique<WorldCollisionDispatcher>(collisionConfig.get());
+     broadphase = std::make_unique<btDbvtBroadphase>();
+-- 
+2.56.1
+
