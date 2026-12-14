@@ -247,19 +247,7 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
 
     culled = 0;
 
-    if (!softRenderer) {
-        const char* s = std::getenv("RW_SOFT");
-#ifdef RW_NO_GL
-        if (!s) s = "1";  // no GPU: always the software renderer
-#endif
-        if (s) {
-            if (s[0] == '2') {
-                softRenderer = std::make_unique<SoftRenderer>(800, 480);
-            } else if (s[0] != '0') {
-                softRenderer = std::make_unique<SoftRenderer>(400, 240);
-            }
-        }
-    }
+    ensureSoftRenderer();
 
     if (softRenderer) {
         softRenderer->beginFrame(sceneParams, weather.skyTopColor,
@@ -504,6 +492,14 @@ void GameRenderer::renderSplash(GameWorld* world, GLuint splashTexName, glm::u16
 
     glm::vec4 fadeNormed(fc.r / 255.f, fc.g / 255.f, fc.b / 255.f, a);
 
+    if (auto* soft = soft2D()) {
+        const auto vp = glm::vec2(renderer->getViewport());
+        const TextureData* tex = splashTexName ? TextureData::lookup(splashTexName) : nullptr;
+        const glm::vec4 tint = tex ? glm::vec4(1.f, 1.f, 1.f, a) : fadeNormed;
+        soft->quad2D(0.f, 0.f, vp.x, vp.y, 0.f, 0.f, 1.f, 1.f, tex, tint, true);
+        return;
+    }
+
     renderer->useProgram(ssRectProg.get());
     renderer->setUniform(ssRectProg.get(), "colour", fadeNormed);
     renderer->setUniform(ssRectProg.get(), "size", glm::vec2{1.f, 1.f});
@@ -519,6 +515,7 @@ void GameRenderer::renderSplash(GameWorld* world, GLuint splashTexName, glm::u16
 }
 
 void GameRenderer::renderPostProcess() {
+    if (soft2D()) return;  // the window shows the raster
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
     glStencilMask(0xFF);
     glClearStencil(0x00);
@@ -600,7 +597,44 @@ void GameRenderer::drawColour(const glm::vec4& colour, glm::vec4 extents) {
     drawRect(colour, nullptr, extents);
 }
 
+void GameRenderer::ensureSoftRenderer() {
+    if (softRenderer) return;
+    const char* s = std::getenv("RW_SOFT");
+#ifdef RW_NO_GL
+    if (!s) s = "1";  // no GPU: always the software renderer
+#endif
+    if (s) {
+        if (s[0] == '2') {
+            softRenderer = std::make_unique<SoftRenderer>(800, 480);
+        } else if (s[0] != '0') {
+            softRenderer = std::make_unique<SoftRenderer>(400, 240);
+        }
+    }
+}
+
+SoftRenderer* GameRenderer::soft2D() {
+#ifdef RW_NO_GL
+    ensureSoftRenderer();
+    if (softRenderer) {
+        const auto& vp = renderer->getViewport();
+        softRenderer->setWindowSize(vp.x, vp.y);
+    }
+    return softRenderer.get();
+#else
+    return nullptr;
+#endif
+}
+
 void GameRenderer::drawRect(const glm::vec4& colour, TextureData* texture, glm::vec4& extents) {
+    if (auto* soft = soft2D()) {
+        // ssRect: rgb = colour.rgb + texture.rgb, a = colour.a * texture.a;
+        // textured rects pass a black colour.
+        const glm::vec4 tint = texture ? glm::vec4(1.f, 1.f, 1.f, colour.a) : colour;
+        soft->quad2D(extents.x, extents.y, extents.x + extents.z,
+                     extents.y + extents.w, 0.f, 0.f, 1.f, 1.f, texture, tint,
+                     true);
+        return;
+    }
     // Move into NDC
     extents.x /= renderer->getViewport().x;
     extents.y /= renderer->getViewport().y;
@@ -628,6 +662,14 @@ void GameRenderer::drawRect(const glm::vec4& colour, TextureData* texture, glm::
 
 void GameRenderer::renderLetterbox() {
     constexpr float cinematicExperienceSize = 0.15f;
+    if (auto* soft = soft2D()) {
+        const auto vp = glm::vec2(renderer->getViewport());
+        const float bar = vp.y * cinematicExperienceSize;
+        const glm::vec4 black(0.f, 0.f, 0.f, 1.f);
+        soft->quad2D(0.f, 0.f, vp.x, bar, 0.f, 0.f, 1.f, 1.f, nullptr, black, false);
+        soft->quad2D(0.f, vp.y - bar, vp.x, vp.y, 0.f, 0.f, 1.f, 1.f, nullptr, black, false);
+        return;
+    }
     renderer->useProgram(ssRectProg.get());
     renderer->setUniform(ssRectProg.get(), "colour", glm::vec4{0.f, 0.f, 0.f, 1.f});
     renderer->setUniform(ssRectProg.get(), "size", glm::vec2{1.f, cinematicExperienceSize});

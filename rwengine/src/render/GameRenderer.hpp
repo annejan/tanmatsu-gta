@@ -122,6 +122,10 @@ public:
     std::unique_ptr<SoftRenderer> softRenderer;
     /// Scale the software frame onto the current GL framebuffer.
     void presentSoft();
+    /// The software renderer, when it draws the 2D parts too (RW_NO_GL);
+    /// null when GL draws them.
+    SoftRenderer* soft2D();
+    void ensureSoftRenderer();
 
     Renderer& getRenderer() {
         return *renderer;

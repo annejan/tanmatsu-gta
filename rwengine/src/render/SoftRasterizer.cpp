@@ -77,6 +77,7 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
     const uint32_t* texels = tex.texels;
     const uint8_t* indices = tex.indices;
     const uint32_t* palette = tex.palette;
+    const uint32_t alphaOnly = st.alphaOnly ? 0x00FFFFFFu : 0u;
     const int shiftW = __builtin_ctz(unsigned(tex.width));
     const uint32_t maskU = uint32_t(tex.width - 1);
     const uint32_t maskV = uint32_t(tex.height - 1);
@@ -117,7 +118,7 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
             if (!st.depthTest || z > zrow[x]) {
                 const uint32_t i =
                     (((v >> 16) & maskV) << shiftW) | ((u >> 16) & maskU);
-                const uint32_t t = Paletted ? palette[indices[i]] : texels[i];
+                const uint32_t t = (Paletted ? palette[indices[i]] : texels[i]) | alphaOnly;
                 const int ta = int(t >> 24);
                 const int va = std::clamp<int32_t>(a >> 16, 0, 255);
                 if (va * ta > 255 * 1) {  // the shader discards alpha <= 1/255
@@ -251,7 +252,8 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
                     const float wv = 1.f / invW;
                     const int tx = wrap(int(std::floor(f[1] * wv * tw)), tex->width);
                     const int ty = wrap(int(std::floor(f[2] * wv * th)), tex->height);
-                    const uint32_t t = tex->at(size_t(ty) * tex->width + tx);
+                    const uint32_t t = tex->at(size_t(ty) * tex->width + tx) |
+                                       (st.alphaOnly ? 0x00FFFFFFu : 0u);
                     r *= float(t & 0xFF) * (1.f / 255.f);
                     g *= float((t >> 8) & 0xFF) * (1.f / 255.f);
                     bl *= float((t >> 16) & 0xFF) * (1.f / 255.f);

@@ -42,6 +42,16 @@ public:
         }
     }
 
+    /// 2D on top of the frame, in window pixels (x right, y down), scaled
+    /// to the raster. Colour 0..1, times the texture (or its alpha only).
+    void setWindowSize(int width, int height) {
+        windowW = width > 0 ? width : rasterizer.width();
+        windowH = height > 0 ? height : rasterizer.height();
+    }
+    void quad2D(float x0, float y0, float x1, float y1, float u0, float v0,
+                float u1, float v1, const TextureData* texture,
+                const glm::vec4& colour, bool blend, bool alphaOnly = false);
+
     soft::Rasterizer& raster() {
         return rasterizer;
     }
@@ -56,6 +66,7 @@ public:
     Stats stats;
 
 private:
+    int windowW = 0, windowH = 0;
     struct ClipVertex {
         glm::vec4 clip;
         glm::vec2 uv;

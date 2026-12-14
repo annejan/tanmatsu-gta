@@ -34,6 +34,7 @@ struct State {
     Blend blend = Blend::None;
     bool depthTest = true;
     bool depthWrite = true;
+    bool alphaOnly = false;  ///< take only the texture's alpha (text)
     float fogR = 0.f, fogG = 0.f, fogB = 0.f;  ///< 0..255
 };
 

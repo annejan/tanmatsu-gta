@@ -451,6 +451,29 @@ int RWGame::run() {
         if (auto& soft = getRenderer().softRenderer) {
             auto& raster = soft->raster();
             getWindow().present(raster.colour(), raster.width(), raster.height());
+            // RW_SHOTS=dir: the frame as a PPM every 2 seconds, to look at
+            // menus and the HUD without a person at the window.
+            static const char* shots = std::getenv("RW_SHOTS");
+            static auto lastShot = chrono::steady_clock::now();
+            static int shot = 0;
+            if (shots && currentFrame - lastShot > chrono::seconds(2)) {
+                lastShot = currentFrame;
+                char path[512];
+                std::snprintf(path, sizeof(path), "%s/shot%03d.ppm", shots, shot++);
+                if (FILE* f = std::fopen(path, "wb")) {
+                    std::fprintf(f, "P6\n%d %d\n255\n", raster.width(), raster.height());
+                    const uint16_t* px = raster.colour();
+                    for (int i = 0; i < raster.width() * raster.height(); ++i) {
+                        const uint16_t c = px[i];
+                        const unsigned char rgb[3] = {
+                            static_cast<unsigned char>((c >> 11) << 3),
+                            static_cast<unsigned char>(((c >> 5) & 63) << 2),
+                            static_cast<unsigned char>((c & 31) << 3)};
+                        std::fwrite(rgb, 1, 3, f);
+                    }
+                    std::fclose(f);
+                }
+            }
         }
 #endif
         getWindow().swap();
@@ -477,9 +500,12 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
         if (world->streamer) {
             RW_PROFILE_SCOPEC("streamer", MP_DARKORANGE1);
             // Around the player when there is one, so the ground is there
-            // before the first physics step; else around the camera.
+            // before the first physics step; else, and in a cutscene (its
+            // camera is far from the player), around the camera.
             glm::vec3 focus = currentCam.position;
-            if (auto player = world->getPlayer()) {
+            auto player = world->getPlayer();
+            if (world->state->currentCutscene) player = nullptr;
+            if (player) {
                 if (auto character = player->getCharacter()) {
                     focus = character->getPosition();
                 }

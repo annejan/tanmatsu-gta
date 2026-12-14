@@ -278,3 +278,27 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
         }
     }
 }
+
+void SoftRenderer::quad2D(float x0, float y0, float x1, float y1, float u0,
+                          float v0, float u1, float v1,
+                          const TextureData* texture, const glm::vec4& colour,
+                          bool blend, bool alphaOnly) {
+    const float sx = float(rasterizer.width()) / float(windowW ? windowW : rasterizer.width());
+    const float sy = float(rasterizer.height()) / float(windowH ? windowH : rasterizer.height());
+    soft::Texture tex;
+    soft::State st;
+    st.texture = softTexture(texture, tex) ? &tex : nullptr;
+    st.blend = blend ? soft::Blend::Alpha : soft::Blend::None;
+    st.depthTest = false;
+    st.depthWrite = false;
+    st.alphaOnly = alphaOnly;
+    const float r = colour.r * 255.f, g = colour.g * 255.f,
+                b = colour.b * 255.f, a = colour.a * 255.f;
+    auto v = [&](float x, float y, float u, float vv) {
+        return soft::Vertex{x * sx, y * sy, 1.f, u, vv, r, g, b, a, 0.f};
+    };
+    const soft::Vertex tl = v(x0, y0, u0, v0), tr = v(x1, y0, u1, v0),
+                       bl = v(x0, y1, u0, v1), br = v(x1, y1, u1, v1);
+    rasterizer.triangle(st, tl, tr, bl);
+    rasterizer.triangle(st, tr, br, bl);
+}

@@ -11,6 +11,7 @@
 
 #include "engine/GameData.hpp"
 #include "render/GameRenderer.hpp"
+#include "render/SoftRenderer.hpp"
 
 namespace {
 
@@ -329,6 +330,22 @@ void TextRenderer::renderText(const TextRenderer::TextInfo& ti,
         renderer.drawColour(
             colourBG, glm::vec4(ti.screenPosition - (ss / 3.f),
                                 glm::vec2(maxWidth, maxHeight) + (ss / 2.f)));
+    }
+
+    if (auto* soft = renderer.soft2D()) {
+        const TextureData* font =
+            renderer.getData().findSlotTexture("fonts", fontMetaData.textureName);
+        // Six vertices a glyph: [2] is its top left, [1] its bottom right.
+        for (size_t q = 0; q + 5 < geo.size(); q += 6) {
+            const auto& a = geo[q + 2];
+            const auto& b = geo[q + 1];
+            soft->quad2D(alignment.x + a.position.x, alignment.y + a.position.y,
+                         alignment.x + b.position.x, alignment.y + b.position.y,
+                         a.texcoord.x, a.texcoord.y, b.texcoord.x, b.texcoord.y,
+                         font, glm::vec4(a.colour, 1.f), true, true);
+        }
+        renderer.getRenderer().popDebugGroup();
+        return;
     }
 
     renderer.getRenderer().setUniform(
