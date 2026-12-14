@@ -89,6 +89,8 @@ GL also leaks into GameRenderer, WaterRenderer, MapRenderer, DebugDraw and the
 2. 2026-12-14 `37695e73`: one quantized BVH per collision model. Bullet 44.5 -> 27.6 MB.
 3. 2026-12-14 `a7c12eab`: Streamer. Staunton benchmark at RW_DRAWSCALE=0.4: heap 132 -> 60 MB, same world triangles. Of the 60 MB, about 17 MB is host only (benchmark stat vectors 8.6, GL shaders 5.6, window 2.8). `-n` and `-t` run 50 s without a crash. Fixed on the way: Payphone and Garage found their objects by "has a clump"; `LODcommyland` loads no atomic and was reloaded on every scan.
 
+Playtest 2026-12-14 (human, 5 min, new game, on foot and driving through Portland, RW_DRAWSCALE=0.4, build 3): no crash, no fall-through; "some pop-ins, as expected". Heap peak 272 MB, of which 204 MB is OpenRW decoding a whole radio-station WAV into memory (`SoundSource::decodeAndResampleFrames`). The badge streams audio from the card, so that does not count. Without it and the host-only GL, window and OpenAL parts: about 42 MB. Largest: textures 7.6, animations 7.5 (cutscene animations included), Bullet 5.1, COL 3.9, instances 3.8, models 2.9. Up to 448 of 8689 instances and 342 models resident.
+
 Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 of it btDefaultCollisionConfiguration pools), animations (loadIFP) 4.4, all COL data 3.9, 8689 InstanceObjects 3.75, OpenAL 3.4, models 2.6.
 
 ## Badge protocol
@@ -100,6 +102,8 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 (none for the badge yet)
 
 ## Lessons for the skill
+
+- OpenRW decodes a whole radio-station WAV into memory (204 MB on the host). Look at audio memory separately from the engine: a port streams it from the card anyway. Source: rwengine SoundSource::decodeAndResampleFrames, heaptrack 2026-12-14. Badge: no. Belongs: audio.md.
 
 - An engine's triangle count can hide a fixed GL cost: OpenRW's water grid and sky are about 33 k of each frame's 35 to 55 k. Count the world render list on its own before you judge a 3D engine for the badge. Source: host/openrw-render-stats.patch, 2026-12-14. Badge: no. Belongs: choosing.md.
 
