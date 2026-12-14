@@ -35,6 +35,10 @@ class GameObject {
 
 protected:
     void changeModelInfo(BaseModelInfo* next) {
+        if (next != modelinfo_) {
+            if (modelinfo_) modelinfo_->removeReference();
+            if (next) next->addReference();
+        }
         modelinfo_ = next;
     }
 

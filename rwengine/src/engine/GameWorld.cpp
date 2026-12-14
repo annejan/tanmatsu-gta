@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "engine/GameWorld.hpp"
 
 #ifdef _MSC_VER
@@ -98,6 +99,11 @@ GameWorld::GameWorld(Logger* log, GameData* dat)
     gContactProcessedCallback = ContactProcessedCallback;
     dynamicsWorld->setInternalTickCallback(PhysicsTickCallback, this);
     dynamicsWorld->setForceUpdateAllAabbs(false);
+
+    const char* stream = std::getenv("RW_STREAM");
+    if (!stream || std::string(stream) != "0") {
+        streamer = std::make_unique<Streamer>(this);
+    }
 }
 
 GameWorld::~GameWorld() {
@@ -116,7 +122,7 @@ bool GameWorld::placeItems(const std::string& name) {
     if (ipll.load(name)) {
         // Find the object.
         for (const auto& inst : ipll.m_instances) {
-            if (!createInstance(inst.id, inst.pos, inst.rot)) {
+            if (!createInstance(inst.id, inst.pos, inst.rot, true)) {
                 logger->error("World", "No object data for instance " +
                                            std::to_string(inst.id) + " in " +
                                            name);
@@ -134,12 +140,14 @@ bool GameWorld::placeItems(const std::string& name) {
 
 InstanceObject* GameWorld::createInstance(const uint16_t id,
                                           const glm::vec3& pos,
-                                          const glm::quat& rot) {
+                                          const glm::quat& rot,
+                                          bool streamed) {
     auto oi = data->findModelInfo<SimpleModelInfo>(id);
     if (oi) {
+        streamed = streamed && streamer;
         // Request loading of the model if it isn't loaded already.
-        /// @todo implment streaming properly
-        if (!oi->isLoaded()) {
+        // Streamed map instances load when the Streamer brings them in.
+        if (!streamed && !oi->isLoaded()) {
             data->loadModel(oi->id());
         }
 
@@ -158,7 +166,7 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
         }
 
         auto instance =
-            std::make_unique<InstanceObject>(this, pos, rot, glm::vec3(1.f), oi, dydata);
+            std::make_unique<InstanceObject>(this, pos, rot, glm::vec3(1.f), oi, dydata, streamed);
 
         auto ptr = instance.get();
 
@@ -166,6 +174,10 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
         allObjects.push_back(ptr);
 
         modelInstances.emplace(oi->name, ptr);
+
+        if (streamed) {
+            streamer->add(ptr);
+        }
 
         return ptr;
     }
@@ -510,6 +522,9 @@ GameObject* GameWorld::getBlipTarget(const BlipData& blip) const {
 }
 
 void GameWorld::destroyObject(GameObject* object) {
+    if (streamer && object->type() == GameObject::Instance) {
+        streamer->remove(static_cast<InstanceObject*>(object));
+    }
     auto& pool = getTypeObjectPool(object);
     pool.remove(object);
 
@@ -1050,7 +1065,9 @@ GameWorld::findOverlappingObjects(const glm::vec3 &center,
     auto checkObjects = [&](const auto& objects) {
         for (auto& p : objects) {
             const auto& object = p.second.get();
-            auto objectBounds = object->getClump()->getBoundingRadius();
+            // Streamed-out instances have no clump.
+            const auto& clump = object->getClump();
+            auto objectBounds = clump ? clump->getBoundingRadius() : 0.f;
             if (glm::distance(center, object->getPosition()) <
                 radius + objectBounds) {
                 overlapping.push_back(object);

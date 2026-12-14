@@ -22,6 +22,7 @@
 #include <data/Chase.hpp>
 #include <engine/Garage.hpp>
 #include <objects/ObjectTypes.hpp>
+#include <engine/Streamer.hpp>
 
 class btCollisionDispatcher;
 class btDefaultCollisionConfiguration;
@@ -114,7 +115,8 @@ public:
      */
     InstanceObject* createInstance(const uint16_t id, const glm::vec3& pos,
                                    const glm::quat& rot = glm::quat{
-                                       1.0f, 0.0f, 0.0f, 0.0f});
+                                       1.0f, 0.0f, 0.0f, 0.0f},
+                                   bool streamed = false);
 
     /**
      * @brief Creates an InstanceObject for use in the current Cutscene.
@@ -327,6 +329,9 @@ public:
     std::unique_ptr<btDbvtBroadphase> broadphase;
     std::unique_ptr<btSequentialImpulseConstraintSolver> solver;
     std::unique_ptr<btDiscreteDynamicsWorld> dynamicsWorld;
+
+    /// Streams IPL map instances around the player (null with RW_STREAM=0).
+    std::unique_ptr<Streamer> streamer;
 
     /**
      * @brief physicsNearCallback

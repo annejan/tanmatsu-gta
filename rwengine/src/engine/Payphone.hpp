@@ -19,7 +19,7 @@ class CharacterObject;
 
 class Payphone {
 private:
-    InstanceObject* object;
+    InstanceObject* object = nullptr;
     glm::vec3 position;
     GameWorld* engine;
     float callTimer = 0.f;

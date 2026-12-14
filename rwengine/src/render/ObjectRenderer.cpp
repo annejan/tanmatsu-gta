@@ -28,6 +28,10 @@
 
 #include <cstdlib>
 static const float kDrawDistanceFactor = 1.5f * (std::getenv("RW_DRAWSCALE") ? std::atof(std::getenv("RW_DRAWSCALE")) : 1.0f);
+float ObjectRenderer::drawDistanceFactor() {
+    return kDrawDistanceFactor;
+}
+
 static const float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
 #if 0  // There's no distance based culling for these types of objects yet
 static const float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;

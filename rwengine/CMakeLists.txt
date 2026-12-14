@@ -67,6 +67,8 @@ set(RWENGINE_SOURCES
     src/engine/GameState.hpp
     src/engine/GameWorld.cpp
     src/engine/GameWorld.hpp
+    src/engine/Streamer.cpp
+    src/engine/Streamer.hpp
     src/engine/Garage.cpp
     src/engine/Garage.hpp
     src/engine/Payphone.cpp

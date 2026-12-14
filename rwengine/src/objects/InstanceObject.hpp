@@ -36,7 +36,20 @@ public:
     InstanceObject(GameWorld* engine, const glm::vec3& pos,
                    const glm::quat& rot, const glm::vec3& scale,
                    BaseModelInfo* modelinfo,
-                   DynamicObjectData* dyn);
+                   DynamicObjectData* dyn, bool deferModel = false);
+
+    /// Load the model if needed, create the atomic and the collision body.
+    /// For instances created with deferModel (see Streamer).
+    void streamIn();
+    /// Drop the atomic and the collision body; the model may be unloaded.
+    void streamOut();
+    /// Change the model info only; the Streamer loads the model.
+    void setModelInfoDeferred(BaseModelInfo* next) {
+        changeModelInfo(next);
+    }
+    bool isStreamedIn() const {
+        return atomic_ != nullptr;
+    }
     ~InstanceObject() override;
 
     Type type() const override {

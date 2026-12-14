@@ -26,6 +26,9 @@ struct Geometry;
  */
 class ObjectRenderer {
 public:
+    /// Multiplier on IDE draw distances (1.5, times RW_DRAWSCALE).
+    static float drawDistanceFactor();
+
     ObjectRenderer(GameWorld* world, const ViewCamera& camera,
                    float renderAlpha)
         : m_world(world)

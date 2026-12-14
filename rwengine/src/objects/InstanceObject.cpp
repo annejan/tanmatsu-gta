@@ -23,7 +23,7 @@
 InstanceObject::InstanceObject(GameWorld* engine, const glm::vec3& pos,
                                const glm::quat& rot, const glm::vec3& scale,
                                BaseModelInfo* modelinfo,
-                               DynamicObjectData* dyn)
+                               DynamicObjectData* dyn, bool deferModel)
     : GameObject(engine, pos, rot, modelinfo)
     , scale(scale)
     , dynamics(dyn) {
@@ -31,7 +31,9 @@ InstanceObject::InstanceObject(GameWorld* engine, const glm::vec3& pos,
         return;
     }
 
-    changeModel(modelinfo);
+    if (!deferModel) {
+        changeModel(modelinfo);
+    }
     setPosition(pos);
     setRotation(rot);
 
@@ -198,7 +200,32 @@ void InstanceObject::setRotation(const glm::quat& r) {
     GameObject::setRotation(r);
 }
 
+void InstanceObject::streamIn() {
+    if (atomic_) {
+        return;
+    }
+    changeModel(getModelInfo<BaseModelInfo>());
+    setPosition(getPosition());
+    setRotation(getRotation());
+    if (body) {
+        body->getBulletBody()->setActivationState(ISLAND_SLEEPING);
+        if (static_) {
+            setStatic(true);
+        }
+    }
+}
+
+void InstanceObject::streamOut() {
+    body.reset();
+    atomic_.reset();
+    setModel(ClumpPtr{});
+}
+
 void InstanceObject::setStatic(bool s) {
+    static_ = s;
+    if (!body) {
+        return;
+    }
     int flags = body->getBulletBody()->getCollisionFlags();
 
     if (s) {

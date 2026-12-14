@@ -466,6 +466,34 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
             break;
         }
 
+        if (world->streamer) {
+            RW_PROFILE_SCOPEC("streamer", MP_DARKORANGE1);
+            // Around the player when there is one, so the ground is there
+            // before the first physics step; else around the camera.
+            glm::vec3 focus = currentCam.position;
+            if (auto player = world->getPlayer()) {
+                if (auto character = player->getCharacter()) {
+                    focus = character->getPosition();
+                }
+            }
+            world->streamer->update(focus);
+
+            static float statsTime = 0.f;
+            statsTime += deltaTime;
+            if (statsTime >= 5.f) {
+                statsTime = 0.f;
+                const auto& s = world->streamer->getStats();
+                log.info("Streamer",
+                         "resident " + std::to_string(s.resident) + "/" +
+                             std::to_string(s.registered) + " models " +
+                             std::to_string(s.modelsLoaded) + " slots " +
+                             std::to_string(s.slotsLoaded) + " pending " +
+                             std::to_string(s.pendingLoads) + " loads " +
+                             std::to_string(s.modelLoadsTotal) + " unloads " +
+                             std::to_string(s.modelUnloadsTotal));
+            }
+        }
+
         {
             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
             world->dynamicsWorld->stepSimulation(

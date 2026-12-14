@@ -196,6 +196,9 @@ public:
 
     void unload() override {
         model_ = nullptr;
+        for (auto& atomic : atomics_) {
+            atomic = nullptr;
+        }
     }
 
     enum {
