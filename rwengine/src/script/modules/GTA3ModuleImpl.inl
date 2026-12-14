@@ -18,7 +18,7 @@
 #include <script/ScriptMachine.hpp>
 #include <script/ScriptTypes.hpp>
 
-#include <boost/algorithm/string/predicate.hpp>
+#include <cctype>
 
 /**
     @brief NOP
@@ -9670,7 +9670,12 @@ void opcode_0363(const ScriptArguments& args, ScriptVec3 coord, const ScriptFloa
 
     	// Check if this instance has the correct model id, early out if it isn't
     	auto modelinfo = object->getModelInfo<BaseModelInfo>();
-    	if (!boost::iequals(modelinfo->name, modelName)) {
+    	const auto& n = modelinfo->name;
+    	if (n.size() != modelName.size() ||
+    	    !std::equal(n.begin(), n.end(), modelName.begin(), [](char x, char y) {
+    	        return std::tolower(static_cast<unsigned char>(x)) ==
+    	               std::tolower(static_cast<unsigned char>(y));
+    	    })) {
     		continue;
     	}
 

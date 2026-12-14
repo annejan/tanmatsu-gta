@@ -459,7 +459,7 @@ void mix(int16_t* out, size_t frames) {
         }
     }
     for (size_t i = 0; i < frames * 2; ++i) {
-        out[i] = static_cast<int16_t>(std::clamp(acc[i], -32768, 32767));
+        out[i] = static_cast<int16_t>(std::clamp<int32_t>(acc[i], -32768, 32767));
     }
 }
 

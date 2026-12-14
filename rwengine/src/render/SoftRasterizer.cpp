@@ -119,15 +119,15 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
                     (((v >> 16) & maskV) << shiftW) | ((u >> 16) & maskU);
                 const uint32_t t = Paletted ? palette[indices[i]] : texels[i];
                 const int ta = int(t >> 24);
-                const int va = std::clamp(a >> 16, 0, 255);
+                const int va = std::clamp<int32_t>(a >> 16, 0, 255);
                 if (va * ta > 255 * 1) {  // the shader discards alpha <= 1/255
-                    int cr = (std::clamp(r >> 16, 0, 511) * int(t & 0xFF) * 257) >> 16;
-                    int cg = (std::clamp(g >> 16, 0, 511) * int((t >> 8) & 0xFF) * 257) >> 16;
-                    int cb = (std::clamp(b >> 16, 0, 511) * int((t >> 16) & 0xFF) * 257) >> 16;
+                    int cr = (std::clamp<int32_t>(r >> 16, 0, 511) * int(t & 0xFF) * 257) >> 16;
+                    int cg = (std::clamp<int32_t>(g >> 16, 0, 511) * int((t >> 8) & 0xFF) * 257) >> 16;
+                    int cb = (std::clamp<int32_t>(b >> 16, 0, 511) * int((t >> 16) & 0xFF) * 257) >> 16;
                     cr = std::min(cr, 255);
                     cg = std::min(cg, 255);
                     cb = std::min(cb, 255);
-                    const int fg = std::clamp(fog >> 16, 0, 256);
+                    const int fg = std::clamp<int32_t>(fog >> 16, 0, 256);
                     cr += ((fogR - cr) * fg) >> 8;
                     cg += ((fogG - cg) * fg) >> 8;
                     cb += ((fogB - cb) * fg) >> 8;

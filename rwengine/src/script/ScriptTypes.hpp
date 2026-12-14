@@ -10,6 +10,7 @@
 #include <glm/vec3.hpp>
 
 #include <cstdint>
+#include <type_traits>
 #include <functional>
 #include <map>
 #include <string>
@@ -122,7 +123,8 @@ using ScriptFire = ScriptObjectType<int>;
 using ScriptSphere = ScriptObjectType<int>;
 
 /// @todo replace these with real enums
-using ScriptModelID = int;
+// ScriptModelID is declared above as int32_t: the same type on the host,
+// but long on RISC-V newlib, where a second "= int" does not compile.
 using ScriptPedType = int;
 using ScriptDrivingMode = int;
 using ScriptMission = int;
@@ -306,6 +308,12 @@ template <>
 ScriptFloat ScriptArguments::getParameter<ScriptFloat>(unsigned int arg) const;
 template <>
 ScriptInt ScriptArguments::getParameter<ScriptInt>(unsigned int arg) const;
+/// The other of int and long: opcodes take plain int parameters, and
+/// ScriptInt (int32_t) is long on RISC-V newlib.
+using ScriptOtherInt =
+    std::conditional_t<std::is_same_v<ScriptInt, int>, long, int>;
+template <>
+ScriptOtherInt ScriptArguments::getParameter<ScriptOtherInt>(unsigned int arg) const;
 template <>
 char const* ScriptArguments::getParameter<char const*>(unsigned int arg) const;
 template <>
@@ -322,6 +330,8 @@ ScriptFloat& ScriptArguments::getParameterRef<ScriptFloat>(
     unsigned int arg) const;
 template <>
 ScriptInt& ScriptArguments::getParameterRef<ScriptInt>(unsigned int arg) const;
+template <>
+ScriptOtherInt& ScriptArguments::getParameterRef<ScriptOtherInt>(unsigned int arg) const;
 
 ///////////////////////////////////////////////////////////
 // Script Object specialisations

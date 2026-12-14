@@ -430,7 +430,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
         m = translate(m, i.position);
         m = scale(
                 m, glm::vec3(i.radius +
-                             0.15f * sin(_renderWorld->getGameTime() * 5.f)));
+                             0.15f * std::sin(_renderWorld->getGameTime() * 5.f)));
 
         objectRenderer.renderClump(sphereModel.get(), m, nullptr, renderList);
     }

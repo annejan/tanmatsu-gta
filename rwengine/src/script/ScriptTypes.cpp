@@ -111,6 +111,11 @@ ScriptInt ScriptArguments::getParameter<ScriptInt>(unsigned int arg) const {
 }
 
 template <>
+ScriptOtherInt ScriptArguments::getParameter<ScriptOtherInt>(unsigned int arg) const {
+    return static_cast<ScriptOtherInt>(getParameters().at(arg).integerValue());
+}
+
+template <>
 const char* ScriptArguments::getParameter<const char*>(unsigned int arg) const {
     return getParameters().at(arg).string;
 }
@@ -156,6 +161,13 @@ ScriptFloat& ScriptArguments::getParameterRef<ScriptFloat>(
 template <>
 ScriptInt& ScriptArguments::getParameterRef<ScriptInt>(unsigned int arg) const {
     return *reinterpret_cast<ScriptInt*>(getParameters().at(arg).handleValue());
+}
+
+template <>
+ScriptOtherInt& ScriptArguments::getParameterRef<ScriptOtherInt>(unsigned int arg) const {
+    static_assert(sizeof(ScriptOtherInt) == sizeof(ScriptInt) || std::is_same_v<ScriptOtherInt, long>,
+                  "a script variable is 32 bits");
+    return *reinterpret_cast<ScriptOtherInt*>(getParameters().at(arg).handleValue());
 }
 
 template <>
