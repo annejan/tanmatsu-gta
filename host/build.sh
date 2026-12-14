@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build OpenRW for the host (Linux), with Bullet and glm from source.
 # Usage: host/build.sh            (configure if needed, then build)
-#        host/build.sh nogl       (build/host-nogl: RW_NO_GL + RW_SOFT_AUDIO, no OpenGL, OpenAL or FFmpeg)
+#        host/build.sh nogl       (build/host-nogl: RW_NO_GL, RW_SOFT_AUDIO, RW_NO_BOOST: no OpenGL, OpenAL, FFmpeg or Boost)
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEPS="$ROOT/build/host-deps"
@@ -27,7 +27,7 @@ B="$ROOT/build/host"
 EXTRA=""
 if [ "${1:-}" = nogl ]; then
     B="$ROOT/build/host-nogl"
-    EXTRA="-DRW_NO_GL=ON -DRW_SOFT_AUDIO=ON"
+    EXTRA="-DRW_NO_GL=ON -DRW_SOFT_AUDIO=ON -DRW_NO_BOOST=ON"
 fi
 # Configure every time, so a new option in EXTRA reaches an old build folder.
 if true; then

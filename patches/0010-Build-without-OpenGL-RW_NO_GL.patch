@@ -1,7 +1,7 @@
 From d8b7fae4ed7a99a7095fa8db6dd33c40ea02f63c Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 16:22:08 +0100
-Subject: [PATCH 10/11] Build without OpenGL (RW_NO_GL)
+Subject: [PATCH 10/12] Build without OpenGL (RW_NO_GL)
 
 A CMake option for machines without a GPU. gl/gen_gl_stub.py turns the
 GL loader header into gl_stub.c: every entry point is a stub, object

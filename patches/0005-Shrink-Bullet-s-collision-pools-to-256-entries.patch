@@ -1,7 +1,7 @@
 From 49ff9686bb5e1a30a96c8024baf66732e25d0442 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 13:21:01 +0100
-Subject: [PATCH 05/11] Shrink Bullet's collision pools to 256 entries
+Subject: [PATCH 05/12] Shrink Bullet's collision pools to 256 entries
 
 btDefaultCollisionConfiguration preallocates 4096 persistent manifolds
 and 4096 collision algorithms (4.2 MB). With streaming, only the bodies
