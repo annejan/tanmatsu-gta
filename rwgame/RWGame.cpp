@@ -28,7 +28,6 @@
 #include <objects/CharacterObject.hpp>
 #include <objects/VehicleObject.hpp>
 
-#include <boost/algorithm/string/predicate.hpp>
 #include <chrono>
 #include <functional>
 #include <iomanip>

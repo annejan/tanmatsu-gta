@@ -4,8 +4,14 @@
 
 #include <rw/debug.hpp>
 
+#ifndef RW_NO_BOOST
 #include <boost/property_tree/ini_parser.hpp>
 #include <boost/property_tree/ptree.hpp>
+#else
+#include <cstring>
+#include <fstream>
+#include <sstream>
+#endif
 
 #ifdef RW_WINDOWS
 #include <Shlobj.h>
@@ -14,6 +20,7 @@
 #include <platform/RWWindows.hpp>
 #endif
 
+#ifndef RW_NO_BOOST
 namespace po = boost::program_options;
 namespace pt = boost::property_tree;
 
@@ -157,6 +164,140 @@ std::ostream& RWArgumentParser::printHelp(std::ostream &os) const {
     return os << _desc;
 }
 
+#else
+
+// Without Boost: --name value, --name=value, -x value; flags take no value.
+namespace {
+
+/// The names in an argmask such as "width,w": the long one and the short one.
+bool argmask_matches(std::string_view mask, std::string_view arg) {
+    size_t start = 0;
+    while (start <= mask.size()) {
+        size_t end = mask.find(',', start);
+        if (end == std::string_view::npos) end = mask.size();
+        if (mask.substr(start, end - start) == arg) return true;
+        start = end + 1;
+    }
+    return false;
+}
+
+template <typename T>
+bool convert_arg(const std::string& s, T& out) {
+    std::istringstream is(s);
+    is >> out;
+    return !is.fail();
+}
+
+template <>
+bool convert_arg<std::string>(const std::string& s, std::string& out) {
+    out = s;
+    return true;
+}
+
+/// Sets dst (a T or an optional T) from the flag or its value.
+template <typename T, typename Dst>
+bool take_arg(Dst& dst, const std::string& arg, bool hasValue, std::string value,
+              int& i, int argc, const char* argv[]) {
+    if constexpr (std::is_same_v<bool, T>) {
+        dst = true;
+    } else {
+        if (!hasValue) {
+            if (i + 1 >= argc) {
+                std::cerr << "Error parsing arguments: " << arg << " needs a value\n";
+                return false;
+            }
+            value = argv[++i];
+        }
+        T v{};
+        if (!convert_arg(value, v)) {
+            std::cerr << "Error parsing arguments: bad value for " << arg << '\n';
+            return false;
+        }
+        dst = v;
+    }
+    return true;
+}
+
+}  // namespace
+
+RWArgumentParser::RWArgumentParser() = default;
+
+std::optional<RWArgConfigLayer> RWArgumentParser::parseArguments(int argc, const char* argv[]) const {
+    RWArgConfigLayer layer;
+#define RWARG(_RW_TYPE, _RW_NAME, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+    layer._RW_NAME = {};
+#define RWARG_OPT(...)
+#define RWCONFIGARG(...)
+#include "RWConfig.inc"
+#undef RWARG_OPT
+#undef RWCONFIGARG
+#undef RWARG
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        std::string value;
+        bool hasValue = false;
+        if (arg.rfind("--", 0) == 0) {
+            arg = arg.substr(2);
+            auto eq = arg.find('=');
+            if (eq != std::string::npos) {
+                value = arg.substr(eq + 1);
+                arg = arg.substr(0, eq);
+                hasValue = true;
+            }
+        } else if (arg.size() == 2 && arg[0] == '-') {
+            arg = arg.substr(1);
+        } else {
+            std::cerr << "Error parsing arguments: unexpected " << arg << '\n';
+            return std::nullopt;
+        }
+        bool matched = false;
+#define RW_TAKE_ARG(_RW_TYPE, _RW_NAME, _RW_ARGMASK)                                   \
+    if (!matched && argmask_matches(_RW_ARGMASK, arg)) {                               \
+        matched = true;                                                                \
+        if (!take_arg<_RW_TYPE>(layer._RW_NAME, arg, hasValue, value, i, argc, argv)) { \
+            return std::nullopt;                                                       \
+        }                                                                              \
+    }
+#define RWARG(_RW_TYPE, _RW_NAME, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+    RW_TAKE_ARG(_RW_TYPE, _RW_NAME, _RW_ARGMASK)
+#define RWARG_OPT(_RW_TYPE, _RW_NAME, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+    RW_TAKE_ARG(_RW_TYPE, _RW_NAME, _RW_ARGMASK)
+#define RWCONFIGARG(_RW_TYPE, _RW_NAME, _RW_DEFAULT, _RW_CONFPATH, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+    RW_TAKE_ARG(_RW_TYPE, _RW_NAME, _RW_ARGMASK)
+#include "RWConfig.inc"
+#undef RWCONFIGARG
+#undef RWARG_OPT
+#undef RWARG
+#undef RW_TAKE_ARG
+        if (!matched) {
+            std::cerr << "Error parsing arguments: unknown option " << arg << '\n';
+            return std::nullopt;
+        }
+    }
+
+    if (layer.noconfig && layer.configPath.has_value()) {
+        std::cerr << "Cannot set config path and noconfig at the same time.\n";
+        return std::nullopt;
+    }
+    return layer;
+}
+
+std::ostream& RWArgumentParser::printHelp(std::ostream &os) const {
+#define RWARG(_RW_TYPE, _RW_NAME, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+    os << "  " << _RW_ARGMASK << "  " << _RW_HELP << '\n';
+#define RWARG_OPT(...) RWARG(__VA_ARGS__)
+#define RWCONFIGARG(_RW_TYPE, _RW_NAME, _RW_DEFAULT, _RW_CONFPATH, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+    RWARG(_RW_TYPE, _RW_NAME, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP)
+#include "RWConfig.inc"
+#undef RWCONFIGARG
+#undef RWARG_OPT
+#undef RWARG
+    return os;
+}
+
+#endif  // RW_NO_BOOST
+
 RWConfigLayer buildDefaultConfigLayer() {
     RWConfigLayer layer;
 
@@ -208,6 +349,7 @@ std::filesystem::path RWConfigParser::getDefaultConfigPath() {
     return std::filesystem::path();
 }
 
+#ifndef RW_NO_BOOST
 namespace {
 
 void flatten_ptree_recursive(std::map<std::string, std::string> &map, const std::string &subkey, const pt::ptree &ptree) {
@@ -495,6 +637,191 @@ std::tuple<std::string, RWConfigParser::ParseResult> RWConfigParser::layerToStri
 
     return std::make_tuple(result, parseResult);
 }
+
+#else
+
+// Without Boost: a flat INI reader and writer for the RWCONFIGARG keys
+// ("section.key"); other keys are kept as unknown data.
+namespace {
+
+std::string trim(const std::string& s) {
+    auto b = s.find_first_not_of(" \t\r\n");
+    if (b == std::string::npos) return {};
+    auto e = s.find_last_not_of(" \t\r\n");
+    return s.substr(b, e - b + 1);
+}
+
+std::string stripComments(const std::string &str) {
+    auto s = std::string(str, 0, str.find_first_of(";#"));
+    return trim(s);
+}
+
+template <typename T>
+bool from_ini(const std::string& s, T& out) {
+    try {
+        if constexpr (std::is_same_v<T, std::string>) {
+            out = stripComments(s);
+        } else if constexpr (std::is_same_v<T, bool>) {
+            out = std::stoi(stripComments(s)) != 0;
+        } else if constexpr (std::is_same_v<T, int>) {
+            out = std::stoi(stripComments(s));
+        } else {
+            out = std::stof(stripComments(s));
+        }
+    } catch (std::exception&) {
+        return false;
+    }
+    return true;
+}
+
+template <typename T>
+std::string to_ini(const T& v) {
+    if constexpr (std::is_same_v<T, std::string>) {
+        return v;
+    } else if constexpr (std::is_same_v<T, bool>) {
+        return v ? "1" : "0";
+    } else {
+        return std::to_string(v);
+    }
+}
+
+bool read_ini(std::istream& in, std::map<std::string, std::string>& out,
+              size_t& errLine, std::string& err) {
+    std::string line, section;
+    size_t n = 0;
+    while (std::getline(in, line)) {
+        ++n;
+        std::string t = trim(line);
+        if (t.empty() || t[0] == ';' || t[0] == '#') continue;
+        if (t[0] == '[') {
+            auto e = t.find(']');
+            if (e == std::string::npos) {
+                errLine = n;
+                err = "unmatched '['";
+                return false;
+            }
+            section = trim(t.substr(1, e - 1));
+            continue;
+        }
+        auto eq = t.find('=');
+        if (eq == std::string::npos) {
+            errLine = n;
+            err = "'=' character not found in line";
+            return false;
+        }
+        std::string key = trim(t.substr(0, eq));
+        if (!section.empty()) key = section + "." + key;
+        if (out.count(key)) {
+            errLine = n;
+            err = "duplicate key name";
+            return false;
+        }
+        out[key] = trim(t.substr(eq + 1));
+    }
+    return true;
+}
+
+void write_ini(std::ostream& os, const std::map<std::string, std::string>& kv) {
+    std::string section = "\x01";
+    for (const auto& [key, value] : kv) {
+        auto dot = key.find('.');
+        std::string sec = dot == std::string::npos ? "" : key.substr(0, dot);
+        std::string name = dot == std::string::npos ? key : key.substr(dot + 1);
+        if (sec != section) {
+            if (section != "\x01") os << '\n';
+            if (!sec.empty()) os << '[' << sec << "]\n";
+            section = sec;
+        }
+        os << name << '=' << value << '\n';
+    }
+}
+
+std::map<std::string, std::string> layer_to_map(const RWConfigLayer& layer) {
+    std::map<std::string, std::string> kv;
+#define RWCONFIGARG(_RW_TYPE, _RW_NAME, _RW_DEFAULT, _RW_CONFPATH, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+    if (layer._RW_NAME.has_value()) kv[_RW_CONFPATH] = to_ini<_RW_TYPE>(*layer._RW_NAME);
+#define RWARG(...)
+#define RWARG_OPT(...)
+#include "RWConfig.inc"
+#undef RWARG_OPT
+#undef RWARG
+#undef RWCONFIGARG
+    return kv;
+}
+
+}  // namespace
+
+std::tuple<RWConfigLayer, RWConfigParser::ParseResult> RWConfigParser::loadFile(const std::filesystem::path &path) const {
+    ParseResult parseResult(path.string(), "<internal>");
+    RWConfigLayer layer;
+    std::ifstream in(path);
+    std::map<std::string, std::string> kv;
+    size_t errLine = 0;
+    std::string err;
+    if (!in) {
+        parseResult.failInputFile(0, "cannot open file");
+    } else if (!read_ini(in, kv, errLine, err)) {
+        parseResult.failInputFile(errLine, err);
+    } else {
+#define RWCONFIGARG(_RW_TYPE, _RW_NAME, _RW_DEFAULT, _RW_CONFPATH, _RW_CATEGORY, _RW_ARGMASK, _RW_ARGMETA, _RW_HELP) \
+        if (auto it = kv.find(_RW_CONFPATH); it != kv.end()) {                                                \
+            _RW_TYPE v{};                                                                                     \
+            if (from_ini<_RW_TYPE>(it->second, v)) {                                                          \
+                layer._RW_NAME = v;                                                                           \
+            } else {                                                                                          \
+                parseResult.failInvalidData(_RW_CONFPATH);                                                    \
+            }                                                                                                 \
+            kv.erase(it);                                                                                     \
+        }
+#define RWARG(...)
+#define RWARG_OPT(...)
+#include "RWConfig.inc"
+#undef RWARG_OPT
+#undef RWARG
+#undef RWCONFIGARG
+        parseResult.setUnknownData(kv);
+    }
+    if (parseResult.type() == ParseResult::UNINITIALIZED) {
+        parseResult.markGood();
+    }
+    return std::make_tuple(layer, parseResult);
+}
+
+RWConfigParser::ParseResult RWConfigParser::saveFile(const std::filesystem::path &path,
+        const RWConfigLayer &layer, const std::map<std::string, std::string> &extra) const {
+    ParseResult parseResult("<internal>", path.string());
+    auto kv = layer_to_map(layer);
+    for (const auto &[key, value] : extra) {
+        if (kv.count(key) != 0u) {
+            parseResult.failInvalidData(key);
+        }
+        kv[key] = value;
+    }
+    std::ofstream os(path);
+    if (!os) {
+        parseResult.failOutputFile(0, "cannot open file");
+    } else {
+        write_ini(os, kv);
+    }
+    if (parseResult.type() == ParseResult::UNINITIALIZED) {
+        parseResult.markGood();
+    }
+    return parseResult;
+}
+
+RWConfigParser::ParseResult RWConfigParser::saveFile(const std::filesystem::path &path, const RWConfigLayer &layer) const {
+    return saveFile(path, layer, {});
+}
+
+std::tuple<std::string, RWConfigParser::ParseResult> RWConfigParser::layerToString(const RWConfigLayer &layer) const {
+    ParseResult parseResult("<internal>", "<string>");
+    std::ostringstream oss;
+    write_ini(oss, layer_to_map(layer));
+    parseResult.markGood();
+    return std::make_tuple(oss.str(), parseResult);
+}
+
+#endif  // RW_NO_BOOST
 
 RWConfigParser::ParseResult::ParseResult(const std::string &source, const std::string &destination)
     : m_result(ErrorType::UNINITIALIZED)

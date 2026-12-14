@@ -4,7 +4,6 @@
 #include "GameWindow.hpp"
 #include "RWConfig.hpp"
 
-#include <boost/program_options.hpp>
 
 class Logger;
 

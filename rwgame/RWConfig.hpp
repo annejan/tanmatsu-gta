@@ -1,7 +1,9 @@
 #ifndef RWGAME_RWCONFIG_HPP
 #define RWGAME_RWCONFIG_HPP
 
+#ifndef RW_NO_BOOST
 #include <boost/program_options.hpp>
+#endif
 
 #include <array>
 #include <filesystem>
@@ -94,7 +96,9 @@ public:
 };
 
 class RWArgumentParser {
+#ifndef RW_NO_BOOST
     boost::program_options::options_description _desc;
+#endif
 public:
     enum Category {
         CONFIG,

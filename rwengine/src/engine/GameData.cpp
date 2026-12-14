@@ -1,5 +1,6 @@
 #include "engine/GameData.hpp"
 
+
 #include <algorithm>
 #include <cctype>
 #include <cmath>
@@ -10,7 +11,6 @@
 #include <sstream>
 #include <stdexcept>
 
-#include <boost/algorithm/string/predicate.hpp>
 
 #include <data/Clump.hpp>
 #include <rw/casts.hpp>
@@ -32,6 +32,16 @@
 #include "loaders/GenericDATLoader.hpp"
 #include "loaders/LoaderGXT.hpp"
 #include "platform/FileIndex.hpp"
+
+namespace {
+bool iequalsAscii(const std::string& a, const std::string& b) {
+    return a.size() == b.size() &&
+           std::equal(a.begin(), a.end(), b.begin(), [](char x, char y) {
+               return std::tolower(static_cast<unsigned char>(x)) ==
+                      std::tolower(static_cast<unsigned char>(y));
+           });
+}
+}  // namespace
 
 GameData::GameData(Logger* log, const std::filesystem::path& path)
     : datpath(path), logger(log) {
@@ -156,7 +166,7 @@ void GameData::loadIDE(const std::string& path) {
 uint16_t GameData::findModelObject(const std::string model) {
     auto defit = std::find_if(modelinfo.begin(), modelinfo.end(),
                               [&](const decltype(modelinfo)::value_type& d) {
-                                  return boost::iequals(d.second->name, model);
+                                  return iequalsAscii(d.second->name, model);
                               });
     if (defit != modelinfo.end()) return defit->first;
     return -1;
@@ -464,7 +474,7 @@ void GameData::loadModelFile(const std::string& name) {
             if (info->type() != ModelDataType::SimpleInfo) {
                 continue;
             }
-            if (boost::iequals(info->name, name)) {
+            if (iequalsAscii(info->name, name)) {
                 auto simple = static_cast<SimpleModelInfo*>(info);
                 simple->setAtomic(m, lod, atomic);
                 auto identity = std::make_shared<ModelFrame>();

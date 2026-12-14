@@ -67,9 +67,14 @@ target_link_libraries(librwgame
     PUBLIC
         openrw::interface
         rwengine
-        Boost::program_options
         SDL2::SDL2
     )
+
+if(RW_NO_BOOST)
+    target_compile_definitions(librwgame PUBLIC RW_NO_BOOST)
+else()
+    target_link_libraries(librwgame PUBLIC Boost::program_options)
+endif()
 
 target_compile_definitions(librwgame
     PUBLIC
