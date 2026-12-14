@@ -26,10 +26,11 @@
 #include <rw_mingw.hpp>
 #endif
 
-constexpr float kDrawDistanceFactor = 1.5f;
-constexpr float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
+#include <cstdlib>
+static const float kDrawDistanceFactor = 1.5f * (std::getenv("RW_DRAWSCALE") ? std::atof(std::getenv("RW_DRAWSCALE")) : 1.0f);
+static const float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
 #if 0  // There's no distance based culling for these types of objects yet
-constexpr float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;
+static const float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;
 #endif
 constexpr float kMagicLODDistance = 330.f;
 constexpr float kVehicleLODDistance = 70.f;

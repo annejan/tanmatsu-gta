@@ -2,6 +2,8 @@
 #define _RWENGINE_OPENGLRENDERER_HPP_
 
 #include <cstddef>
+extern size_t g_statTris, g_statDraws, g_statObjTris;
+#include <cstddef>
 #include <cstdint>
 #include <map>
 #include <memory>

@@ -1,3 +1,6 @@
+#include <algorithm>
+#include <vector>
+#include <render/OpenGLRenderer.hpp>
 #include "BenchmarkState.hpp"
 #include <engine/GameState.hpp>
 #include "RWGame.hpp"
@@ -60,6 +63,8 @@ void BenchmarkState::enter() {
 }
 
 void BenchmarkState::exit() {
+    auto pct = [](std::vector<size_t> v, double q) { std::sort(v.begin(), v.end()); return v.empty() ? 0 : v[size_t(q * (v.size() - 1))]; };
+    std::cout << "TRIS p50 " << pct(statTris, .5) << " p90 " << pct(statTris, .9) << " max " << pct(statTris, 1) << "  DRAWS p50 " << pct(statDraws, .5) << " p90 " << pct(statDraws, .9) << " max " << pct(statDraws, 1) << "  OBJTRIS p50 " << pct(statObj, .5) << " p90 " << pct(statObj, .9) << "\n";
     std::cout << "Results =============\n"
               << "Benchmark: " << benchfile << "\n"
               << "Frames: " << frameCounter << "\n"
@@ -94,6 +99,8 @@ void BenchmarkState::tick(float dt) {
 
 void BenchmarkState::draw(GameRenderer& r) {
     frameCounter++;
+    statTris.push_back(g_statTris); statDraws.push_back(g_statDraws); statObj.push_back(g_statObjTris); g_statObjTris = 0;
+    g_statTris = 0; g_statDraws = 0;
     State::draw(r);
 }
 

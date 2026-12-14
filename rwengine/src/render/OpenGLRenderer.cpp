@@ -336,6 +336,8 @@ void OpenGLRenderer::setDrawState(const glm::mat4& model, DrawBuffer* draw,
     uploadUBO(UBOObject, objectData);
 
     drawCounter++;
+    g_statDraws++;
+    g_statTris += (draw->getFaceType() == GL_TRIANGLES) ? p.count / 3 : (p.count > 2 ? p.count - 2 : 0);
 #ifdef RW_GRAPHICS_STATS
     if (currentDebugDepth > 0) {
         profileInfo[currentDebugDepth - 1].draws++;
@@ -343,6 +345,8 @@ void OpenGLRenderer::setDrawState(const glm::mat4& model, DrawBuffer* draw,
     }
 #endif
 }
+
+size_t g_statTris = 0, g_statDraws = 0, g_statObjTris = 0;
 
 void OpenGLRenderer::draw(const glm::mat4& model, DrawBuffer* draw,
                           const Renderer::DrawParameters& p) {
@@ -406,7 +410,9 @@ void OpenGLRenderer::drawBatched(const RenderList& list) {
 	}
 #else
     for (auto& ri : list) {
+        size_t before = g_statTris;
         draw(ri.model, ri.dbuff, ri.drawInfo);
+        g_statObjTris += g_statTris - before;
     }
 #endif
 }

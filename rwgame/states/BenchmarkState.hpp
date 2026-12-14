@@ -24,6 +24,7 @@ class BenchmarkState final : public State {
     std::string benchfile;
 
     float benchmarkTime{0.f};
+    std::vector<size_t> statTris, statDraws, statObj;
     float duration{0.f};
     uint32_t frameCounter{0};
 
