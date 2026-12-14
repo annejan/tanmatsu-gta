@@ -1,7 +1,7 @@
 From b6e402929f2ef714bcde5780d2053ede99de4fec Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 12:56:24 +0100
-Subject: [PATCH 01/14] Count triangles and draws per frame; RW_DRAWSCALE
+Subject: [PATCH 01/15] Count triangles and draws per frame; RW_DRAWSCALE
  scales draw distance
 
 Host instrumentation for the Tanmatsu port. The benchmark state prints

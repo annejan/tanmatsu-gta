@@ -1,0 +1,344 @@
+From 62dcdb2909f99b5f92ebd1de986f874b3cc0e802 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Tue, 15 Dec 2026 00:35:48 +0100
+Subject: [PATCH 15/15] Soft 2D: text, rectangles, splash and letterbox without
+ GL
+
+With RW_NO_GL the 2D parts drew through the GL stubs and showed
+nothing. SoftRenderer::quad2D() draws a textured, tinted quad in
+window pixels into the raster; GameRenderer::drawRect (HUD icons,
+fades, backgrounds), renderSplash, renderLetterbox and the text
+renderer use it when soft2D() says so. Text takes only the font's
+alpha (soft::State::alphaOnly), as its shader does. The radar
+(MapRenderer) still draws through GL only.
+
+Also: in a cutscene the streamer follows the camera, not the player
+(the intro's city was empty), and RW_SHOTS=dir writes the frame as
+a PPM every 2 seconds.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/GameRenderer.cpp   | 68 +++++++++++++++++++++-----
+ rwengine/src/render/GameRenderer.hpp   |  4 ++
+ rwengine/src/render/SoftRasterizer.cpp |  6 ++-
+ rwengine/src/render/SoftRasterizer.hpp |  1 +
+ rwengine/src/render/SoftRenderer.cpp   | 24 +++++++++
+ rwengine/src/render/SoftRenderer.hpp   | 11 +++++
+ rwengine/src/render/TextRenderer.cpp   | 17 +++++++
+ rwgame/RWGame.cpp                      | 30 +++++++++++-
+ 8 files changed, 144 insertions(+), 17 deletions(-)
+
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 92e8dc2e..dd792539 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -247,19 +247,7 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+ 
+     culled = 0;
+ 
+-    if (!softRenderer) {
+-        const char* s = std::getenv("RW_SOFT");
+-#ifdef RW_NO_GL
+-        if (!s) s = "1";  // no GPU: always the software renderer
+-#endif
+-        if (s) {
+-            if (s[0] == '2') {
+-                softRenderer = std::make_unique<SoftRenderer>(800, 480);
+-            } else if (s[0] != '0') {
+-                softRenderer = std::make_unique<SoftRenderer>(400, 240);
+-            }
+-        }
+-    }
++    ensureSoftRenderer();
+ 
+     if (softRenderer) {
+         softRenderer->beginFrame(sceneParams, weather.skyTopColor,
+@@ -504,6 +492,14 @@ void GameRenderer::renderSplash(GameWorld* world, GLuint splashTexName, glm::u16
+ 
+     glm::vec4 fadeNormed(fc.r / 255.f, fc.g / 255.f, fc.b / 255.f, a);
+ 
++    if (auto* soft = soft2D()) {
++        const auto vp = glm::vec2(renderer->getViewport());
++        const TextureData* tex = splashTexName ? TextureData::lookup(splashTexName) : nullptr;
++        const glm::vec4 tint = tex ? glm::vec4(1.f, 1.f, 1.f, a) : fadeNormed;
++        soft->quad2D(0.f, 0.f, vp.x, vp.y, 0.f, 0.f, 1.f, 1.f, tex, tint, true);
++        return;
++    }
++
+     renderer->useProgram(ssRectProg.get());
+     renderer->setUniform(ssRectProg.get(), "colour", fadeNormed);
+     renderer->setUniform(ssRectProg.get(), "size", glm::vec2{1.f, 1.f});
+@@ -519,6 +515,7 @@ void GameRenderer::renderSplash(GameWorld* world, GLuint splashTexName, glm::u16
+ }
+ 
+ void GameRenderer::renderPostProcess() {
++    if (soft2D()) return;  // the window shows the raster
+     glBindFramebuffer(GL_FRAMEBUFFER, 0);
+     glStencilMask(0xFF);
+     glClearStencil(0x00);
+@@ -600,7 +597,44 @@ void GameRenderer::drawColour(const glm::vec4& colour, glm::vec4 extents) {
+     drawRect(colour, nullptr, extents);
+ }
+ 
++void GameRenderer::ensureSoftRenderer() {
++    if (softRenderer) return;
++    const char* s = std::getenv("RW_SOFT");
++#ifdef RW_NO_GL
++    if (!s) s = "1";  // no GPU: always the software renderer
++#endif
++    if (s) {
++        if (s[0] == '2') {
++            softRenderer = std::make_unique<SoftRenderer>(800, 480);
++        } else if (s[0] != '0') {
++            softRenderer = std::make_unique<SoftRenderer>(400, 240);
++        }
++    }
++}
++
++SoftRenderer* GameRenderer::soft2D() {
++#ifdef RW_NO_GL
++    ensureSoftRenderer();
++    if (softRenderer) {
++        const auto& vp = renderer->getViewport();
++        softRenderer->setWindowSize(vp.x, vp.y);
++    }
++    return softRenderer.get();
++#else
++    return nullptr;
++#endif
++}
++
+ void GameRenderer::drawRect(const glm::vec4& colour, TextureData* texture, glm::vec4& extents) {
++    if (auto* soft = soft2D()) {
++        // ssRect: rgb = colour.rgb + texture.rgb, a = colour.a * texture.a;
++        // textured rects pass a black colour.
++        const glm::vec4 tint = texture ? glm::vec4(1.f, 1.f, 1.f, colour.a) : colour;
++        soft->quad2D(extents.x, extents.y, extents.x + extents.z,
++                     extents.y + extents.w, 0.f, 0.f, 1.f, 1.f, texture, tint,
++                     true);
++        return;
++    }
+     // Move into NDC
+     extents.x /= renderer->getViewport().x;
+     extents.y /= renderer->getViewport().y;
+@@ -628,6 +662,14 @@ void GameRenderer::drawRect(const glm::vec4& colour, TextureData* texture, glm::
+ 
+ void GameRenderer::renderLetterbox() {
+     constexpr float cinematicExperienceSize = 0.15f;
++    if (auto* soft = soft2D()) {
++        const auto vp = glm::vec2(renderer->getViewport());
++        const float bar = vp.y * cinematicExperienceSize;
++        const glm::vec4 black(0.f, 0.f, 0.f, 1.f);
++        soft->quad2D(0.f, 0.f, vp.x, bar, 0.f, 0.f, 1.f, 1.f, nullptr, black, false);
++        soft->quad2D(0.f, vp.y - bar, vp.x, vp.y, 0.f, 0.f, 1.f, 1.f, nullptr, black, false);
++        return;
++    }
+     renderer->useProgram(ssRectProg.get());
+     renderer->setUniform(ssRectProg.get(), "colour", glm::vec4{0.f, 0.f, 0.f, 1.f});
+     renderer->setUniform(ssRectProg.get(), "size", glm::vec2{1.f, cinematicExperienceSize});
+diff --git a/rwengine/src/render/GameRenderer.hpp b/rwengine/src/render/GameRenderer.hpp
+index a7fdb00a..63921cc1 100644
+--- a/rwengine/src/render/GameRenderer.hpp
++++ b/rwengine/src/render/GameRenderer.hpp
+@@ -122,6 +122,10 @@ public:
+     std::unique_ptr<SoftRenderer> softRenderer;
+     /// Scale the software frame onto the current GL framebuffer.
+     void presentSoft();
++    /// The software renderer, when it draws the 2D parts too (RW_NO_GL);
++    /// null when GL draws them.
++    SoftRenderer* soft2D();
++    void ensureSoftRenderer();
+ 
+     Renderer& getRenderer() {
+         return *renderer;
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 2cd15c29..12182c39 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -77,6 +77,7 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
+     const uint32_t* texels = tex.texels;
+     const uint8_t* indices = tex.indices;
+     const uint32_t* palette = tex.palette;
++    const uint32_t alphaOnly = st.alphaOnly ? 0x00FFFFFFu : 0u;
+     const int shiftW = __builtin_ctz(unsigned(tex.width));
+     const uint32_t maskU = uint32_t(tex.width - 1);
+     const uint32_t maskV = uint32_t(tex.height - 1);
+@@ -117,7 +118,7 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
+             if (!st.depthTest || z > zrow[x]) {
+                 const uint32_t i =
+                     (((v >> 16) & maskV) << shiftW) | ((u >> 16) & maskU);
+-                const uint32_t t = Paletted ? palette[indices[i]] : texels[i];
++                const uint32_t t = (Paletted ? palette[indices[i]] : texels[i]) | alphaOnly;
+                 const int ta = int(t >> 24);
+                 const int va = std::clamp<int32_t>(a >> 16, 0, 255);
+                 if (va * ta > 255 * 1) {  // the shader discards alpha <= 1/255
+@@ -251,7 +252,8 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
+                     const float wv = 1.f / invW;
+                     const int tx = wrap(int(std::floor(f[1] * wv * tw)), tex->width);
+                     const int ty = wrap(int(std::floor(f[2] * wv * th)), tex->height);
+-                    const uint32_t t = tex->at(size_t(ty) * tex->width + tx);
++                    const uint32_t t = tex->at(size_t(ty) * tex->width + tx) |
++                                       (st.alphaOnly ? 0x00FFFFFFu : 0u);
+                     r *= float(t & 0xFF) * (1.f / 255.f);
+                     g *= float((t >> 8) & 0xFF) * (1.f / 255.f);
+                     bl *= float((t >> 16) & 0xFF) * (1.f / 255.f);
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index ad1cc909..ee336800 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -34,6 +34,7 @@ struct State {
+     Blend blend = Blend::None;
+     bool depthTest = true;
+     bool depthWrite = true;
++    bool alphaOnly = false;  ///< take only the texture's alpha (text)
+     float fogR = 0.f, fogG = 0.f, fogB = 0.f;  ///< 0..255
+ };
+ 
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 06061ace..adb96efb 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -278,3 +278,27 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
+         }
+     }
+ }
++
++void SoftRenderer::quad2D(float x0, float y0, float x1, float y1, float u0,
++                          float v0, float u1, float v1,
++                          const TextureData* texture, const glm::vec4& colour,
++                          bool blend, bool alphaOnly) {
++    const float sx = float(rasterizer.width()) / float(windowW ? windowW : rasterizer.width());
++    const float sy = float(rasterizer.height()) / float(windowH ? windowH : rasterizer.height());
++    soft::Texture tex;
++    soft::State st;
++    st.texture = softTexture(texture, tex) ? &tex : nullptr;
++    st.blend = blend ? soft::Blend::Alpha : soft::Blend::None;
++    st.depthTest = false;
++    st.depthWrite = false;
++    st.alphaOnly = alphaOnly;
++    const float r = colour.r * 255.f, g = colour.g * 255.f,
++                b = colour.b * 255.f, a = colour.a * 255.f;
++    auto v = [&](float x, float y, float u, float vv) {
++        return soft::Vertex{x * sx, y * sy, 1.f, u, vv, r, g, b, a, 0.f};
++    };
++    const soft::Vertex tl = v(x0, y0, u0, v0), tr = v(x1, y0, u1, v0),
++                       bl = v(x0, y1, u0, v1), br = v(x1, y1, u1, v1);
++    rasterizer.triangle(st, tl, tr, bl);
++    rasterizer.triangle(st, tr, br, bl);
++}
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index a8e5e346..f0be0144 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -42,6 +42,16 @@ public:
+         }
+     }
+ 
++    /// 2D on top of the frame, in window pixels (x right, y down), scaled
++    /// to the raster. Colour 0..1, times the texture (or its alpha only).
++    void setWindowSize(int width, int height) {
++        windowW = width > 0 ? width : rasterizer.width();
++        windowH = height > 0 ? height : rasterizer.height();
++    }
++    void quad2D(float x0, float y0, float x1, float y1, float u0, float v0,
++                float u1, float v1, const TextureData* texture,
++                const glm::vec4& colour, bool blend, bool alphaOnly = false);
++
+     soft::Rasterizer& raster() {
+         return rasterizer;
+     }
+@@ -56,6 +66,7 @@ public:
+     Stats stats;
+ 
+ private:
++    int windowW = 0, windowH = 0;
+     struct ClipVertex {
+         glm::vec4 clip;
+         glm::vec2 uv;
+diff --git a/rwengine/src/render/TextRenderer.cpp b/rwengine/src/render/TextRenderer.cpp
+index 7748e760..f391faac 100644
+--- a/rwengine/src/render/TextRenderer.cpp
++++ b/rwengine/src/render/TextRenderer.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include "engine/GameData.hpp"
+ #include "render/GameRenderer.hpp"
++#include "render/SoftRenderer.hpp"
+ 
+ namespace {
+ 
+@@ -331,6 +332,22 @@ void TextRenderer::renderText(const TextRenderer::TextInfo& ti,
+                                 glm::vec2(maxWidth, maxHeight) + (ss / 2.f)));
+     }
+ 
++    if (auto* soft = renderer.soft2D()) {
++        const TextureData* font =
++            renderer.getData().findSlotTexture("fonts", fontMetaData.textureName);
++        // Six vertices a glyph: [2] is its top left, [1] its bottom right.
++        for (size_t q = 0; q + 5 < geo.size(); q += 6) {
++            const auto& a = geo[q + 2];
++            const auto& b = geo[q + 1];
++            soft->quad2D(alignment.x + a.position.x, alignment.y + a.position.y,
++                         alignment.x + b.position.x, alignment.y + b.position.y,
++                         a.texcoord.x, a.texcoord.y, b.texcoord.x, b.texcoord.y,
++                         font, glm::vec4(a.colour, 1.f), true, true);
++        }
++        renderer.getRenderer().popDebugGroup();
++        return;
++    }
++
+     renderer.getRenderer().setUniform(
+         textShader.get(), "proj", renderer.getRenderer().get2DProjection());
+     renderer.getRenderer().setUniformTexture(textShader.get(), "fontTexture", 0);
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index 7c28ce80..09d42ca2 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -451,6 +451,29 @@ int RWGame::run() {
+         if (auto& soft = getRenderer().softRenderer) {
+             auto& raster = soft->raster();
+             getWindow().present(raster.colour(), raster.width(), raster.height());
++            // RW_SHOTS=dir: the frame as a PPM every 2 seconds, to look at
++            // menus and the HUD without a person at the window.
++            static const char* shots = std::getenv("RW_SHOTS");
++            static auto lastShot = chrono::steady_clock::now();
++            static int shot = 0;
++            if (shots && currentFrame - lastShot > chrono::seconds(2)) {
++                lastShot = currentFrame;
++                char path[512];
++                std::snprintf(path, sizeof(path), "%s/shot%03d.ppm", shots, shot++);
++                if (FILE* f = std::fopen(path, "wb")) {
++                    std::fprintf(f, "P6\n%d %d\n255\n", raster.width(), raster.height());
++                    const uint16_t* px = raster.colour();
++                    for (int i = 0; i < raster.width() * raster.height(); ++i) {
++                        const uint16_t c = px[i];
++                        const unsigned char rgb[3] = {
++                            static_cast<unsigned char>((c >> 11) << 3),
++                            static_cast<unsigned char>(((c >> 5) & 63) << 2),
++                            static_cast<unsigned char>((c & 31) << 3)};
++                        std::fwrite(rgb, 1, 3, f);
++                    }
++                    std::fclose(f);
++                }
++            }
+         }
+ #endif
+         getWindow().swap();
+@@ -477,9 +500,12 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
+         if (world->streamer) {
+             RW_PROFILE_SCOPEC("streamer", MP_DARKORANGE1);
+             // Around the player when there is one, so the ground is there
+-            // before the first physics step; else around the camera.
++            // before the first physics step; else, and in a cutscene (its
++            // camera is far from the player), around the camera.
+             glm::vec3 focus = currentCam.position;
+-            if (auto player = world->getPlayer()) {
++            auto player = world->getPlayer();
++            if (world->state->currentCutscene) player = nullptr;
++            if (player) {
+                 if (auto character = player->getCharacter()) {
+                     focus = character->getPosition();
+                 }
+-- 
+2.56.1
+
