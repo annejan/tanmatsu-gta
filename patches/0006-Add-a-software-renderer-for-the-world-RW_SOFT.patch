@@ -1,7 +1,7 @@
 From 692924af5caff608819f0e84e276398cfcb6aced Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 14:02:46 +0100
-Subject: [PATCH 6/9] Add a software renderer for the world (RW_SOFT)
+Subject: [PATCH 06/10] Add a software renderer for the world (RW_SOFT)
 
 soft::Rasterizer draws triangles into an RGB565 colour buffer with a
 1/w depth buffer, with no GL: perspective-correct texture coordinates,

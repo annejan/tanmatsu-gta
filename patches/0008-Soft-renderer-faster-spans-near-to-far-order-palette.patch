@@ -1,8 +1,8 @@
 From e9d8ed9502c144e24fa5eebcaf2b42e93451217b Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 15:27:09 +0100
-Subject: [PATCH 8/9] Soft renderer: faster spans, near-to-far order, paletted
- textures
+Subject: [PATCH 08/10] Soft renderer: faster spans, near-to-far order,
+ paletted textures
 
 - Opaque draws go near to far in soft mode: 22-30% fewer pixels written
   in the Staunton benchmark.
