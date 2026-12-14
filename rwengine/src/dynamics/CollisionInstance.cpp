@@ -92,19 +92,23 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
     auto& verts = collision->vertices;
     auto& faces = collision->faces;
     if (!verts.empty() && !faces.empty()) {
-        m_vertArray = std::make_unique<btTriangleIndexVertexArray>(
-            static_cast<int>(faces.size()),
-            reinterpret_cast<int*>(faces.data()),
-            static_cast<int>(sizeof(CollisionModel::Triangle)),
-            static_cast<int>(verts.size()),
-            reinterpret_cast<float*>(verts.data()),
-            static_cast<int>(sizeof(glm::vec3)));
-        auto trishape =
-            std::make_unique<btBvhTriangleMeshShape>(m_vertArray.get(), false);
-        trishape->setMargin(0.05f);
-        cmpShape->addChildShape(t, trishape.get());
-
-        m_shapes.push_back(std::move(trishape));
+        if (!collision->sharedMeshShape) {
+            auto vertArray = std::make_shared<btTriangleIndexVertexArray>(
+                static_cast<int>(faces.size()),
+                reinterpret_cast<int*>(faces.data()),
+                static_cast<int>(sizeof(CollisionModel::Triangle)),
+                static_cast<int>(verts.size()),
+                reinterpret_cast<float*>(verts.data()),
+                static_cast<int>(sizeof(glm::vec3)));
+            auto trishape =
+                std::make_shared<btBvhTriangleMeshShape>(vertArray.get(), true);
+            trishape->setMargin(0.05f);
+            collision->sharedMeshData = vertArray;
+            collision->sharedMeshShape = trishape;
+        }
+        m_sharedMesh = collision->sharedMeshShape;
+        cmpShape->addChildShape(
+            t, static_cast<btBvhTriangleMeshShape*>(m_sharedMesh.get()));
     }
 
     m_collisionHeight = colMax - colMin;

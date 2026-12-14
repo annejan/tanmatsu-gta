@@ -57,6 +57,8 @@ private:
     std::unique_ptr<btCompoundShape> cmpShape;
     std::vector<std::unique_ptr<btCollisionShape>> m_shapes;
     std::unique_ptr<btTriangleIndexVertexArray> m_vertArray;
+    /// The model's shared triangle mesh (CollisionModel::sharedMeshShape).
+    std::shared_ptr<void> m_sharedMesh;
 
     std::unique_ptr<btMotionState> m_motionState;
 

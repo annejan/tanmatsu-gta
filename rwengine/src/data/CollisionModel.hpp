@@ -4,6 +4,7 @@
 #include <glm/vec3.hpp>
 
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -48,6 +49,13 @@ struct CollisionModel {
     std::vector<Box> boxes;
     std::vector<glm::vec3> vertices;
     std::vector<Triangle> faces;
+
+    /// Bullet triangle mesh built from vertices and faces, shared by every
+    /// instance of this model. Built on first use by CollisionInstance.
+    /// One BVH per model, not per instance: the city has 8689 instances of
+    /// 2909 models.
+    std::shared_ptr<void> sharedMeshData;
+    std::shared_ptr<void> sharedMeshShape;
 };
 
 #endif
