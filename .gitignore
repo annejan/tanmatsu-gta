@@ -1,1 +1,17 @@
 build/
+tags
+sdkconfig.old
+*.bak
+*.old
+__pycache__
+.cache
+/esp-idf
+/esp-idf-tools
+managed_components
+.IDF_PATH
+.IDF_TOOLS_PATH
+sdkconfig
+sdkconfig_*
+.vscode
+badgelink
+/gamedata

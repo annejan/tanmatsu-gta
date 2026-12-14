@@ -1,7 +1,7 @@
 From 11c7ccfd894c3e99ef2b8970a1c508ae656063ab Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 00:12:14 +0100
-Subject: [PATCH 11/12] Software audio without OpenAL and FFmpeg
+Subject: [PATCH 11/14] Software audio without OpenAL and FFmpeg
  (RW_SOFT_AUDIO)
 
 A small mixer with one voice per SoundBuffer replaces OpenAL. Decoders

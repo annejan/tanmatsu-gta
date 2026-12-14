@@ -110,7 +110,17 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 
 ## Questions for the human
 
-(none open; the work goes on without an answer)
+1. (2026-12-15) Game data on the SD card: please copy the contents of the
+   Steam folder `~/.local/share/Steam/steamapps/common/Grand Theft Auto 3`
+   (data, models, anim, audio, txd, text, ...; 1.3 GB, or skip `audio/` for
+   now: 632 MB of it) to `/gta3` on the badge's SD card, with a card reader.
+   Over badgelink it would take far longer than one 10-minute claim. The
+   port writes its log to `/openrw` on the card. Until then the badge can
+   only show the "Game data not found" screen.
+
+## Badge builds
+
+1. 2026-12-15: first badge build. Scaffold from tanmatsu-dethrace (Makefile, sdkconfigs, main.c) with port-kit f4ace9c as a submodule; Bullet 3.25 and glm 1.0.1 as submodules in engine/; components/openrw compiles rwcore, rwengine and rwgame from engine/openrw (RW_NO_GL, RW_SOFT_AUDIO, RW_NO_BOOST) with SDL 2.26.1 headers (from tanmatsu-fallout) and port/sdl2_rw.cpp: window = tpk_display (three 400x240 pictures), keyboard events (Fallout's table and drain task), audio device = tpk_audio pulling softaudio::mix. Game task: 256 KB stack in PSRAM, `rwgame --noconfig --gamedata /sd/gta3 -w 800 -h 480 -n`, RW_DRAWSCALE 0.4, RW_TEXHALF 1. Image 2,692,672 bytes (42 of the 50 AppFS pages), so the partition table is tanmatsu-scummvm's single 3200K slot. Engine fixes for RISC-V newlib (int32_t is long): engine 4a12fdf4. Not run yet: needs the game data on the card (question 1).
 
 ## Badge protocol
 
@@ -141,3 +151,6 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 - Mesa's own heap is only about 3 MB of a GL game's peak. RSS (250 MB here) overstates the engine; use heaptrack's peak with the driver frames filtered out. Badge: no. Belongs: storage-memory.md.
 - GTA 3 PC audio is IMA ADPCM WAV and MP3: a 4-bit ADPCM decoder (60 lines) and minimp3 replace FFmpeg, and the files stream from the card as shipped. OpenRW decoded a whole radio WAV into RAM (204 MB). Source: rwengine/src/audio/SoftAudio.cpp (11c7ccfd). Badge: no. Belongs: audio.md.
 - Check a new decoder against FFmpeg on the real data, offset-searched PSNR, before anyone listens: tools/... in the scratchpad took a minute and showed MP3 bit-exact and IMA at 67-72 dB. Source: NOTES build 10. Badge: no. Belongs: diagnostics.md.
+- On RISC-V newlib int32_t is long, not int. Code that mixes them compiles on the host and fails on the badge: a type declared twice (as int32_t and int), std::clamp(int32_t, 0, 255), and template specialisations for int32_t called with int (a link error). Source: engine 4a12fdf4. Badge: build only. Belongs: scaffold/toolchain.md.
+- A host build "without Boost" can still use Boost headers from /usr/include; only the cross build shows it. Grep .inl files too. Source: GTA3ModuleImpl.inl (4a12fdf4). Badge: build only. Belongs: scaffold/toolchain.md.
+- An engine setting read with getenv() in a static initialiser misses the setenv() of the badge's game task: read it at first use. Source: ObjectRenderer.cpp (1fd0141d). Badge: build only. Belongs: scaffold/patching.md.

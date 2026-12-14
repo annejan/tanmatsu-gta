@@ -1,0 +1,45 @@
+From 1fd0141d4ca3b8aab8068c7593daca74bffc0fc9 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Tue, 15 Dec 2026 00:23:34 +0100
+Subject: [PATCH 13/14] Read RW_DRAWSCALE at first use, not at static
+ initialisation
+
+The badge sets it in its game task, after static constructors ran.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/ObjectRenderer.cpp | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index 18aee185..df5eb36f 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -27,15 +27,17 @@
+ #endif
+ 
+ #include <cstdlib>
+-static const float kDrawDistanceFactor = 1.5f * (std::getenv("RW_DRAWSCALE") ? std::atof(std::getenv("RW_DRAWSCALE")) : 1.0f);
++// RW_DRAWSCALE scales the draw distance. Read at the first use, not at
++// static initialisation: the badge sets it in its game task.
+ float ObjectRenderer::drawDistanceFactor() {
+-    return kDrawDistanceFactor;
++    static const float factor = [] {
++        const char* s = std::getenv("RW_DRAWSCALE");
++        return 1.5f * (s ? static_cast<float>(std::atof(s)) : 1.0f);
++    }();
++    return factor;
+ }
+-
+-static const float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
+-#if 0  // There's no distance based culling for these types of objects yet
+-static const float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;
+-#endif
++#define kDrawDistanceFactor (ObjectRenderer::drawDistanceFactor())
++#define kVehicleDrawDistanceFactor kDrawDistanceFactor
+ constexpr float kMagicLODDistance = 330.f;
+ constexpr float kVehicleLODDistance = 70.f;
+ constexpr float kVehicleDrawDistance = 280.f;
+-- 
+2.56.1
+

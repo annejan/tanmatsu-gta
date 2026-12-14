@@ -1,0 +1,37 @@
+# The 512 KB L2 cache of every build but CACHE=256 (NOTES 39c, 40b, 41). The
+# raster waits on PSRAM; with 128 KB the bench ran 19% slower than with
+# 256 KB. 512 KB leaves only 256 KB of the 768 KB L2MEM for code, data and
+# heap (rev < 3: 175 KB below the ROM's area for the static part, no high
+# part at all). From tanmatsu-dethrace (sdkconfigs/cache512); this file
+# moves code out of IRAM as well.
+CONFIG_CACHE_L2_CACHE_512KB=y
+# CONFIG_CACHE_L2_CACHE_256KB is not set
+CONFIG_CACHE_L2_CACHE_LINE_128B=y
+
+# IRAM code to flash. Code in IRAM is needed only while the cache is off:
+# during a write or erase of the flash. Then only the interrupts allocated
+# with ESP_INTR_FLAG_IRAM run (here the DSI and its DW_GDMA: they stay in
+# IRAM), and they call none of the code below. This app writes the flash
+# only in nvs_flash_init() at the top of app_main, before the BSP starts any
+# driver: the crash record is in RTC memory, the game's files are on the
+# SD card, /int is not mounted. Bytes: the static internal RAM each saves.
+# The heap, 6702 bytes: only an IRAM interrupt may call malloc with the
+# cache off. It also turns off CONFIG_SPI_MASTER_ISR_IN_IRAM (no SPI here).
+CONFIG_HEAP_PLACE_FUNCTION_INTO_FLASH=y
+# The panic handler, 2758 bytes (ESP-IDF's default; sdkconfigs/general has
+# it in IRAM): from flash it turns the cache back on first.
+# CONFIG_ESP_PANIC_HANDLER_IRAM is not set
+# The libc lock functions, 1260 bytes: only for calls with the cache off.
+# CONFIG_LIBC_LOCKS_PLACE_IN_IRAM is not set
+# Interrupt handlers that need not run with the cache off. The I2C master
+# (coprocessor, codec) and the GDMA (I2S audio) allocate their interrupts
+# without ESP_INTR_FLAG_IRAM here, so these run only with the cache on.
+# I2C 868 bytes. GDMA 1150 bytes, only with the heap option above: the
+# parallel IO, SPI slave and SPI master options select the GDMA ones
+# (those drivers are not used).
+# CONFIG_I2C_MASTER_ISR_HANDLER_IN_IRAM is not set
+# CONFIG_PARLIO_TX_ISR_HANDLER_IN_IRAM is not set
+# CONFIG_PARLIO_RX_ISR_HANDLER_IN_IRAM is not set
+# CONFIG_SPI_SLAVE_ISR_IN_IRAM is not set
+# CONFIG_GDMA_ISR_HANDLER_IN_IRAM is not set
+# CONFIG_GDMA_CTRL_FUNC_IN_IRAM is not set

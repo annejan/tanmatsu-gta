@@ -1,0 +1,178 @@
+From 4a12fdf4ebff99efef4cf6de6d87531f57ad6dbb Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Tue, 15 Dec 2026 00:29:08 +0100
+Subject: [PATCH 14/14] Build for the ESP32-P4: int32_t is long on RISC-V
+ newlib
+
+- ScriptModelID was declared twice, as int32_t and as int.
+- Opcodes take int parameters: getParameter and getParameterRef get a
+  specialisation for the other of int and long.
+- std::clamp with int32_t and int literals: explicit type.
+- sin() of a float: std::sin, so the result stays float.
+- GTA3ModuleImpl.inl used boost::iequals: a local compare.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/audio/SoftAudio.cpp               |  2 +-
+ rwengine/src/render/GameRenderer.cpp           |  2 +-
+ rwengine/src/render/SoftRasterizer.cpp         | 10 +++++-----
+ rwengine/src/script/ScriptTypes.cpp            | 12 ++++++++++++
+ rwengine/src/script/ScriptTypes.hpp            | 12 +++++++++++-
+ rwengine/src/script/modules/GTA3ModuleImpl.inl |  9 +++++++--
+ 6 files changed, 37 insertions(+), 10 deletions(-)
+
+diff --git a/rwengine/src/audio/SoftAudio.cpp b/rwengine/src/audio/SoftAudio.cpp
+index daaf87e1..31b4d2fe 100644
+--- a/rwengine/src/audio/SoftAudio.cpp
++++ b/rwengine/src/audio/SoftAudio.cpp
+@@ -459,7 +459,7 @@ void mix(int16_t* out, size_t frames) {
+         }
+     }
+     for (size_t i = 0; i < frames * 2; ++i) {
+-        out[i] = static_cast<int16_t>(std::clamp(acc[i], -32768, 32767));
++        out[i] = static_cast<int16_t>(std::clamp<int32_t>(acc[i], -32768, 32767));
+     }
+ }
+ 
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 72703ed9..92e8dc2e 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -430,7 +430,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
+         m = translate(m, i.position);
+         m = scale(
+                 m, glm::vec3(i.radius +
+-                             0.15f * sin(_renderWorld->getGameTime() * 5.f)));
++                             0.15f * std::sin(_renderWorld->getGameTime() * 5.f)));
+ 
+         objectRenderer.renderClump(sphereModel.get(), m, nullptr, renderList);
+     }
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 4514b0f8..2cd15c29 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -119,15 +119,15 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
+                     (((v >> 16) & maskV) << shiftW) | ((u >> 16) & maskU);
+                 const uint32_t t = Paletted ? palette[indices[i]] : texels[i];
+                 const int ta = int(t >> 24);
+-                const int va = std::clamp(a >> 16, 0, 255);
++                const int va = std::clamp<int32_t>(a >> 16, 0, 255);
+                 if (va * ta > 255 * 1) {  // the shader discards alpha <= 1/255
+-                    int cr = (std::clamp(r >> 16, 0, 511) * int(t & 0xFF) * 257) >> 16;
+-                    int cg = (std::clamp(g >> 16, 0, 511) * int((t >> 8) & 0xFF) * 257) >> 16;
+-                    int cb = (std::clamp(b >> 16, 0, 511) * int((t >> 16) & 0xFF) * 257) >> 16;
++                    int cr = (std::clamp<int32_t>(r >> 16, 0, 511) * int(t & 0xFF) * 257) >> 16;
++                    int cg = (std::clamp<int32_t>(g >> 16, 0, 511) * int((t >> 8) & 0xFF) * 257) >> 16;
++                    int cb = (std::clamp<int32_t>(b >> 16, 0, 511) * int((t >> 16) & 0xFF) * 257) >> 16;
+                     cr = std::min(cr, 255);
+                     cg = std::min(cg, 255);
+                     cb = std::min(cb, 255);
+-                    const int fg = std::clamp(fog >> 16, 0, 256);
++                    const int fg = std::clamp<int32_t>(fog >> 16, 0, 256);
+                     cr += ((fogR - cr) * fg) >> 8;
+                     cg += ((fogG - cg) * fg) >> 8;
+                     cb += ((fogB - cb) * fg) >> 8;
+diff --git a/rwengine/src/script/ScriptTypes.cpp b/rwengine/src/script/ScriptTypes.cpp
+index 96b328a1..75f98def 100644
+--- a/rwengine/src/script/ScriptTypes.cpp
++++ b/rwengine/src/script/ScriptTypes.cpp
+@@ -110,6 +110,11 @@ ScriptInt ScriptArguments::getParameter<ScriptInt>(unsigned int arg) const {
+     return getParameters().at(arg).integerValue();
+ }
+ 
++template <>
++ScriptOtherInt ScriptArguments::getParameter<ScriptOtherInt>(unsigned int arg) const {
++    return static_cast<ScriptOtherInt>(getParameters().at(arg).integerValue());
++}
++
+ template <>
+ const char* ScriptArguments::getParameter<const char*>(unsigned int arg) const {
+     return getParameters().at(arg).string;
+@@ -158,6 +163,13 @@ ScriptInt& ScriptArguments::getParameterRef<ScriptInt>(unsigned int arg) const {
+     return *reinterpret_cast<ScriptInt*>(getParameters().at(arg).handleValue());
+ }
+ 
++template <>
++ScriptOtherInt& ScriptArguments::getParameterRef<ScriptOtherInt>(unsigned int arg) const {
++    static_assert(sizeof(ScriptOtherInt) == sizeof(ScriptInt) || std::is_same_v<ScriptOtherInt, long>,
++                  "a script variable is 32 bits");
++    return *reinterpret_cast<ScriptOtherInt*>(getParameters().at(arg).handleValue());
++}
++
+ template <>
+ ScriptObjectType<VehicleObject> ScriptArguments::getScriptObject(
+     unsigned int arg) const {
+diff --git a/rwengine/src/script/ScriptTypes.hpp b/rwengine/src/script/ScriptTypes.hpp
+index dc35620a..5bf4af3f 100644
+--- a/rwengine/src/script/ScriptTypes.hpp
++++ b/rwengine/src/script/ScriptTypes.hpp
+@@ -10,6 +10,7 @@
+ #include <glm/vec3.hpp>
+ 
+ #include <cstdint>
++#include <type_traits>
+ #include <functional>
+ #include <map>
+ #include <string>
+@@ -122,7 +123,8 @@ using ScriptFire = ScriptObjectType<int>;
+ using ScriptSphere = ScriptObjectType<int>;
+ 
+ /// @todo replace these with real enums
+-using ScriptModelID = int;
++// ScriptModelID is declared above as int32_t: the same type on the host,
++// but long on RISC-V newlib, where a second "= int" does not compile.
+ using ScriptPedType = int;
+ using ScriptDrivingMode = int;
+ using ScriptMission = int;
+@@ -306,6 +308,12 @@ template <>
+ ScriptFloat ScriptArguments::getParameter<ScriptFloat>(unsigned int arg) const;
+ template <>
+ ScriptInt ScriptArguments::getParameter<ScriptInt>(unsigned int arg) const;
++/// The other of int and long: opcodes take plain int parameters, and
++/// ScriptInt (int32_t) is long on RISC-V newlib.
++using ScriptOtherInt =
++    std::conditional_t<std::is_same_v<ScriptInt, int>, long, int>;
++template <>
++ScriptOtherInt ScriptArguments::getParameter<ScriptOtherInt>(unsigned int arg) const;
+ template <>
+ char const* ScriptArguments::getParameter<char const*>(unsigned int arg) const;
+ template <>
+@@ -322,6 +330,8 @@ ScriptFloat& ScriptArguments::getParameterRef<ScriptFloat>(
+     unsigned int arg) const;
+ template <>
+ ScriptInt& ScriptArguments::getParameterRef<ScriptInt>(unsigned int arg) const;
++template <>
++ScriptOtherInt& ScriptArguments::getParameterRef<ScriptOtherInt>(unsigned int arg) const;
+ 
+ ///////////////////////////////////////////////////////////
+ // Script Object specialisations
+diff --git a/rwengine/src/script/modules/GTA3ModuleImpl.inl b/rwengine/src/script/modules/GTA3ModuleImpl.inl
+index d6af7f73..e80ed89e 100644
+--- a/rwengine/src/script/modules/GTA3ModuleImpl.inl
++++ b/rwengine/src/script/modules/GTA3ModuleImpl.inl
+@@ -18,7 +18,7 @@
+ #include <script/ScriptMachine.hpp>
+ #include <script/ScriptTypes.hpp>
+ 
+-#include <boost/algorithm/string/predicate.hpp>
++#include <cctype>
+ 
+ /**
+     @brief NOP
+@@ -9670,7 +9670,12 @@ void opcode_0363(const ScriptArguments& args, ScriptVec3 coord, const ScriptFloa
+ 
+     	// Check if this instance has the correct model id, early out if it isn't
+     	auto modelinfo = object->getModelInfo<BaseModelInfo>();
+-    	if (!boost::iequals(modelinfo->name, modelName)) {
++    	const auto& n = modelinfo->name;
++    	if (n.size() != modelName.size() ||
++    	    !std::equal(n.begin(), n.end(), modelName.begin(), [](char x, char y) {
++    	        return std::tolower(static_cast<unsigned char>(x)) ==
++    	               std::tolower(static_cast<unsigned char>(y));
++    	    })) {
+     		continue;
+     	}
+ 
+-- 
+2.56.1
+

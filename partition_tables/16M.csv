@@ -1,0 +1,18 @@
+# ESP-IDF Partition Table
+# Only the size check of the build uses this table: an app is not flashed,
+# it goes into AppFS over badgelink, and the badge keeps the launcher's own
+# table. That table has two 2048K app slots, and the build refuses an image
+# that fits in neither. OpenRW is bigger (2.7 MB; tanmatsu-scummvm table). The launcher's AppFS bootloader
+# reports the whole AppFS partition as the app slot (badgeteam/appfs
+# bootloader_main/bootloader_start.c, bs->ota[0].size = appfs_len), but it
+# maps only the first 50 64K pages of an app to load it (src/appfs.c,
+# appfsBlMmap, "i < 50"). A bigger image does not start: a black screen,
+# before app_main (tested 2026-12-07 with 3,427,472 bytes; 2,111,328
+# bytes started). So the one slot here is 50 pages: 3200K.
+# Name,   Type, SubType, Offset,   Size,   Flags
+nvs,	data,	nvs,	0x19000,	16K,
+otadata,	data,	ota,	0x1D000,	8K,
+phy_init,	data,	phy,	0x1F000,	4K,
+ota_0,	0,	ota_0,	0x20000,	3200K,
+appfs,	0x43,	3,	0x340000,	8192K,
+locfd,	data,	fat,	0xB40000,	3968K,
