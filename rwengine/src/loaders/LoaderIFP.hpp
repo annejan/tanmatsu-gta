@@ -1,6 +1,7 @@
 #ifndef _RWENGINE_LOADERIFP_HPP_
 #define _RWENGINE_LOADERIFP_HPP_
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -39,7 +40,14 @@ struct AnimationBone {
     enum Data { R00, RT0, RTS };
 
     Data type;
-    std::vector<AnimationKeyframe> frames;
+
+    /// Keyframes, packed: a 48-byte AnimationKeyframe per frame was 7.5 MB
+    /// for ped.ifp and a cutscene. Rotations are 16-bit fixed point,
+    /// positions are kept for RT0 and RTS bones only, scales for RTS only.
+    std::vector<std::array<int16_t, 4>> rotations;
+    std::vector<float> times;
+    std::vector<glm::vec3> positions;
+    std::vector<glm::vec3> scales;
 
     AnimationBone() = default;
 
@@ -50,11 +58,24 @@ struct AnimationBone {
         , previous(p_previous)
         , next(p_next)
         , duration(p_duration)
-        , type(p_type)
-        , frames(p_frames) {
+        , type(p_type) {
+        for (const auto& f : p_frames) {
+            addFrame(f.rotation, f.position, f.scale, f.starttime);
+        }
     }
 
     ~AnimationBone() = default;
+
+    std::size_t frameCount() const {
+        return times.size();
+    }
+    bool empty() const {
+        return times.empty();
+    }
+    void reserve(std::size_t n);
+    void addFrame(const glm::quat& rotation, const glm::vec3& position,
+                  const glm::vec3& scale, float time);
+    AnimationKeyframe frameAt(std::size_t i) const;
 
     AnimationKeyframe getInterpolatedKeyframe(float time);
     AnimationKeyframe getKeyframe(float time);

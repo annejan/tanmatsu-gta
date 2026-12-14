@@ -47,7 +47,7 @@ void Animator::tick(float dt) {
         }
 
         for (auto& [bonePtr, frame] : state.boneInstances) {
-            if (bonePtr->frames.empty()) continue;
+            if (bonePtr->empty()) continue;
             auto kf = bonePtr->getInterpolatedKeyframe(animTime);
 
             BoneTransform xform;

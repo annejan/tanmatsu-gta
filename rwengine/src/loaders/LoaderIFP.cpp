@@ -4,22 +4,59 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cmath>
 #include <memory>
+
+namespace {
+constexpr float kRotationScale = 32767.f;
+
+int16_t packRotation(float v) {
+    return static_cast<int16_t>(
+        std::lround(glm::clamp(v, -1.f, 1.f) * kRotationScale));
+}
+}  // namespace
+
+void AnimationBone::reserve(std::size_t n) {
+    rotations.reserve(n);
+    times.reserve(n);
+    if (type != R00) positions.reserve(n);
+    if (type == RTS) scales.reserve(n);
+}
+
+void AnimationBone::addFrame(const glm::quat& rotation,
+                             const glm::vec3& position, const glm::vec3& scale,
+                             float time) {
+    rotations.push_back({packRotation(rotation.x), packRotation(rotation.y),
+                         packRotation(rotation.z), packRotation(rotation.w)});
+    times.push_back(time);
+    if (type != R00) positions.push_back(position);
+    if (type == RTS) scales.push_back(scale);
+}
+
+AnimationKeyframe AnimationBone::frameAt(std::size_t i) const {
+    const auto& r = rotations[i];
+    glm::quat q(r[3] / kRotationScale, r[0] / kRotationScale,
+                r[1] / kRotationScale, r[2] / kRotationScale);
+    return {q, positions.empty() ? glm::vec3(0.f) : positions[i],
+            scales.empty() ? glm::vec3(1.f) : scales[i], times[i],
+            static_cast<int>(i)};
+}
 
 bool findKeyframes(float t, AnimationBone* bone, AnimationKeyframe& f1,
                    AnimationKeyframe& f2, float& alpha) {
-    for (size_t f = 0; f < bone->frames.size(); ++f) {
-        if (t <= bone->frames[f].starttime) {
-            f2 = bone->frames[f];
+    const auto count = bone->frameCount();
+    for (size_t f = 0; f < count; ++f) {
+        if (t <= bone->times[f]) {
+            f2 = bone->frameAt(f);
 
             if (f == 0) {
-                if (bone->frames.size() != 1) {
-                    f1 = bone->frames.back();
+                if (count != 1) {
+                    f1 = bone->frameAt(count - 1);
                 } else {
                     f1 = f2;
                 }
             } else {
-                f1 = bone->frames[f - 1];
+                f1 = bone->frameAt(f - 1);
             }
 
             float tdiff = (f2.starttime - f1.starttime);
@@ -46,16 +83,16 @@ AnimationKeyframe AnimationBone::getInterpolatedKeyframe(float time) {
                 std::max(f1.id, f2.id)};
     }
 
-    return frames.back();
+    return frameAt(frameCount() - 1);
 }
 
 AnimationKeyframe AnimationBone::getKeyframe(float time) {
-    for (auto &frame : frames) {
-        if (time >= frame.starttime) {
-            return frame;
+    for (std::size_t i = 0; i < frameCount(); ++i) {
+        if (time >= times[i]) {
+            return frameAt(i);
         }
     }
-    return frames.back();
+    return frameAt(frameCount() - 1);
 }
 
 bool LoaderIFP::loadFromMemory(char* data) {
@@ -89,8 +126,6 @@ bool LoaderIFP::loadFromMemory(char* data) {
 
             AnimationBone boneData{};
             boneData.name = frames->name;
-            boneData.frames.reserve(frames->frames);
-
             data_offs += ((8 + frames->base.size) - sizeof(ANIM));
 
             KFRM* frame = read<KFRM>(data, dataI);
@@ -100,30 +135,30 @@ bool LoaderIFP::loadFromMemory(char* data) {
 
             if (type == "KR00") {
                 boneData.type = AnimationBone::R00;
+                boneData.reserve(frames->frames);
                 for (auto d = 0u; d < frames->frames; ++d) {
                     glm::quat q = glm::conjugate(*read<glm::quat>(data, dataI));
                     time = *read<float>(data, dataI);
-                    boneData.frames.emplace_back(q, glm::vec3(0.f, 0.f, 0.f),
-                                                glm::vec3(1.f, 1.f, 1.f), time,
-                                                d);
+                    boneData.addFrame(q, glm::vec3(0.f), glm::vec3(1.f), time);
                 }
             } else if (type == "KRT0") {
                 boneData.type = AnimationBone::RT0;
+                boneData.reserve(frames->frames);
                 for (auto d = 0u; d < frames->frames; ++d) {
                     glm::quat q = glm::conjugate(*read<glm::quat>(data, dataI));
                     glm::vec3 p = *read<glm::vec3>(data, dataI);
                     time = *read<float>(data, dataI);
-                    boneData.frames.emplace_back(
-                        q, p, glm::vec3(1.f, 1.f, 1.f), time, d);
+                    boneData.addFrame(q, p, glm::vec3(1.f), time);
                 }
             } else if (type == "KRTS") {
                 boneData.type = AnimationBone::RTS;
+                boneData.reserve(frames->frames);
                 for (auto d = 0u; d < frames->frames; ++d) {
                     glm::quat q = glm::conjugate(*read<glm::quat>(data, dataI));
                     glm::vec3 p = *read<glm::vec3>(data, dataI);
                     glm::vec3 s = *read<glm::vec3>(data, dataI);
                     time = *read<float>(data, dataI);
-                    boneData.frames.emplace_back(q, p, s, time, d);
+                    boneData.addFrame(q, p, s, time);
                 }
             }
 
