@@ -1,0 +1,101 @@
+From f9fbf99fb10889ad72236b76bff9e869bc7a3da0 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Tue, 15 Dec 2026 00:46:24 +0100
+Subject: [PATCH 17/17] Collision triangles with 16-bit indices
+
+GTA III's largest collision mesh has 879 vertices. uint16_t indices
+make a triangle 10 bytes instead of 16; Bullet reads them as PHY_SHORT
+through a btIndexedMesh. A face with an index past the mesh's vertices
+or past 65535 is dropped. Test location: heap peak 41.60 to 40.67 MB;
+the player and parked cars stay on the roof.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/data/CollisionModel.hpp        |  4 +++-
+ rwengine/src/dynamics/CollisionInstance.cpp | 21 ++++++++++++++-------
+ rwengine/src/loaders/LoaderCOL.cpp          | 21 +++++++++++++++------
+ 3 files changed, 32 insertions(+), 14 deletions(-)
+
+diff --git a/rwengine/src/data/CollisionModel.hpp b/rwengine/src/data/CollisionModel.hpp
+index cf974125..cb8f5a61 100644
+--- a/rwengine/src/data/CollisionModel.hpp
++++ b/rwengine/src/data/CollisionModel.hpp
+@@ -33,8 +33,10 @@ struct CollisionModel {
+         Surface surface;
+     };
+ 
++    /// 16-bit vertex indices: GTA III's largest collision mesh has 879
++    /// vertices. 10 bytes a triangle instead of 16 saves 1.5 MB.
+     struct Triangle {
+-        uint32_t tri[3];
++        uint16_t tri[3];
+         Surface surface;
+     };
+ 
+diff --git a/rwengine/src/dynamics/CollisionInstance.cpp b/rwengine/src/dynamics/CollisionInstance.cpp
+index fbec3dd3..4b4d042e 100644
+--- a/rwengine/src/dynamics/CollisionInstance.cpp
++++ b/rwengine/src/dynamics/CollisionInstance.cpp
+@@ -93,13 +93,20 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
+     auto& faces = collision->faces;
+     if (!verts.empty() && !faces.empty()) {
+         if (!collision->sharedMeshShape) {
+-            auto vertArray = std::make_shared<btTriangleIndexVertexArray>(
+-                static_cast<int>(faces.size()),
+-                reinterpret_cast<int*>(faces.data()),
+-                static_cast<int>(sizeof(CollisionModel::Triangle)),
+-                static_cast<int>(verts.size()),
+-                reinterpret_cast<float*>(verts.data()),
+-                static_cast<int>(sizeof(glm::vec3)));
++            auto vertArray = std::make_shared<btTriangleIndexVertexArray>();
++            btIndexedMesh mesh;
++            mesh.m_numTriangles = static_cast<int>(faces.size());
++            mesh.m_triangleIndexBase =
++                reinterpret_cast<const unsigned char*>(faces.data());
++            mesh.m_triangleIndexStride =
++                static_cast<int>(sizeof(CollisionModel::Triangle));
++            mesh.m_numVertices = static_cast<int>(verts.size());
++            mesh.m_vertexBase =
++                reinterpret_cast<const unsigned char*>(verts.data());
++            mesh.m_vertexStride = static_cast<int>(sizeof(glm::vec3));
++            mesh.m_indexType = PHY_SHORT;
++            mesh.m_vertexType = PHY_FLOAT;
++            vertArray->addIndexedMesh(mesh, PHY_SHORT);
+             auto trishape =
+                 std::make_shared<btBvhTriangleMeshShape>(vertArray.get(), true);
+             trishape->setMargin(0.05f);
+diff --git a/rwengine/src/loaders/LoaderCOL.cpp b/rwengine/src/loaders/LoaderCOL.cpp
+index 35e64923..8613e388 100644
+--- a/rwengine/src/loaders/LoaderCOL.cpp
++++ b/rwengine/src/loaders/LoaderCOL.cpp
+@@ -110,12 +110,21 @@ bool LoaderCOL::load(const std::string& path) {
+         }
+ 
+         auto numtriangles = readU32();
+-        model->faces.resize(numtriangles);
+-        for (auto& t : model->faces) {
+-            t.tri[0] = readU32();
+-            t.tri[1] = readU32();
+-            t.tri[2] = readU32();
+-            t.surface = readSurface();
++        model->faces.reserve(numtriangles);
++        for (uint32_t i = 0; i < numtriangles; ++i) {
++            const uint32_t a = readU32(), b = readU32(), c = readU32();
++            const auto surface = readSurface();
++            // 16-bit indices: see CollisionModel::Triangle.
++            const uint32_t limit = std::min<uint32_t>(numvertices, 65536u);
++            if (a >= limit || b >= limit || c >= limit) {
++                continue;
++            }
++            CollisionModel::Triangle t;
++            t.tri[0] = static_cast<uint16_t>(a);
++            t.tri[1] = static_cast<uint16_t>(b);
++            t.tri[2] = static_cast<uint16_t>(c);
++            t.surface = surface;
++            model->faces.push_back(t);
+         }
+ 
+         collisions.emplace_back(std::move(model));
+-- 
+2.56.1
+

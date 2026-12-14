@@ -119,6 +119,8 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
    port writes its log to `/openrw` on the card. Until then the badge can
    only show the "Game data not found" screen.
 
+2. 2026-12-15 00:50: AppFS is full. OpenRW needs 42 pages of 64K (2,700,176 bytes); 3 are free. Installed: com.annejan.themehospital 1895K, com.annejan.halflife 1794K, com.annejan.doom 1350K, com.annejan.ponycamp2027 955K, com.annejan.opendune 908K, com.annejan.doom-dg 768K. Which app may go for the first boot? Nothing was deleted; the claim was released.
+
 ## Badge builds
 
 1. 2026-12-15: first badge build. Scaffold from tanmatsu-dethrace (Makefile, sdkconfigs, main.c) with port-kit f4ace9c as a submodule; Bullet 3.25 and glm 1.0.1 as submodules in engine/; components/openrw compiles rwcore, rwengine and rwgame from engine/openrw (RW_NO_GL, RW_SOFT_AUDIO, RW_NO_BOOST) with SDL 2.26.1 headers (from tanmatsu-fallout) and port/sdl2_rw.cpp: window = tpk_display (three 400x240 pictures), keyboard events (Fallout's table and drain task), audio device = tpk_audio pulling softaudio::mix. Game task: 256 KB stack in PSRAM, `rwgame --noconfig --gamedata /sd/gta3 -w 800 -h 480 -n`, RW_DRAWSCALE 0.4, RW_TEXHALF 1. Image 2,692,672 bytes (42 of the 50 AppFS pages), so the partition table is tanmatsu-scummvm's single 3200K slot. Engine fixes for RISC-V newlib (int32_t is long): engine 4a12fdf4. Not run yet: needs the game data on the card (question 1).
