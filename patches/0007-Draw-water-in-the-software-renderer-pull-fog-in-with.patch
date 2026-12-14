@@ -1,0 +1,157 @@
+From 5025f09a272a198ac80f1d37fc2e3b4500c8f3d9 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Mon, 14 Dec 2026 15:10:34 +0100
+Subject: [PATCH 7/9] Draw water in the software renderer; pull fog in with
+ RW_DRAWSCALE
+
+The soft renderer draws one flat quad per water tile within fog range,
+first and without depth, as the GL water pass does. UVs are world x,y / 5
+like the GL water shader. Unlike GL, the water is fogged.
+
+A draw scale below 1 now scales fogStart and fogEnd too, in both
+renderers, so far buildings fade instead of popping out.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/GameRenderer.cpp | 12 ++++++
+ rwengine/src/render/SoftRenderer.cpp | 64 ++++++++++++++++++++++++++++
+ rwengine/src/render/SoftRenderer.hpp |  7 +++
+ 3 files changed, 83 insertions(+)
+
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 72cd4ccf..6db1a3cf 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -224,6 +224,15 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+         glm::vec4{camera.position, 0.f},
+         weather.fogStart,
+         _camera.frustum.far};
++    // A shorter draw distance (RW_DRAWSCALE) pulls the fog in with it, so
++    // buildings fade out instead of popping out at the edge.
++    {
++        const float scale = ObjectRenderer::drawDistanceFactor() / 1.5f;
++        if (scale < 1.f) {
++            sceneParams.fogStart *= scale;
++            sceneParams.fogEnd *= scale;
++        }
++    }
+ 
+     renderer->setSceneParameters(sceneParams);
+ 
+@@ -251,6 +260,9 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+         softRenderer->beginFrame(sceneParams, weather.skyTopColor,
+                                  weather.skyBottomColor);
+         RenderList renderList = createObjectRenderList(world);
++        softRenderer->drawWater(
++            world->data->waterHeights, world->data->realWater,
++            world->data->findSlotTexture("particle", "water_old"));
+         softRenderer->drawList(renderList);
+         if (std::getenv("RW_SOFTSTATS")) {
+             static int frame = 0;
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 29e8b9d7..10f629fa 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -7,6 +7,7 @@
+ #include <gl/DrawBuffer.hpp>
+ #include <gl/GeometryBuffer.hpp>
+ #include <gl/TextureData.hpp>
++#include <rw/types.hpp>
+ 
+ SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
+ }
+@@ -206,3 +207,66 @@ void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
+         rasterizer.triangle(st, v0, project(poly[i]), project(poly[i + 1]));
+     }
+ }
++
++void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
++                             const TextureData* td) {
++    if (!heights || !tiles || !td || td->pixels.empty()) {
++        return;
++    }
++    soft::Texture texture;
++    texture.texels = td->pixels.data();
++    texture.width = td->getSize().x;
++    texture.height = td->getSize().y;
++    soft::State st;
++    st.texture = &texture;
++    st.depthTest = false;
++    st.depthWrite = false;
++    st.fogR = scene.fogColour.r * 255.f;
++    st.fogG = scene.fogColour.g * 255.f;
++    st.fogB = scene.fogColour.b * 255.f;
++
++    constexpr int edge = WATER_HQ_DATA_SIZE;
++    constexpr float tile = WATER_WORLD_SIZE / edge;
++    constexpr float origin = -WATER_WORLD_SIZE / 2.f;
++    const glm::vec3 campos = glm::vec3(scene.campos);
++    const float fogRange = std::max(scene.fogEnd - scene.fogStart, 1e-3f);
++    const float radius = scene.fogEnd + tile;
++    auto cell = [&](float w) {
++        return std::clamp(int(std::floor((w - origin) / tile)), 0, edge - 1);
++    };
++    const int x0 = cell(campos.x - radius), x1 = cell(campos.x + radius);
++    const int y0 = cell(campos.y - radius), y1 = cell(campos.y + radius);
++
++    auto corner = [&](float x, float y, float z) {
++        ClipVertex v;
++        const glm::vec4 pos(x, y, z, 1.f);
++        v.clip = viewProjection * pos;
++        v.uv = glm::vec2(x, y) * (1.f / 5.f);  // as the GL water shader
++        v.colour = glm::vec4(255.f);
++        const float dist = glm::length(glm::vec3(pos) - campos);
++        v.fog = 1.f - glm::clamp((scene.fogEnd - dist) / fogRange, 0.f, 1.f);
++        return v;
++    };
++
++    for (int x = x0; x <= x1; ++x) {
++        for (int y = y0; y <= y1; ++y) {
++            const uint8_t i = tiles[x * WATER_HQ_DATA_SIZE + y];
++            if (i >= NO_WATER_INDEX) continue;
++            const float ax = origin + x * tile, ay = origin + y * tile;
++            // Nearest point of the tile to the camera, in the plane.
++            const float nx = std::clamp(campos.x, ax, ax + tile);
++            const float ny = std::clamp(campos.y, ay, ay + tile);
++            if (glm::length(glm::vec2(nx - campos.x, ny - campos.y)) > scene.fogEnd) {
++                continue;
++            }
++            const float h = heights[i];
++            const ClipVertex c00 = corner(ax, ay, h);
++            const ClipVertex c10 = corner(ax + tile, ay, h);
++            const ClipVertex c11 = corner(ax + tile, ay + tile, h);
++            const ClipVertex c01 = corner(ax, ay + tile, h);
++            stats.trianglesIn += 2;
++            triangle(st, c00, c10, c11);
++            triangle(st, c00, c11, c01);
++        }
++    }
++}
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index f49ae8d2..a8e5e346 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -10,6 +10,7 @@
+ #include "render/SoftRasterizer.hpp"
+ 
+ class DrawBuffer;
++class TextureData;
+ 
+ /**
+  * Draws OpenRW's world render list on the CPU with soft::Rasterizer.
+@@ -29,6 +30,12 @@ public:
+     void draw(const glm::mat4& model, DrawBuffer* dbuff,
+               const Renderer::DrawParameters& p);
+ 
++    /// The sea and the canals, from OpenRW's 128x128 water table: one flat
++    /// quad per tile within fog range, drawn first without depth, as the GL
++    /// water pass does.
++    void drawWater(const float* heights, const uint8_t* tiles,
++                   const TextureData* texture);
++
+     void drawList(const Renderer::RenderList& list) {
+         for (const auto& ri : list) {
+             draw(ri.model, ri.dbuff, ri.drawInfo);
+-- 
+2.56.1
+
