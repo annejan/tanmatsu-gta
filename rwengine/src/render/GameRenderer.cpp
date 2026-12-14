@@ -610,6 +610,9 @@ void GameRenderer::ensureSoftRenderer() {
             softRenderer = std::make_unique<SoftRenderer>(400, 240);
         }
     }
+#ifdef RW_NO_GL
+    map.soft = softRenderer.get();
+#endif
 }
 
 SoftRenderer* GameRenderer::soft2D() {

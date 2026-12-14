@@ -52,6 +52,21 @@ public:
                 float u1, float v1, const TextureData* texture,
                 const glm::vec4& colour, bool blend, bool alphaOnly = false);
 
+    /// A quad of size x size window pixels around centre, turned by angle
+    /// (radians), with the whole texture on it.
+    void quadRotated2D(const glm::vec2& centre, float size, float angle,
+                       const TextureData* texture, const glm::vec4& colour);
+
+    /// The CPU copy of a texture as a soft::Texture; false when it has none.
+    static bool toSoftTexture(const TextureData* td, soft::Texture& out);
+
+    int windowWidth() const {
+        return windowW ? windowW : rasterizer.width();
+    }
+    int windowHeight() const {
+        return windowH ? windowH : rasterizer.height();
+    }
+
     soft::Rasterizer& raster() {
         return rasterizer;
     }

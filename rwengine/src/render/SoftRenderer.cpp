@@ -1,5 +1,7 @@
 #include "render/SoftRenderer.hpp"
 
+#include <cmath>
+
 #include <algorithm>
 #include <cstring>
 
@@ -301,4 +303,35 @@ void SoftRenderer::quad2D(float x0, float y0, float x1, float y1, float u0,
                        bl = v(x0, y1, u0, v1), br = v(x1, y1, u1, v1);
     rasterizer.triangle(st, tl, tr, bl);
     rasterizer.triangle(st, tr, br, bl);
+}
+
+bool SoftRenderer::toSoftTexture(const TextureData* td, soft::Texture& out) {
+    return softTexture(td, out);
+}
+
+void SoftRenderer::quadRotated2D(const glm::vec2& centre, float size,
+                                 float angle, const TextureData* texture,
+                                 const glm::vec4& colour) {
+    const float sx = float(rasterizer.width()) / float(windowWidth());
+    const float sy = float(rasterizer.height()) / float(windowHeight());
+    soft::Texture tex;
+    soft::State st;
+    st.texture = softTexture(texture, tex) ? &tex : nullptr;
+    st.blend = soft::Blend::Alpha;
+    st.depthTest = false;
+    st.depthWrite = false;
+    const float c = std::cos(angle), s = std::sin(angle);
+    auto v = [&](float px, float py) {
+        // As MapRenderer's GL path: corner = centre + size * R(angle) * p,
+        // texture coordinate = p + 0.5, for p in [-0.5, 0.5].
+        const float x = centre.x + size * (c * px - s * py);
+        const float y = centre.y + size * (s * px + c * py);
+        return soft::Vertex{x * sx, y * sy, 1.f, px + .5f, py + .5f,
+                            colour.r * 255.f, colour.g * 255.f,
+                            colour.b * 255.f, colour.a * 255.f, 0.f};
+    };
+    const soft::Vertex a = v(-.5f, -.5f), b = v(.5f, -.5f), cc = v(.5f, .5f),
+                       d = v(-.5f, .5f);
+    rasterizer.triangle(st, a, b, cc);
+    rasterizer.triangle(st, a, cc, d);
 }

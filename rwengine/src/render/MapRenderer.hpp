@@ -17,6 +17,9 @@ class GameWorld;
 /**
  * Utility class for rendering the world map, in the menu and radar.
  */
+class SoftRenderer;
+struct BlipData;
+
 class MapRenderer {
 public:
     struct MapInfo {
@@ -37,9 +40,15 @@ public:
     MapRenderer(Renderer& renderer, GameData* data);
 
     void draw(GameWorld* world, const MapInfo& mi);
+
+    /// Set when the software renderer draws the 2D parts (RW_NO_GL).
+    SoftRenderer* soft = nullptr;
     void scaleHUD(const float scale);
 
 private:
+    void drawSoft(GameWorld* world, const MapInfo& mi);
+    glm::vec4 blipColour(const BlipData& blip) const;
+
     GameData* data;
     Renderer& renderer;
 

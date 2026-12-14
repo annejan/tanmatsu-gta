@@ -15,6 +15,7 @@
 #include "engine/GameState.hpp"
 #include "engine/GameWorld.hpp"
 #include "objects/GameObject.hpp"
+#include "render/SoftRenderer.hpp"
 
 namespace {
 constexpr char const* MapVertexShader = R"(
@@ -73,6 +74,10 @@ MapRenderer::MapRenderer(Renderer &renderer, GameData* _data)
 #define GAME_MAP_SIZE 4000
 
 void MapRenderer::draw(GameWorld* world, const MapInfo& mi) {
+    if (soft) {
+        drawSoft(world, mi);
+        return;
+    }
     renderer.pushDebugGroup("Map");
     renderer.useProgram(rectProg.get());
 
@@ -196,41 +201,7 @@ void MapRenderer::draw(GameWorld* world, const MapInfo& mi) {
             drawBlip(blippos, view, mi, texture,
                      glm::vec4(0.0f, 0.0f, 0.0f, 1.0f), defaultBlipSize);
         } else {
-            // Colours from http://www.gtamodding.com/wiki/0165 (colors not
-            // specific to that opcode!)
-            uint32_t rgbaValue;
-            switch (blip.colour) {
-                case 0:  // RED
-                    rgbaValue = blip.dimmed ? 0x7F0000FF : 0x712B49FF;
-                    break;
-                case 1:  // GREEN
-                    rgbaValue = blip.dimmed ? 0x007F00FF : 0x5FA06AFF;
-                    break;
-                case 2:  // BLUE
-                    rgbaValue = blip.dimmed ? 0x00007FFF : 0x80A7F3FF;
-                    break;
-                case 3:  // WHITE
-                    rgbaValue = blip.dimmed ? 0x7F7F7FFF : 0xE1E1E1FF;
-                    break;
-                case 4:  // YELLOW
-                    rgbaValue = blip.dimmed ? 0x7F7F00FF : 0xFFFF00FF;
-                    break;
-                case 5:  // PURPLE
-                    rgbaValue = blip.dimmed ? 0x7F007FFF : 0xFF00FFFF;
-                    break;
-                case 6:  // CYAN
-                    rgbaValue = blip.dimmed ? 0x007F7FFF : 0x00FFFFFF;
-                    break;
-                default:  // Extended mode (Dimming ignored)
-                    rgbaValue = blip.colour;
-                    break;
-            }
-
-            glm::vec4 colour((rgbaValue >> 24) / 255.0f,
-                             ((rgbaValue >> 16) & 0xFF) / 255.0f,
-                             ((rgbaValue >> 8) & 0xFF) / 255.0f,
-                             1.0f  // Note: Alpha is not controlled by blip
-                             );
+            const glm::vec4 colour = blipColour(blip);
 
             drawBlip(blippos, view, mi, colour, blip.size * hudScale * 2.0f);
         }
@@ -239,6 +210,44 @@ void MapRenderer::draw(GameWorld* world, const MapInfo& mi) {
     /// @TODO migrate to using the renderer
     renderer.invalidate();
     renderer.popDebugGroup();
+}
+
+glm::vec4 MapRenderer::blipColour(const BlipData& blip) const {
+    // Colours from http://www.gtamodding.com/wiki/0165 (colors not
+    // specific to that opcode!)
+    uint32_t rgbaValue;
+    switch (blip.colour) {
+        case 0:  // RED
+            rgbaValue = blip.dimmed ? 0x7F0000FF : 0x712B49FF;
+            break;
+        case 1:  // GREEN
+            rgbaValue = blip.dimmed ? 0x007F00FF : 0x5FA06AFF;
+            break;
+        case 2:  // BLUE
+            rgbaValue = blip.dimmed ? 0x00007FFF : 0x80A7F3FF;
+            break;
+        case 3:  // WHITE
+            rgbaValue = blip.dimmed ? 0x7F7F7FFF : 0xE1E1E1FF;
+            break;
+        case 4:  // YELLOW
+            rgbaValue = blip.dimmed ? 0x7F7F00FF : 0xFFFF00FF;
+            break;
+        case 5:  // PURPLE
+            rgbaValue = blip.dimmed ? 0x7F007FFF : 0xFF00FFFF;
+            break;
+        case 6:  // CYAN
+            rgbaValue = blip.dimmed ? 0x007F7FFF : 0x00FFFFFF;
+            break;
+        default:  // Extended mode (Dimming ignored)
+            rgbaValue = blip.colour;
+            break;
+    }
+
+    return glm::vec4((rgbaValue >> 24) / 255.0f,
+                     ((rgbaValue >> 16) & 0xFF) / 255.0f,
+                     ((rgbaValue >> 8) & 0xFF) / 255.0f,
+                     1.0f  // Note: Alpha is not controlled by blip
+                     );
 }
 
 void MapRenderer::prepareBlip(const glm::vec2& coord, const glm::mat4& view,
@@ -294,4 +303,156 @@ void MapRenderer::scaleHUD(const float scale) {
     defaultBlipSize *= scale;
     radarNorthBlipSize *= scale;
     hudScale = scale;
+}
+
+// The radar and the map without GL: the same transforms as the GL path,
+// but the tiles drawn by mapping each raster pixel back to the map, so the
+// circle clip is a test per pixel instead of a stencil.
+void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
+    soft->setWindowSize(renderer.getViewport().x, renderer.getViewport().y);
+    soft::Rasterizer& raster = soft->raster();
+    const int rw = raster.width(), rh = raster.height();
+    const float sx = float(rw) / float(soft->windowWidth());
+    const float sy = float(rh) / float(soft->windowHeight());
+    uint16_t* fb = raster.colour();
+
+    const float tileSize = GAME_MAP_SIZE / 8.f;
+    const float worldScale = mi.screenSize / mi.worldSize;
+
+    glm::mat4 view{1.0f};
+    view = glm::translate(view, glm::vec3(mi.screenPosition, 0.f));
+    view = glm::scale(view, glm::vec3(worldScale));
+    view = glm::rotate(view, mi.rotation, glm::vec3(0.f, 0.f, 1.f));
+    view = glm::translate(
+        view, glm::vec3(glm::vec2(-1.f, 1.f) * mi.worldCenter, 0.f));
+    const glm::mat4 inverse = glm::inverse(view);
+
+    soft::Texture tiles[MAP_BLOCK_SIZE];
+    for (int m = 0; m < MAP_BLOCK_SIZE; ++m) {
+        std::string name = std::string("radar") + (m < 10 ? "0" : "") +
+                           std::to_string(m);
+        SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name),
+                                    tiles[m]);
+    }
+
+    // The pixels to cover: the circle, or the whole screen for the map.
+    int x0 = 0, y0 = 0, x1 = rw, y1 = rh;
+    const float radius = mi.screenSize * 0.5f;
+    if (mi.clipToSize) {
+        x0 = std::max(0, int(std::floor((mi.screenPosition.x - radius) * sx)));
+        x1 = std::min(rw, int(std::ceil((mi.screenPosition.x + radius) * sx)));
+        y0 = std::max(0, int(std::floor((mi.screenPosition.y - radius) * sy)));
+        y1 = std::min(rh, int(std::ceil((mi.screenPosition.y + radius) * sy)));
+    }
+    for (int y = y0; y < y1; ++y) {
+        const float wy = (float(y) + .5f) / sy;
+        uint16_t* row = fb + size_t(y) * size_t(rw);
+        for (int x = x0; x < x1; ++x) {
+            const float wx = (float(x) + .5f) / sx;
+            if (mi.clipToSize) {
+                const float dx = wx - mi.screenPosition.x;
+                const float dy = wy - mi.screenPosition.y;
+                if (dx * dx + dy * dy > radius * radius) continue;
+            }
+            const glm::vec4 m = inverse * glm::vec4(wx, wy, 0.f, 1.f);
+            const float fx = m.x / tileSize + 4.f, fy = m.y / tileSize + 4.f;
+            const int tx = int(std::floor(fx)), ty = int(std::floor(fy));
+            if (tx < 0 || tx > 7 || ty < 0 || ty > 7) continue;
+            const int index = tx + ty * 8;
+            if (index >= MAP_BLOCK_SIZE) continue;
+            const soft::Texture& t = tiles[index];
+            if (!t.width) continue;
+            // GL samples at TexCoord * 0.99.
+            const int u = std::min(t.width - 1, int((fx - float(tx)) * 0.99f * float(t.width)));
+            const int v = std::min(t.height - 1, int((fy - float(ty)) * 0.99f * float(t.height)));
+            const uint32_t c = t.at(size_t(v) * size_t(t.width) + size_t(u));
+            const int a = int(c >> 24);
+            if (a == 0) continue;
+            int r = int(c & 0xFF), g = int((c >> 8) & 0xFF), b = int((c >> 16) & 0xFF);
+            if (a < 255) {
+                const uint16_t d = row[x];
+                const int dr = (d >> 11) << 3, dg = ((d >> 5) & 63) << 2, db = (d & 31) << 3;
+                r = dr + (r - dr) * a / 255;
+                g = dg + (g - dg) * a / 255;
+                b = db + (b - db) * a / 255;
+            }
+            row[x] = soft::Rasterizer::pack565(r, g, b);
+        }
+    }
+
+    if (mi.clipToSize) {
+        // The ring: GL multiplies the frame by the disc texture.
+        soft::Texture disc;
+        if (SoftRenderer::toSoftTexture(data->findSlotTexture("hud", "radardisc"), disc)) {
+            const float half = mi.screenSize * 1.07f * 0.5f;
+            const int dx0 = std::max(0, int(std::floor((mi.screenPosition.x - half) * sx)));
+            const int dx1 = std::min(rw, int(std::ceil((mi.screenPosition.x + half) * sx)));
+            const int dy0 = std::max(0, int(std::floor((mi.screenPosition.y - half) * sy)));
+            const int dy1 = std::min(rh, int(std::ceil((mi.screenPosition.y + half) * sy)));
+            for (int y = dy0; y < dy1; ++y) {
+                const float fy = ((float(y) + .5f) / sy - mi.screenPosition.y) / (2.f * half) + .5f;
+                if (fy < 0.f || fy >= 1.f) continue;
+                const int v = std::min(disc.height - 1, int(fy * 0.99f * float(disc.height)));
+                uint16_t* row = fb + size_t(y) * size_t(rw);
+                for (int x = dx0; x < dx1; ++x) {
+                    const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
+                    if (fx < 0.f || fx >= 1.f) continue;
+                    const int u = std::min(disc.width - 1, int(fx * 0.99f * float(disc.width)));
+                    const uint32_t c = disc.at(size_t(v) * size_t(disc.width) + size_t(u));
+                    const uint16_t d = row[x];
+                    const int r = ((d >> 11) << 3) * int(c & 0xFF) / 255;
+                    const int g = (((d >> 5) & 63) << 2) * int((c >> 8) & 0xFF) / 255;
+                    const int b = ((d & 31) << 3) * int((c >> 16) & 0xFF) / 255;
+                    row[x] = soft::Rasterizer::pack565(r, g, b);
+                }
+            }
+        }
+    }
+
+    auto clipped = [&](glm::vec2 coord) {
+        if (mi.clipToSize) {
+            const float maxDist = mi.worldSize / 2.f;
+            const float centerDist = glm::distance(coord, mi.worldCenter);
+            if (centerDist > maxDist) {
+                coord = mi.worldCenter + ((coord - mi.worldCenter) / centerDist) * maxDist;
+            }
+        }
+        return glm::vec2(view * glm::vec4(glm::vec2(1.f, -1.f) * coord, 0.f, 1.f));
+    };
+    const glm::vec4 white(1.f);
+    auto sprite = [&](glm::vec2 coord, const std::string& texture, float size, float heading) {
+        soft->quadRotated2D(clipped(coord), size, heading,
+                            data->findSlotTexture("hud", texture), white);
+    };
+
+    auto player = world->pedestrianPool.find(world->state->playerObject);
+    if (player) {
+        const float hdg = glm::roll(player->getRotation());
+        sprite(glm::vec2(player->getPosition()), "radar_centre", defaultBlipSize,
+               mi.rotation - hdg);
+    }
+    sprite(mi.worldCenter + glm::vec2(0.f, mi.worldSize), "radar_north",
+           radarNorthBlipSize, 0.f);
+
+    for (auto& radarBlip : world->state->radarBlips) {
+        const auto& blip = radarBlip.second;
+        if (blip.display == BlipData::Hide || blip.display == BlipData::MarkerOnly) {
+            continue;
+        }
+        glm::vec2 blippos(blip.coord);
+        if (blip.target > 0) {
+            if (GameObject* object = world->getBlipTarget(blip)) {
+                blippos = glm::vec2(object->getPosition());
+            }
+        }
+        if (!blip.texture.empty()) {
+            sprite(blippos, blip.texture, defaultBlipSize, 0.f);
+        } else {
+            const float size = blip.size * hudScale * 2.0f;
+            const glm::vec2 at = clipped(blippos);
+            // The GL path outlines the square in black.
+            soft->quadRotated2D(at, size + 2.f, 0.f, nullptr, glm::vec4(0.f, 0.f, 0.f, 1.f));
+            soft->quadRotated2D(at, size, 0.f, nullptr, blipColour(blip));
+        }
+    }
 }
