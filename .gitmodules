@@ -1,0 +1,3 @@
+[submodule "engine/openrw"]
+	path = engine/openrw
+	url = https://github.com/rwengine/openrw

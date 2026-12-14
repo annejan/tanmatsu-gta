@@ -1,0 +1,782 @@
+From a7c12eabcd74aa8dc11e32b4c082564d4e50ede6 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Mon, 14 Dec 2026 13:13:08 +0100
+Subject: [PATCH 3/3] Stream IPL map instances around the player
+
+Map instances no longer load their model at new game. A Streamer brings
+an instance in (model, atomic, collision body) when the player or camera
+is within its draw distance, or within 60 m for an instance with
+collision, and releases it beyond 1.1 times that plus 10 m. A model or
+texture slot that the streamer loaded is unloaded when no resident
+instance uses it any more.
+
+- SimpleModelInfo::unload also drops the atomics, so the geometry goes.
+- GameObject::changeModelInfo moves the model info reference count.
+- Payphone, Garage, findOverlappingObjects and the building swap opcode
+  no longer assume that every map instance has a clump; the swap goes
+  through Streamer::changeModel.
+- RW_STREAM=0 turns streaming off; RW_STREAMSCALE scales the radii;
+  RW_STREAMBUDGET limits model loads per update.
+
+Staunton benchmark at RW_DRAWSCALE=0.4: heap peak 132 MB -> 60 MB, with
+the same world triangles drawn (p50 4192 vs 4232). About 400 of 8689
+instances and 350 models are resident.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ imgui.ini                                     |   5 +
+ rwengine/CMakeLists.txt                       |   2 +
+ rwengine/src/data/ModelData.hpp               |   3 +
+ rwengine/src/engine/GameWorld.cpp             |  29 ++-
+ rwengine/src/engine/GameWorld.hpp             |   7 +-
+ rwengine/src/engine/Garage.cpp                |   2 +-
+ rwengine/src/engine/Payphone.cpp              |   2 +-
+ rwengine/src/engine/Payphone.hpp              |   2 +-
+ rwengine/src/engine/Streamer.cpp              | 229 ++++++++++++++++++
+ rwengine/src/engine/Streamer.hpp              | 104 ++++++++
+ rwengine/src/objects/GameObject.hpp           |   4 +
+ rwengine/src/objects/InstanceObject.cpp       |  31 ++-
+ rwengine/src/objects/InstanceObject.hpp       |  15 +-
+ rwengine/src/render/ObjectRenderer.cpp        |   4 +
+ rwengine/src/render/ObjectRenderer.hpp        |   3 +
+ .../src/script/modules/GTA3ModuleImpl.inl     |   7 +-
+ rwgame/RWGame.cpp                             |  28 +++
+ 17 files changed, 462 insertions(+), 15 deletions(-)
+ create mode 100644 imgui.ini
+ create mode 100644 rwengine/src/engine/Streamer.cpp
+ create mode 100644 rwengine/src/engine/Streamer.hpp
+
+diff --git a/imgui.ini b/imgui.ini
+new file mode 100644
+index 00000000..4a5c2014
+--- /dev/null
++++ b/imgui.ini
+@@ -0,0 +1,5 @@
++[Window][Debug##Default]
++Pos=60,60
++Size=400,400
++Collapsed=0
++
+diff --git a/rwengine/CMakeLists.txt b/rwengine/CMakeLists.txt
+index 4b638495..5e8bc248 100644
+--- a/rwengine/CMakeLists.txt
++++ b/rwengine/CMakeLists.txt
+@@ -67,6 +67,8 @@ set(RWENGINE_SOURCES
+     src/engine/GameState.hpp
+     src/engine/GameWorld.cpp
+     src/engine/GameWorld.hpp
++    src/engine/Streamer.cpp
++    src/engine/Streamer.hpp
+     src/engine/Garage.cpp
+     src/engine/Garage.hpp
+     src/engine/Payphone.cpp
+diff --git a/rwengine/src/data/ModelData.hpp b/rwengine/src/data/ModelData.hpp
+index 5c40057d..eec57187 100644
+--- a/rwengine/src/data/ModelData.hpp
++++ b/rwengine/src/data/ModelData.hpp
+@@ -196,6 +196,9 @@ public:
+ 
+     void unload() override {
+         model_ = nullptr;
++        for (auto& atomic : atomics_) {
++            atomic = nullptr;
++        }
+     }
+ 
+     enum {
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index b3a69cfe..c9001aeb 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -1,3 +1,4 @@
++#include <cstdlib>
+ #include "engine/GameWorld.hpp"
+ 
+ #ifdef _MSC_VER
+@@ -98,6 +99,11 @@ GameWorld::GameWorld(Logger* log, GameData* dat)
+     gContactProcessedCallback = ContactProcessedCallback;
+     dynamicsWorld->setInternalTickCallback(PhysicsTickCallback, this);
+     dynamicsWorld->setForceUpdateAllAabbs(false);
++
++    const char* stream = std::getenv("RW_STREAM");
++    if (!stream || std::string(stream) != "0") {
++        streamer = std::make_unique<Streamer>(this);
++    }
+ }
+ 
+ GameWorld::~GameWorld() {
+@@ -116,7 +122,7 @@ bool GameWorld::placeItems(const std::string& name) {
+     if (ipll.load(name)) {
+         // Find the object.
+         for (const auto& inst : ipll.m_instances) {
+-            if (!createInstance(inst.id, inst.pos, inst.rot)) {
++            if (!createInstance(inst.id, inst.pos, inst.rot, true)) {
+                 logger->error("World", "No object data for instance " +
+                                            std::to_string(inst.id) + " in " +
+                                            name);
+@@ -134,12 +140,14 @@ bool GameWorld::placeItems(const std::string& name) {
+ 
+ InstanceObject* GameWorld::createInstance(const uint16_t id,
+                                           const glm::vec3& pos,
+-                                          const glm::quat& rot) {
++                                          const glm::quat& rot,
++                                          bool streamed) {
+     auto oi = data->findModelInfo<SimpleModelInfo>(id);
+     if (oi) {
++        streamed = streamed && streamer;
+         // Request loading of the model if it isn't loaded already.
+-        /// @todo implment streaming properly
+-        if (!oi->isLoaded()) {
++        // Streamed map instances load when the Streamer brings them in.
++        if (!streamed && !oi->isLoaded()) {
+             data->loadModel(oi->id());
+         }
+ 
+@@ -158,7 +166,7 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
+         }
+ 
+         auto instance =
+-            std::make_unique<InstanceObject>(this, pos, rot, glm::vec3(1.f), oi, dydata);
++            std::make_unique<InstanceObject>(this, pos, rot, glm::vec3(1.f), oi, dydata, streamed);
+ 
+         auto ptr = instance.get();
+ 
+@@ -167,6 +175,10 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
+ 
+         modelInstances.emplace(oi->name, ptr);
+ 
++        if (streamed) {
++            streamer->add(ptr);
++        }
++
+         return ptr;
+     }
+ 
+@@ -510,6 +522,9 @@ GameObject* GameWorld::getBlipTarget(const BlipData& blip) const {
+ }
+ 
+ void GameWorld::destroyObject(GameObject* object) {
++    if (streamer && object->type() == GameObject::Instance) {
++        streamer->remove(static_cast<InstanceObject*>(object));
++    }
+     auto& pool = getTypeObjectPool(object);
+     pool.remove(object);
+ 
+@@ -1050,7 +1065,9 @@ GameWorld::findOverlappingObjects(const glm::vec3 &center,
+     auto checkObjects = [&](const auto& objects) {
+         for (auto& p : objects) {
+             const auto& object = p.second.get();
+-            auto objectBounds = object->getClump()->getBoundingRadius();
++            // Streamed-out instances have no clump.
++            const auto& clump = object->getClump();
++            auto objectBounds = clump ? clump->getBoundingRadius() : 0.f;
+             if (glm::distance(center, object->getPosition()) <
+                 radius + objectBounds) {
+                 overlapping.push_back(object);
+diff --git a/rwengine/src/engine/GameWorld.hpp b/rwengine/src/engine/GameWorld.hpp
+index edb49fda..fa9ab82b 100644
+--- a/rwengine/src/engine/GameWorld.hpp
++++ b/rwengine/src/engine/GameWorld.hpp
+@@ -22,6 +22,7 @@
+ #include <data/Chase.hpp>
+ #include <engine/Garage.hpp>
+ #include <objects/ObjectTypes.hpp>
++#include <engine/Streamer.hpp>
+ 
+ class btCollisionDispatcher;
+ class btDefaultCollisionConfiguration;
+@@ -114,7 +115,8 @@ public:
+      */
+     InstanceObject* createInstance(const uint16_t id, const glm::vec3& pos,
+                                    const glm::quat& rot = glm::quat{
+-                                       1.0f, 0.0f, 0.0f, 0.0f});
++                                       1.0f, 0.0f, 0.0f, 0.0f},
++                                   bool streamed = false);
+ 
+     /**
+      * @brief Creates an InstanceObject for use in the current Cutscene.
+@@ -328,6 +330,9 @@ public:
+     std::unique_ptr<btSequentialImpulseConstraintSolver> solver;
+     std::unique_ptr<btDiscreteDynamicsWorld> dynamicsWorld;
+ 
++    /// Streams IPL map instances around the player (null with RW_STREAM=0).
++    std::unique_ptr<Streamer> streamer;
++
+     /**
+      * @brief physicsNearCallback
+      * Used to implement uprooting and other physics oddities.
+diff --git a/rwengine/src/engine/Garage.cpp b/rwengine/src/engine/Garage.cpp
+index c1214cd2..607adb31 100644
+--- a/rwengine/src/engine/Garage.cpp
++++ b/rwengine/src/engine/Garage.cpp
+@@ -38,7 +38,7 @@ Garage::Garage(GameWorld* engine_, size_t id_, const glm::vec3& coord0,
+     for (const auto& p : engine->instancePool.objects) {
+         const auto inst = static_cast<InstanceObject*>(p.second.get());
+ 
+-        if (!inst->getClump()) {
++        if (!inst->getModelInfo<BaseModelInfo>()) {
+             continue;
+         }
+ 
+diff --git a/rwengine/src/engine/Payphone.cpp b/rwengine/src/engine/Payphone.cpp
+index eb4dec3c..d0308d61 100644
+--- a/rwengine/src/engine/Payphone.cpp
++++ b/rwengine/src/engine/Payphone.cpp
+@@ -16,7 +16,7 @@ Payphone::Payphone(GameWorld* engine_, size_t id_, const glm::vec2& coord)
+     // Find payphone object, original game does this differently
+     for (const auto& p : engine->instancePool.objects) {
+         auto o = p.second.get();
+-        if (!o->getClump()) {
++        if (!o->getModelInfo<BaseModelInfo>()) {
+             continue;
+         }
+         if (o->getModelInfo<BaseModelInfo>()->name != "phonebooth1") {
+diff --git a/rwengine/src/engine/Payphone.hpp b/rwengine/src/engine/Payphone.hpp
+index a93098ae..d334e0ff 100644
+--- a/rwengine/src/engine/Payphone.hpp
++++ b/rwengine/src/engine/Payphone.hpp
+@@ -19,7 +19,7 @@ class CharacterObject;
+ 
+ class Payphone {
+ private:
+-    InstanceObject* object;
++    InstanceObject* object = nullptr;
+     glm::vec3 position;
+     GameWorld* engine;
+     float callTimer = 0.f;
+diff --git a/rwengine/src/engine/Streamer.cpp b/rwengine/src/engine/Streamer.cpp
+new file mode 100644
+index 00000000..e25115ac
+--- /dev/null
++++ b/rwengine/src/engine/Streamer.cpp
+@@ -0,0 +1,229 @@
++#include "engine/Streamer.hpp"
++
++#include <algorithm>
++#include <cctype>
++#include <cstdlib>
++
++#include <glm/glm.hpp>
++
++#include "core/Logger.hpp"
++#include "data/ModelData.hpp"
++#include "engine/GameData.hpp"
++#include "engine/GameWorld.hpp"
++#include "objects/InstanceObject.hpp"
++#include "render/ObjectRenderer.hpp"
++
++namespace {
++/// Rescan only after the focus moved this far, unless loads are pending.
++constexpr float kRescanDistance = 4.f;
++/// An instance is released beyond radius * kReleaseFactor + kReleaseMargin.
++constexpr float kReleaseFactor = 1.1f;
++constexpr float kReleaseMargin = 10.f;
++
++std::string lower(std::string s) {
++    std::transform(s.begin(), s.end(), s.begin(), ::tolower);
++    return s;
++}
++}  // namespace
++
++Streamer::Streamer(GameWorld* world) : world(world) {
++    if (const char* s = std::getenv("RW_STREAMSCALE")) {
++        radiusScale = static_cast<float>(std::atof(s));
++    }
++    if (const char* s = std::getenv("RW_STREAMBUDGET")) {
++        loadBudget = static_cast<std::size_t>(std::atoi(s));
++    }
++}
++
++void Streamer::add(InstanceObject* instance) {
++    auto model = instance->getModelInfo<SimpleModelInfo>();
++    if (!model) {
++        return;
++    }
++    index[instance] = entries.size();
++    entries.push_back({instance, model, streamRadius(model)});
++    models[model].streamedInstances++;
++    stats.registered = entries.size();
++}
++
++float Streamer::streamRadius(SimpleModelInfo* model) const {
++    float radius = model->getLargestLodDistance() *
++                   ObjectRenderer::drawDistanceFactor() * radiusScale;
++    if (model->getCollision()) {
++        radius = std::max(radius, physicsRadius);
++    }
++    return radius;
++}
++
++bool Streamer::changeModel(InstanceObject* instance, SimpleModelInfo* model) {
++    auto it = index.find(instance);
++    if (it == index.end() || !model) {
++        return false;
++    }
++    auto& e = entries[it->second];
++    const bool wasResident = e.resident;
++    if (wasResident) {
++        release(e);
++    }
++    models[e.model].streamedInstances--;
++    instance->setModelInfoDeferred(model);
++    e.model = model;
++    e.radius = streamRadius(model);
++    models[model].streamedInstances++;
++    if (wasResident) {
++        makeResident(e);
++    }
++    return true;
++}
++
++void Streamer::remove(InstanceObject* instance) {
++    auto it = index.find(instance);
++    if (it == index.end()) {
++        return;
++    }
++    const std::size_t i = it->second;
++    if (entries[i].resident) {
++        release(entries[i]);
++    }
++    models[entries[i].model].streamedInstances--;
++    index.erase(it);
++    if (i != entries.size() - 1) {
++        entries[i] = entries.back();
++        index[entries[i].instance] = i;
++    }
++    entries.pop_back();
++    stats.registered = entries.size();
++}
++
++void Streamer::update(const glm::vec3& focus, bool force) {
++    stats.loadsThisUpdate = 0;
++    if (!force && stats.pendingLoads == 0 &&
++        glm::distance(focus, lastFocus) < kRescanDistance) {
++        return;
++    }
++    lastFocus = focus;
++
++    // Release first, so memory is free before the loads.
++    std::vector<std::pair<float, std::size_t>> wanted;
++    for (std::size_t i = 0; i < entries.size(); ++i) {
++        auto& e = entries[i];
++        const float d = glm::distance(focus, e.instance->getPosition());
++        if (e.resident) {
++            if (d > e.radius * kReleaseFactor + kReleaseMargin) {
++                release(e);
++            }
++        } else if (d < e.radius) {
++            wanted.emplace_back(d / e.radius, i);
++        }
++    }
++
++    // Nearest (relative to its own radius) first.
++    std::sort(wanted.begin(), wanted.end());
++    std::size_t n = wanted.size();
++    if (loadBudget != 0 && !force) {
++        // The budget counts model loads; instances of loaded models are free.
++        std::size_t loads = 0;
++        for (std::size_t k = 0; k < wanted.size(); ++k) {
++            if (!entries[wanted[k].second].model->isLoaded() &&
++                ++loads > loadBudget) {
++                n = k;
++                break;
++            }
++        }
++    }
++    for (std::size_t k = 0; k < n; ++k) {
++        makeResident(entries[wanted[k].second]);
++    }
++    stats.pendingLoads = wanted.size() - n;
++}
++
++void Streamer::makeResident(Entry& e) {
++    acquireModel(e.model);
++    if (!e.model->isLoaded()) {
++        return;  // load failed: try again on the next scan
++    }
++    e.instance->streamIn();
++    e.resident = true;
++    models[e.model].residentInstances++;
++    stats.resident++;
++}
++
++void Streamer::release(Entry& e) {
++    e.instance->streamOut();
++    e.resident = false;
++    stats.resident--;
++    auto& ms = models[e.model];
++    if (--ms.residentInstances == 0) {
++        releaseModel(e.model);
++    }
++}
++
++void Streamer::acquireModel(SimpleModelInfo* model) {
++    auto& ms = models[model];
++    if (model->isLoaded() || ms.failed) {
++        return;
++    }
++    auto& data = *world->data;
++    const auto slot = lower(model->textureslot);
++    const bool slotWasLoaded = data.textureSlots.count(slot) != 0;
++    if (!data.loadModel(model->id()) || !model->isLoaded()) {
++        // Some models (LODcommyland) load no atomic: do not retry them on
++        // every scan.
++        ms.failed = true;
++        world->logger->warning("Streamer", "model not streamable: " + model->name);
++        if (!slotWasLoaded && data.textureSlots.count(slot) != 0) {
++            slotOwned[slot] = true;
++            stats.slotsLoaded++;
++            releaseSlotIfUnused(slot);
++        }
++        return;
++    }
++    if (!slotWasLoaded && data.textureSlots.count(slot) != 0) {
++        slotOwned[slot] = true;
++        stats.slotsLoaded++;
++    }
++    slotModels[slot]++;
++    ms.ownedByStreamer = true;
++    stats.modelsLoaded++;
++    stats.modelLoadsTotal++;
++    stats.loadsThisUpdate++;
++}
++
++void Streamer::releaseModel(SimpleModelInfo* model) {
++    auto& ms = models[model];
++    if (!ms.ownedByStreamer || !model->isLoaded()) {
++        return;
++    }
++    // Objects other than streamed instances (script objects) hold a
++    // reference to the model info: then the model must stay.
++    if (model->getReferenceCount() > ms.streamedInstances) {
++        return;
++    }
++    model->unload();
++    ms.ownedByStreamer = false;
++    stats.modelsLoaded--;
++    stats.modelUnloadsTotal++;
++
++    const auto slot = lower(model->textureslot);
++    if (--slotModels[slot] <= 0) {
++        slotModels.erase(slot);
++        releaseSlotIfUnused(slot);
++    }
++}
++
++void Streamer::releaseSlotIfUnused(const std::string& slot) {
++    auto owned = slotOwned.find(slot);
++    if (owned == slotOwned.end()) {
++        return;
++    }
++    // Materials point into the slot: keep it while any loaded model,
++    // streamed or not, takes its textures from it.
++    for (auto& [id, info] : world->data->modelinfo) {
++        if (info->isLoaded() && lower(info->textureslot) == slot) {
++            return;
++        }
++    }
++    world->data->textureSlots.erase(slot);
++    slotOwned.erase(owned);
++    stats.slotsLoaded--;
++}
+diff --git a/rwengine/src/engine/Streamer.hpp b/rwengine/src/engine/Streamer.hpp
+new file mode 100644
+index 00000000..f647a26c
+--- /dev/null
++++ b/rwengine/src/engine/Streamer.hpp
+@@ -0,0 +1,104 @@
++#ifndef _RWENGINE_STREAMER_HPP_
++#define _RWENGINE_STREAMER_HPP_
++
++#include <cstddef>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++#include <glm/vec3.hpp>
++
++class GameWorld;
++class InstanceObject;
++class SimpleModelInfo;
++
++/**
++ * @brief Streams map instances in and out around a focus point.
++ *
++ * Map instances from the IPL files are registered here instead of loading
++ * their model at once. Each update, the instances whose draw distance (or
++ * physics radius, for instances with collision) reaches the focus are made
++ * resident: model loaded, atomic and collision body created. Instances that
++ * fall out of range by more than a margin are released, and a model or
++ * texture slot that no resident instance uses any more is unloaded.
++ *
++ * Models and texture slots that something else loaded (a script object, a
++ * vehicle, the start-up TXDs) are never unloaded here.
++ */
++class Streamer {
++public:
++    explicit Streamer(GameWorld* world);
++
++    /// Register a map instance. Its model is not loaded until it is in range.
++    void add(InstanceObject* instance);
++
++    /**
++     * @brief Give a registered instance another model (the script's
++     * building swap). Returns false if the instance is not streamed.
++     */
++    bool changeModel(InstanceObject* instance, SimpleModelInfo* model);
++
++    /// Unregister an instance that is being destroyed.
++    void remove(InstanceObject* instance);
++
++    /**
++     * @brief Bring instances in range in and release those out of range.
++     * @param focus the camera or player position.
++     * @param force rescan even if the focus moved less than kRescanDistance.
++     */
++    void update(const glm::vec3& focus, bool force = false);
++
++    struct Stats {
++        std::size_t registered = 0;
++        std::size_t resident = 0;
++        std::size_t modelsLoaded = 0;   ///< models the streamer loaded
++        std::size_t slotsLoaded = 0;    ///< texture slots the streamer loaded
++        std::size_t loadsThisUpdate = 0;
++        std::size_t pendingLoads = 0;   ///< in range, not yet resident
++        std::size_t modelLoadsTotal = 0;
++        std::size_t modelUnloadsTotal = 0;
++    };
++    const Stats& getStats() const {
++        return stats;
++    }
++
++    /// Scale applied to every stream radius (RW_STREAMSCALE, default 1).
++    float radiusScale = 1.f;
++    /// Instances with collision stay resident within this many metres.
++    float physicsRadius = 60.f;
++    /// Models made resident per update, nearest first; 0 means no limit.
++    std::size_t loadBudget = 0;
++
++private:
++    struct Entry {
++        InstanceObject* instance;
++        SimpleModelInfo* model;
++        float radius;  ///< stream in within this distance
++        bool resident = false;
++    };
++
++    struct ModelState {
++        int residentInstances = 0;  ///< resident streamed instances
++        int streamedInstances = 0;  ///< registered streamed instances
++        bool ownedByStreamer = false;
++        bool failed = false;  ///< loaded no atomic: never retried
++    };
++
++    float streamRadius(SimpleModelInfo* model) const;
++    void makeResident(Entry& e);
++    void release(Entry& e);
++    void acquireModel(SimpleModelInfo* model);
++    void releaseModel(SimpleModelInfo* model);
++    void releaseSlotIfUnused(const std::string& slot);
++
++    GameWorld* world;
++    std::vector<Entry> entries;
++    std::unordered_map<InstanceObject*, std::size_t> index;
++    std::unordered_map<SimpleModelInfo*, ModelState> models;
++    std::unordered_map<std::string, int> slotModels;  ///< loaded models per slot
++    std::unordered_map<std::string, bool> slotOwned;
++    glm::vec3 lastFocus{1e9f};
++    Stats stats;
++};
++
++#endif
+diff --git a/rwengine/src/objects/GameObject.hpp b/rwengine/src/objects/GameObject.hpp
+index 802d76e5..1bccd261 100644
+--- a/rwengine/src/objects/GameObject.hpp
++++ b/rwengine/src/objects/GameObject.hpp
+@@ -35,6 +35,10 @@ class GameObject {
+ 
+ protected:
+     void changeModelInfo(BaseModelInfo* next) {
++        if (next != modelinfo_) {
++            if (modelinfo_) modelinfo_->removeReference();
++            if (next) next->addReference();
++        }
+         modelinfo_ = next;
+     }
+ 
+diff --git a/rwengine/src/objects/InstanceObject.cpp b/rwengine/src/objects/InstanceObject.cpp
+index b85df8fc..de2a5d1a 100644
+--- a/rwengine/src/objects/InstanceObject.cpp
++++ b/rwengine/src/objects/InstanceObject.cpp
+@@ -23,7 +23,7 @@
+ InstanceObject::InstanceObject(GameWorld* engine, const glm::vec3& pos,
+                                const glm::quat& rot, const glm::vec3& scale,
+                                BaseModelInfo* modelinfo,
+-                               DynamicObjectData* dyn)
++                               DynamicObjectData* dyn, bool deferModel)
+     : GameObject(engine, pos, rot, modelinfo)
+     , scale(scale)
+     , dynamics(dyn) {
+@@ -31,7 +31,9 @@ InstanceObject::InstanceObject(GameWorld* engine, const glm::vec3& pos,
+         return;
+     }
+ 
+-    changeModel(modelinfo);
++    if (!deferModel) {
++        changeModel(modelinfo);
++    }
+     setPosition(pos);
+     setRotation(rot);
+ 
+@@ -198,7 +200,32 @@ void InstanceObject::setRotation(const glm::quat& r) {
+     GameObject::setRotation(r);
+ }
+ 
++void InstanceObject::streamIn() {
++    if (atomic_) {
++        return;
++    }
++    changeModel(getModelInfo<BaseModelInfo>());
++    setPosition(getPosition());
++    setRotation(getRotation());
++    if (body) {
++        body->getBulletBody()->setActivationState(ISLAND_SLEEPING);
++        if (static_) {
++            setStatic(true);
++        }
++    }
++}
++
++void InstanceObject::streamOut() {
++    body.reset();
++    atomic_.reset();
++    setModel(ClumpPtr{});
++}
++
+ void InstanceObject::setStatic(bool s) {
++    static_ = s;
++    if (!body) {
++        return;
++    }
+     int flags = body->getBulletBody()->getCollisionFlags();
+ 
+     if (s) {
+diff --git a/rwengine/src/objects/InstanceObject.hpp b/rwengine/src/objects/InstanceObject.hpp
+index eef7d3b7..8a152a86 100644
+--- a/rwengine/src/objects/InstanceObject.hpp
++++ b/rwengine/src/objects/InstanceObject.hpp
+@@ -36,7 +36,20 @@ public:
+     InstanceObject(GameWorld* engine, const glm::vec3& pos,
+                    const glm::quat& rot, const glm::vec3& scale,
+                    BaseModelInfo* modelinfo,
+-                   DynamicObjectData* dyn);
++                   DynamicObjectData* dyn, bool deferModel = false);
++
++    /// Load the model if needed, create the atomic and the collision body.
++    /// For instances created with deferModel (see Streamer).
++    void streamIn();
++    /// Drop the atomic and the collision body; the model may be unloaded.
++    void streamOut();
++    /// Change the model info only; the Streamer loads the model.
++    void setModelInfoDeferred(BaseModelInfo* next) {
++        changeModelInfo(next);
++    }
++    bool isStreamedIn() const {
++        return atomic_ != nullptr;
++    }
+     ~InstanceObject() override;
+ 
+     Type type() const override {
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index 5be64e4c..18aee185 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -28,6 +28,10 @@
+ 
+ #include <cstdlib>
+ static const float kDrawDistanceFactor = 1.5f * (std::getenv("RW_DRAWSCALE") ? std::atof(std::getenv("RW_DRAWSCALE")) : 1.0f);
++float ObjectRenderer::drawDistanceFactor() {
++    return kDrawDistanceFactor;
++}
++
+ static const float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
+ #if 0  // There's no distance based culling for these types of objects yet
+ static const float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;
+diff --git a/rwengine/src/render/ObjectRenderer.hpp b/rwengine/src/render/ObjectRenderer.hpp
+index 1ebb203c..dd1b91d8 100644
+--- a/rwengine/src/render/ObjectRenderer.hpp
++++ b/rwengine/src/render/ObjectRenderer.hpp
+@@ -26,6 +26,9 @@ struct Geometry;
+  */
+ class ObjectRenderer {
+ public:
++    /// Multiplier on IDE draw distances (1.5, times RW_DRAWSCALE).
++    static float drawDistanceFactor();
++
+     ObjectRenderer(GameWorld* world, const ViewCamera& camera,
+                    float renderAlpha)
+         : m_world(world)
+diff --git a/rwengine/src/script/modules/GTA3ModuleImpl.inl b/rwengine/src/script/modules/GTA3ModuleImpl.inl
+index b11d8096..d6af7f73 100644
+--- a/rwengine/src/script/modules/GTA3ModuleImpl.inl
++++ b/rwengine/src/script/modules/GTA3ModuleImpl.inl
+@@ -10934,12 +10934,15 @@ void opcode_03b6(const ScriptArguments& args, ScriptVec3 coord, const ScriptFloa
+ 
+     for(auto& p : args.getWorld()->instancePool.objects) {
+         auto o = p.second.get();
+-    	if( !o->getClump() ) continue;
++    	if( !o->getModelInfo<BaseModelInfo>() ) continue;
+     	if( o->getModelInfo<BaseModelInfo>()->name != oldmodel ) continue;
+     	float d = glm::distance(coord, o->getPosition());
+     	if( d < radius ) {
+     		InstanceObject* inst = static_cast<InstanceObject*>(o);
+-    		inst->changeModel(nobj);
++    		auto& streamer = args.getWorld()->streamer;
++    		if (!streamer || !streamer->changeModel(inst, nobj)) {
++    			inst->changeModel(nobj);
++    		}
+     	}
+     }
+ }
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index e9aaa87e..556dbb09 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -466,6 +466,34 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
+             break;
+         }
+ 
++        if (world->streamer) {
++            RW_PROFILE_SCOPEC("streamer", MP_DARKORANGE1);
++            // Around the player when there is one, so the ground is there
++            // before the first physics step; else around the camera.
++            glm::vec3 focus = currentCam.position;
++            if (auto player = world->getPlayer()) {
++                if (auto character = player->getCharacter()) {
++                    focus = character->getPosition();
++                }
++            }
++            world->streamer->update(focus);
++
++            static float statsTime = 0.f;
++            statsTime += deltaTime;
++            if (statsTime >= 5.f) {
++                statsTime = 0.f;
++                const auto& s = world->streamer->getStats();
++                log.info("Streamer",
++                         "resident " + std::to_string(s.resident) + "/" +
++                             std::to_string(s.registered) + " models " +
++                             std::to_string(s.modelsLoaded) + " slots " +
++                             std::to_string(s.slotsLoaded) + " pending " +
++                             std::to_string(s.pendingLoads) + " loads " +
++                             std::to_string(s.modelLoadsTotal) + " unloads " +
++                             std::to_string(s.modelUnloadsTotal));
++            }
++        }
++
+         {
+             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
+             world->dynamicsWorld->stepSimulation(
+-- 
+2.56.1
+

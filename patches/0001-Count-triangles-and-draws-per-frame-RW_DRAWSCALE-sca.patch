@@ -1,0 +1,126 @@
+From b6e402929f2ef714bcde5780d2053ede99de4fec Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Mon, 14 Dec 2026 12:56:24 +0100
+Subject: [PATCH 1/3] Count triangles and draws per frame; RW_DRAWSCALE scales
+ draw distance
+
+Host instrumentation for the Tanmatsu port. The benchmark state prints
+percentiles of all triangles, world-object triangles and draw calls.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/ObjectRenderer.cpp | 7 ++++---
+ rwengine/src/render/OpenGLRenderer.cpp | 6 ++++++
+ rwengine/src/render/OpenGLRenderer.hpp | 2 ++
+ rwgame/states/BenchmarkState.cpp       | 7 +++++++
+ rwgame/states/BenchmarkState.hpp       | 1 +
+ 5 files changed, 20 insertions(+), 3 deletions(-)
+
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index 0fc5d44a..5be64e4c 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -26,10 +26,11 @@
+ #include <rw_mingw.hpp>
+ #endif
+ 
+-constexpr float kDrawDistanceFactor = 1.5f;
+-constexpr float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
++#include <cstdlib>
++static const float kDrawDistanceFactor = 1.5f * (std::getenv("RW_DRAWSCALE") ? std::atof(std::getenv("RW_DRAWSCALE")) : 1.0f);
++static const float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
+ #if 0  // There's no distance based culling for these types of objects yet
+-constexpr float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;
++static const float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;
+ #endif
+ constexpr float kMagicLODDistance = 330.f;
+ constexpr float kVehicleLODDistance = 70.f;
+diff --git a/rwengine/src/render/OpenGLRenderer.cpp b/rwengine/src/render/OpenGLRenderer.cpp
+index 6d68fe8b..9b1a90ee 100644
+--- a/rwengine/src/render/OpenGLRenderer.cpp
++++ b/rwengine/src/render/OpenGLRenderer.cpp
+@@ -336,6 +336,8 @@ void OpenGLRenderer::setDrawState(const glm::mat4& model, DrawBuffer* draw,
+     uploadUBO(UBOObject, objectData);
+ 
+     drawCounter++;
++    g_statDraws++;
++    g_statTris += (draw->getFaceType() == GL_TRIANGLES) ? p.count / 3 : (p.count > 2 ? p.count - 2 : 0);
+ #ifdef RW_GRAPHICS_STATS
+     if (currentDebugDepth > 0) {
+         profileInfo[currentDebugDepth - 1].draws++;
+@@ -344,6 +346,8 @@ void OpenGLRenderer::setDrawState(const glm::mat4& model, DrawBuffer* draw,
+ #endif
+ }
+ 
++size_t g_statTris = 0, g_statDraws = 0, g_statObjTris = 0;
++
+ void OpenGLRenderer::draw(const glm::mat4& model, DrawBuffer* draw,
+                           const Renderer::DrawParameters& p) {
+     setDrawState(model, draw, p);
+@@ -406,7 +410,9 @@ void OpenGLRenderer::drawBatched(const RenderList& list) {
+ 	}
+ #else
+     for (auto& ri : list) {
++        size_t before = g_statTris;
+         draw(ri.model, ri.dbuff, ri.drawInfo);
++        g_statObjTris += g_statTris - before;
+     }
+ #endif
+ }
+diff --git a/rwengine/src/render/OpenGLRenderer.hpp b/rwengine/src/render/OpenGLRenderer.hpp
+index a647de92..8d7df50e 100644
+--- a/rwengine/src/render/OpenGLRenderer.hpp
++++ b/rwengine/src/render/OpenGLRenderer.hpp
+@@ -1,6 +1,8 @@
+ #ifndef _RWENGINE_OPENGLRENDERER_HPP_
+ #define _RWENGINE_OPENGLRENDERER_HPP_
+ 
++#include <cstddef>
++extern size_t g_statTris, g_statDraws, g_statObjTris;
+ #include <cstddef>
+ #include <cstdint>
+ #include <map>
+diff --git a/rwgame/states/BenchmarkState.cpp b/rwgame/states/BenchmarkState.cpp
+index 881d0e55..06af3d46 100644
+--- a/rwgame/states/BenchmarkState.cpp
++++ b/rwgame/states/BenchmarkState.cpp
+@@ -1,3 +1,6 @@
++#include <algorithm>
++#include <vector>
++#include <render/OpenGLRenderer.hpp>
+ #include "BenchmarkState.hpp"
+ #include <engine/GameState.hpp>
+ #include "RWGame.hpp"
+@@ -60,6 +63,8 @@ void BenchmarkState::enter() {
+ }
+ 
+ void BenchmarkState::exit() {
++    auto pct = [](std::vector<size_t> v, double q) { std::sort(v.begin(), v.end()); return v.empty() ? 0 : v[size_t(q * (v.size() - 1))]; };
++    std::cout << "TRIS p50 " << pct(statTris, .5) << " p90 " << pct(statTris, .9) << " max " << pct(statTris, 1) << "  DRAWS p50 " << pct(statDraws, .5) << " p90 " << pct(statDraws, .9) << " max " << pct(statDraws, 1) << "  OBJTRIS p50 " << pct(statObj, .5) << " p90 " << pct(statObj, .9) << "\n";
+     std::cout << "Results =============\n"
+               << "Benchmark: " << benchfile << "\n"
+               << "Frames: " << frameCounter << "\n"
+@@ -94,6 +99,8 @@ void BenchmarkState::tick(float dt) {
+ 
+ void BenchmarkState::draw(GameRenderer& r) {
+     frameCounter++;
++    statTris.push_back(g_statTris); statDraws.push_back(g_statDraws); statObj.push_back(g_statObjTris); g_statObjTris = 0;
++    g_statTris = 0; g_statDraws = 0;
+     State::draw(r);
+ }
+ 
+diff --git a/rwgame/states/BenchmarkState.hpp b/rwgame/states/BenchmarkState.hpp
+index 64dda3ad..132ce93d 100644
+--- a/rwgame/states/BenchmarkState.hpp
++++ b/rwgame/states/BenchmarkState.hpp
+@@ -24,6 +24,7 @@ class BenchmarkState final : public State {
+     std::string benchfile;
+ 
+     float benchmarkTime{0.f};
++    std::vector<size_t> statTris, statDraws, statObj;
+     float duration{0.f};
+     uint32_t frameCounter{0};
+ 
+-- 
+2.56.1
+

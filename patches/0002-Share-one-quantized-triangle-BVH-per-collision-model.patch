@@ -1,0 +1,102 @@
+From 37695e732a4076cb4596d16e8bd1a9a4d3ec011c Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Mon, 14 Dec 2026 13:01:40 +0100
+Subject: [PATCH 2/3] Share one quantized triangle BVH per collision model
+
+Every map instance built its own btBvhTriangleMeshShape, so a model with
+50 instances had 50 copies. Build it once per CollisionModel, with
+quantized AABB compression, and share it.
+
+Staunton benchmark at RW_DRAWSCALE=0.4: Bullet heap 44.5 MB -> 27.6 MB;
+the shared BVHs are 3.9 MB of that.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/data/CollisionModel.hpp        |  8 ++++++
+ rwengine/src/dynamics/CollisionInstance.cpp | 30 ++++++++++++---------
+ rwengine/src/dynamics/CollisionInstance.hpp |  2 ++
+ 3 files changed, 27 insertions(+), 13 deletions(-)
+
+diff --git a/rwengine/src/data/CollisionModel.hpp b/rwengine/src/data/CollisionModel.hpp
+index 99b44563..cf974125 100644
+--- a/rwengine/src/data/CollisionModel.hpp
++++ b/rwengine/src/data/CollisionModel.hpp
+@@ -4,6 +4,7 @@
+ #include <glm/vec3.hpp>
+ 
+ #include <cstdint>
++#include <memory>
+ #include <string>
+ #include <vector>
+ 
+@@ -48,6 +49,13 @@ struct CollisionModel {
+     std::vector<Box> boxes;
+     std::vector<glm::vec3> vertices;
+     std::vector<Triangle> faces;
++
++    /// Bullet triangle mesh built from vertices and faces, shared by every
++    /// instance of this model. Built on first use by CollisionInstance.
++    /// One BVH per model, not per instance: the city has 8689 instances of
++    /// 2909 models.
++    std::shared_ptr<void> sharedMeshData;
++    std::shared_ptr<void> sharedMeshShape;
+ };
+ 
+ #endif
+diff --git a/rwengine/src/dynamics/CollisionInstance.cpp b/rwengine/src/dynamics/CollisionInstance.cpp
+index d61de4c3..fbec3dd3 100644
+--- a/rwengine/src/dynamics/CollisionInstance.cpp
++++ b/rwengine/src/dynamics/CollisionInstance.cpp
+@@ -92,19 +92,23 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
+     auto& verts = collision->vertices;
+     auto& faces = collision->faces;
+     if (!verts.empty() && !faces.empty()) {
+-        m_vertArray = std::make_unique<btTriangleIndexVertexArray>(
+-            static_cast<int>(faces.size()),
+-            reinterpret_cast<int*>(faces.data()),
+-            static_cast<int>(sizeof(CollisionModel::Triangle)),
+-            static_cast<int>(verts.size()),
+-            reinterpret_cast<float*>(verts.data()),
+-            static_cast<int>(sizeof(glm::vec3)));
+-        auto trishape =
+-            std::make_unique<btBvhTriangleMeshShape>(m_vertArray.get(), false);
+-        trishape->setMargin(0.05f);
+-        cmpShape->addChildShape(t, trishape.get());
+-
+-        m_shapes.push_back(std::move(trishape));
++        if (!collision->sharedMeshShape) {
++            auto vertArray = std::make_shared<btTriangleIndexVertexArray>(
++                static_cast<int>(faces.size()),
++                reinterpret_cast<int*>(faces.data()),
++                static_cast<int>(sizeof(CollisionModel::Triangle)),
++                static_cast<int>(verts.size()),
++                reinterpret_cast<float*>(verts.data()),
++                static_cast<int>(sizeof(glm::vec3)));
++            auto trishape =
++                std::make_shared<btBvhTriangleMeshShape>(vertArray.get(), true);
++            trishape->setMargin(0.05f);
++            collision->sharedMeshData = vertArray;
++            collision->sharedMeshShape = trishape;
++        }
++        m_sharedMesh = collision->sharedMeshShape;
++        cmpShape->addChildShape(
++            t, static_cast<btBvhTriangleMeshShape*>(m_sharedMesh.get()));
+     }
+ 
+     m_collisionHeight = colMax - colMin;
+diff --git a/rwengine/src/dynamics/CollisionInstance.hpp b/rwengine/src/dynamics/CollisionInstance.hpp
+index cf3a6fe0..4f4e9ea6 100644
+--- a/rwengine/src/dynamics/CollisionInstance.hpp
++++ b/rwengine/src/dynamics/CollisionInstance.hpp
+@@ -57,6 +57,8 @@ private:
+     std::unique_ptr<btCompoundShape> cmpShape;
+     std::vector<std::unique_ptr<btCollisionShape>> m_shapes;
+     std::unique_ptr<btTriangleIndexVertexArray> m_vertArray;
++    /// The model's shared triangle mesh (CollisionModel::sharedMeshShape).
++    std::shared_ptr<void> m_sharedMesh;
+ 
+     std::unique_ptr<btMotionState> m_motionState;
+ 
+-- 
+2.56.1
+

@@ -10,7 +10,9 @@
 ## Decisions
 
 - Engine for GTA 3: OpenRW, commit 5c5f266b (2025-06-18).
-- Host builds go in the scratchpad: Bullet 3.25 and glm 1.0.1 are built from source into a local prefix, because the system has no `libbullet-devel` or `glm-devel`.
+- Host build: `host/build.sh` builds Bullet 3.25 and glm 1.0.1 from source into `build/host-deps` (the system has no `libbullet-devel` or `glm-devel`), then OpenRW into `build/host`. `host/run.sh [-n|-t|-b benchmarks/staunton.txt]` runs it against the Steam data.
+- Engine: `engine/openrw` is a submodule at upstream 5c5f266b, with our changes on its local branch `tanmatsu`. That branch is not pushed anywhere; `patches/` holds the same commits (`git format-patch 5c5f266b..tanmatsu`) and is the durable copy. Refresh it after every engine commit.
+- Streaming is an engine change (rule 4 cannot hold for this port): keep each change a small commit that could go upstream.
 
 ## Host baseline (2026-12-14, OpenRW 5c5f266b, Steam data)
 
@@ -80,6 +82,14 @@ GL also leaks into GameRenderer, WaterRenderer, MapRenderer, DebugDraw and the
 3. A software `Renderer` backend at 320x240, run on the host and compared with GL.
 4. Audio without OpenAL and FFmpeg; Boost and SDL2 out of rwengine.
 5. Then the badge: port-kit scaffold, first boot.
+
+## Host builds
+
+1. 2026-12-14 `b6e40292`: triangle and draw counters, RW_DRAWSCALE.
+2. 2026-12-14 `37695e73`: one quantized BVH per collision model. Bullet 44.5 -> 27.6 MB.
+3. 2026-12-14 `a7c12eab`: Streamer. Staunton benchmark at RW_DRAWSCALE=0.4: heap 132 -> 60 MB, same world triangles. Of the 60 MB, about 17 MB is host only (benchmark stat vectors 8.6, GL shaders 5.6, window 2.8). `-n` and `-t` run 50 s without a crash. Fixed on the way: Payphone and Garage found their objects by "has a clump"; `LODcommyland` loads no atomic and was reloaded on every scan.
+
+Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 of it btDefaultCollisionConfiguration pools), animations (loadIFP) 4.4, all COL data 3.9, 8689 InstanceObjects 3.75, OpenAL 3.4, models 2.6.
 
 ## Badge protocol
 
