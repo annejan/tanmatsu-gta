@@ -84,7 +84,8 @@ static void show_screen(const char* message, const char* footer) {
     }
 }
 
-// Shows a message until a key goes down, then returns to the launcher.
+// Shows a message until a key goes down, or for at most two minutes with
+// nobody at the badge, then returns to the launcher.
 static void fatal_message(const char* message) {
     ESP_LOGE(TAG, "%s", message);
     tpk_sdlog_flush();
@@ -96,7 +97,7 @@ static void fatal_message(const char* message) {
         vTaskDelay(pdMS_TO_TICKS(500));
         xQueueReset(queue);
         bsp_input_event_t event;
-        while (xQueueReceive(queue, &event, portMAX_DELAY) == pdTRUE) {
+        while (xQueueReceive(queue, &event, pdMS_TO_TICKS(120000)) == pdTRUE) {
             if (event.type == INPUT_EVENT_TYPE_SCANCODE &&
                 (event.args_scancode.scancode & BSP_INPUT_SCANCODE_RELEASE_MODIFIER) == 0) {
                 break;
