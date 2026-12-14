@@ -17,9 +17,11 @@
 #include <iostream>
 #include <sstream>
 
+#ifndef RW_NO_GL
 #include <imgui.h>
+#endif
 
-static void jumpCharacter(RWGame* game, CharacterObject* player,
+[[maybe_unused]] static void jumpCharacter(RWGame* game, CharacterObject* player,
                           const glm::vec3& target, bool ground = true) {
     glm::vec3 newPosition = target;
     if (ground) {
@@ -35,6 +37,7 @@ static void jumpCharacter(RWGame* game, CharacterObject* player,
     }
 }
 
+#ifndef RW_NO_GL
 void DebugState::drawDebugMenu() {
     CharacterObject* player = nullptr;
     if (game->getWorld()->getPlayer()) {
@@ -356,6 +359,24 @@ void DebugState::drawMissionsMenu() {
     }
 }
 
+#else
+// No ImGui without GL: see RWImGui.cpp.
+void DebugState::drawDebugMenu() {
+}
+void DebugState::drawMapMenu() {
+}
+void DebugState::drawVehicleMenu() {
+}
+void DebugState::drawAIMenu() {
+}
+void DebugState::drawWeaponMenu() {
+}
+void DebugState::drawWeatherMenu() {
+}
+void DebugState::drawMissionsMenu() {
+}
+#endif  // RW_NO_GL
+
 DebugState::DebugState(RWGame* game, const glm::vec3& vp, const glm::quat& vd)
     : State(game), _invertedY(game->getConfig().invertY()) {
     _debugCam.position = vp;
@@ -381,6 +402,7 @@ void DebugState::tick(float dt) {
 }
 
 void DebugState::draw(GameRenderer& r) {
+#ifndef RW_NO_GL
     ImGui::SetNextWindowPos({20.f, 20.f});
     ImGui::Begin("Debug Info", nullptr,
                  ImGuiWindowFlags_NoDecoration |
@@ -393,6 +415,7 @@ void DebugState::draw(GameRenderer& r) {
     ImGui::End();
 
     drawDebugMenu();
+#endif
 
     State::draw(r);
 }

@@ -82,11 +82,7 @@ target_compile_definitions(librwgame
     )
 
 if(RW_NO_GL)
-    # ImGui without its GL backend: frames are built, never drawn.
-    target_link_libraries(librwgame
-        PUBLIC
-            imgui::core
-        )
+    # No ImGui: nothing could draw it (RWImGui.cpp).
 else()
     target_link_libraries(librwgame
         PUBLIC

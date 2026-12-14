@@ -1,5 +1,25 @@
 #include "RWImGui.hpp"
 
+#ifdef RW_NO_GL
+// Without GL nothing can draw ImGui's windows: no ImGui at all, which
+// saves its code (about 300 KB on the ESP32-P4), its font atlas and the
+// time to build a frame that is never shown.
+RWImGui::RWImGui(RWGame& game) : _game(game) {
+}
+RWImGui::~RWImGui() = default;
+void RWImGui::init() {
+}
+void RWImGui::destroy() {
+}
+bool RWImGui::processEvent(SDL_Event&) {
+    return false;
+}
+void RWImGui::startFrame() {
+}
+void RWImGui::endFrame(const ViewCamera&) {
+}
+#else
+
 #include <ai/CharacterController.hpp>
 #include <objects/CharacterObject.hpp>
 #include <objects/VehicleObject.hpp>
@@ -227,3 +247,4 @@ void RWImGui::endFrame(const ViewCamera& camera) {
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
 #endif
 }
+#endif  // RW_NO_GL
