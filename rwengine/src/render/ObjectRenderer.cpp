@@ -27,15 +27,17 @@
 #endif
 
 #include <cstdlib>
-static const float kDrawDistanceFactor = 1.5f * (std::getenv("RW_DRAWSCALE") ? std::atof(std::getenv("RW_DRAWSCALE")) : 1.0f);
+// RW_DRAWSCALE scales the draw distance. Read at the first use, not at
+// static initialisation: the badge sets it in its game task.
 float ObjectRenderer::drawDistanceFactor() {
-    return kDrawDistanceFactor;
+    static const float factor = [] {
+        const char* s = std::getenv("RW_DRAWSCALE");
+        return 1.5f * (s ? static_cast<float>(std::atof(s)) : 1.0f);
+    }();
+    return factor;
 }
-
-static const float kVehicleDrawDistanceFactor = kDrawDistanceFactor;
-#if 0  // There's no distance based culling for these types of objects yet
-static const float kPedestrianDrawDistanceFactor = kDrawDistanceFactor;
-#endif
+#define kDrawDistanceFactor (ObjectRenderer::drawDistanceFactor())
+#define kVehicleDrawDistanceFactor kDrawDistanceFactor
 constexpr float kMagicLODDistance = 330.f;
 constexpr float kVehicleLODDistance = 70.f;
 constexpr float kVehicleDrawDistance = 280.f;
