@@ -1,0 +1,139 @@
+From 6d425b535c01f159109d0c63a49f72ed1c70a8ae Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Tue, 15 Dec 2026 00:49:32 +0100
+Subject: [PATCH 18/18] No ImGui in the no-GL build
+
+ImGui draws only through GL. Without GL it built a frame every tick
+that nothing showed. With RW_NO_GL, RWImGui's methods are empty, the
+debug state skips its ImGui windows (its free camera still works) and
+rwgame does not link ImGui. On the ESP32-P4 the image is 382 KB
+smaller.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwgame/CMakeLists.txt        |  6 +-----
+ rwgame/RWImGui.cpp           | 21 +++++++++++++++++++++
+ rwgame/states/DebugState.cpp | 25 ++++++++++++++++++++++++-
+ 3 files changed, 46 insertions(+), 6 deletions(-)
+
+diff --git a/rwgame/CMakeLists.txt b/rwgame/CMakeLists.txt
+index dc57aa54..ec767c32 100644
+--- a/rwgame/CMakeLists.txt
++++ b/rwgame/CMakeLists.txt
+@@ -82,11 +82,7 @@ target_compile_definitions(librwgame
+     )
+ 
+ if(RW_NO_GL)
+-    # ImGui without its GL backend: frames are built, never drawn.
+-    target_link_libraries(librwgame
+-        PUBLIC
+-            imgui::core
+-        )
++    # No ImGui: nothing could draw it (RWImGui.cpp).
+ else()
+     target_link_libraries(librwgame
+         PUBLIC
+diff --git a/rwgame/RWImGui.cpp b/rwgame/RWImGui.cpp
+index a06bed5b..a580262c 100644
+--- a/rwgame/RWImGui.cpp
++++ b/rwgame/RWImGui.cpp
+@@ -1,5 +1,25 @@
+ #include "RWImGui.hpp"
+ 
++#ifdef RW_NO_GL
++// Without GL nothing can draw ImGui's windows: no ImGui at all, which
++// saves its code (about 300 KB on the ESP32-P4), its font atlas and the
++// time to build a frame that is never shown.
++RWImGui::RWImGui(RWGame& game) : _game(game) {
++}
++RWImGui::~RWImGui() = default;
++void RWImGui::init() {
++}
++void RWImGui::destroy() {
++}
++bool RWImGui::processEvent(SDL_Event&) {
++    return false;
++}
++void RWImGui::startFrame() {
++}
++void RWImGui::endFrame(const ViewCamera&) {
++}
++#else
++
+ #include <ai/CharacterController.hpp>
+ #include <objects/CharacterObject.hpp>
+ #include <objects/VehicleObject.hpp>
+@@ -227,3 +247,4 @@ void RWImGui::endFrame(const ViewCamera& camera) {
+     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+ #endif
+ }
++#endif  // RW_NO_GL
+diff --git a/rwgame/states/DebugState.cpp b/rwgame/states/DebugState.cpp
+index fed4b2b3..052dbe14 100644
+--- a/rwgame/states/DebugState.cpp
++++ b/rwgame/states/DebugState.cpp
+@@ -17,9 +17,11 @@
+ #include <iostream>
+ #include <sstream>
+ 
++#ifndef RW_NO_GL
+ #include <imgui.h>
++#endif
+ 
+-static void jumpCharacter(RWGame* game, CharacterObject* player,
++[[maybe_unused]] static void jumpCharacter(RWGame* game, CharacterObject* player,
+                           const glm::vec3& target, bool ground = true) {
+     glm::vec3 newPosition = target;
+     if (ground) {
+@@ -35,6 +37,7 @@ static void jumpCharacter(RWGame* game, CharacterObject* player,
+     }
+ }
+ 
++#ifndef RW_NO_GL
+ void DebugState::drawDebugMenu() {
+     CharacterObject* player = nullptr;
+     if (game->getWorld()->getPlayer()) {
+@@ -356,6 +359,24 @@ void DebugState::drawMissionsMenu() {
+     }
+ }
+ 
++#else
++// No ImGui without GL: see RWImGui.cpp.
++void DebugState::drawDebugMenu() {
++}
++void DebugState::drawMapMenu() {
++}
++void DebugState::drawVehicleMenu() {
++}
++void DebugState::drawAIMenu() {
++}
++void DebugState::drawWeaponMenu() {
++}
++void DebugState::drawWeatherMenu() {
++}
++void DebugState::drawMissionsMenu() {
++}
++#endif  // RW_NO_GL
++
+ DebugState::DebugState(RWGame* game, const glm::vec3& vp, const glm::quat& vd)
+     : State(game), _invertedY(game->getConfig().invertY()) {
+     _debugCam.position = vp;
+@@ -381,6 +402,7 @@ void DebugState::tick(float dt) {
+ }
+ 
+ void DebugState::draw(GameRenderer& r) {
++#ifndef RW_NO_GL
+     ImGui::SetNextWindowPos({20.f, 20.f});
+     ImGui::Begin("Debug Info", nullptr,
+                  ImGuiWindowFlags_NoDecoration |
+@@ -393,6 +415,7 @@ void DebugState::draw(GameRenderer& r) {
+     ImGui::End();
+ 
+     drawDebugMenu();
++#endif
+ 
+     State::draw(r);
+ }
+-- 
+2.56.1
+
