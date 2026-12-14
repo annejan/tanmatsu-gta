@@ -1,0 +1,1046 @@
+From 692924af5caff608819f0e84e276398cfcb6aced Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Mon, 14 Dec 2026 14:02:46 +0100
+Subject: [PATCH 6/6] Add a software renderer for the world (RW_SOFT)
+
+soft::Rasterizer draws triangles into an RGB565 colour buffer with a
+1/w depth buffer, with no GL: perspective-correct texture coordinates,
+screen-space colour and fog, the world shader's alpha discard and the
+three blend modes. It is meant for the Tanmatsu's ESP32-P4.
+
+SoftRenderer feeds it OpenRW's world render list: it lights each vertex
+like the world shader, clips at the near plane, and draws the sky like
+the sky dome shader. rwcore keeps CPU copies of vertices, indices and
+texels for it, and TextureData can be looked up by its GL name.
+
+RW_SOFT=1 renders the world at 400x240 (RW_SOFT=2: 800x480) and shows it
+as a full-screen quad; HUD and text stay GL on the host. Not yet: water,
+particles. Staunton benchmark on the host: 367 fps at 400x240.
+
+The benchmark state saves screenshots with RW_DUMP=dir, for comparing
+GL with software.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/gl/DrawBuffer.cpp               |   1 +
+ rwcore/gl/DrawBuffer.hpp               |  12 ++
+ rwcore/gl/GeometryBuffer.cpp           |   3 +
+ rwcore/gl/GeometryBuffer.hpp           |  11 ++
+ rwcore/gl/TextureData.hpp              |  28 ++++
+ rwcore/loaders/LoaderDFF.cpp           |   5 +
+ rwcore/loaders/LoaderTXD.cpp           |  29 +++-
+ rwengine/CMakeLists.txt                |   4 +
+ rwengine/src/render/GameRenderer.cpp   |  67 ++++++++
+ rwengine/src/render/GameRenderer.hpp   |   8 +
+ rwengine/src/render/SoftRasterizer.cpp | 180 +++++++++++++++++++++
+ rwengine/src/render/SoftRasterizer.hpp |  89 +++++++++++
+ rwengine/src/render/SoftRenderer.cpp   | 208 +++++++++++++++++++++++++
+ rwengine/src/render/SoftRenderer.hpp   |  73 +++++++++
+ rwgame/states/BenchmarkState.cpp       |  26 ++++
+ 15 files changed, 742 insertions(+), 2 deletions(-)
+ create mode 100644 rwengine/src/render/SoftRasterizer.cpp
+ create mode 100644 rwengine/src/render/SoftRasterizer.hpp
+ create mode 100644 rwengine/src/render/SoftRenderer.cpp
+ create mode 100644 rwengine/src/render/SoftRenderer.hpp
+
+diff --git a/rwcore/gl/DrawBuffer.cpp b/rwcore/gl/DrawBuffer.cpp
+index b8ec0749..7ff13dd1 100644
+--- a/rwcore/gl/DrawBuffer.cpp
++++ b/rwcore/gl/DrawBuffer.cpp
+@@ -15,6 +15,7 @@ DrawBuffer::~DrawBuffer() {
+ }
+ 
+ void DrawBuffer::addGeometry(GeometryBuffer* gbuff) {
++    geometry = gbuff;
+     if (vao == 0) {
+         glGenVertexArrays(1, &vao);
+     }
+diff --git a/rwcore/gl/DrawBuffer.hpp b/rwcore/gl/DrawBuffer.hpp
+index 222f0252..6b5cd75b 100644
+--- a/rwcore/gl/DrawBuffer.hpp
++++ b/rwcore/gl/DrawBuffer.hpp
+@@ -3,6 +3,9 @@
+ 
+ #include <gl/gl_core_3_3.h>
+ 
++#include <cstdint>
++#include <vector>
++
+ class GeometryBuffer;
+ 
+ /**
+@@ -11,6 +14,7 @@ class GeometryBuffer;
+ class DrawBuffer {
+     GLuint vao;
+     GLenum facetype;
++    GeometryBuffer* geometry = nullptr;
+ 
+ public:
+     DrawBuffer();
+@@ -32,6 +36,14 @@ public:
+      * Adds a Geometry Buffer to the Draw Buffer.
+      */
+     void addGeometry(GeometryBuffer* gbuff);
++
++    /// The vertex buffer last added, for the software renderer.
++    GeometryBuffer* getGeometry() const {
++        return geometry;
++    }
++
++    /// CPU copy of the element buffer, for the software renderer.
++    std::vector<uint32_t> indices;
+ };
+ 
+ #endif
+diff --git a/rwcore/gl/GeometryBuffer.cpp b/rwcore/gl/GeometryBuffer.cpp
+index fc7acbca..aa9b02d6 100644
+--- a/rwcore/gl/GeometryBuffer.cpp
++++ b/rwcore/gl/GeometryBuffer.cpp
+@@ -12,6 +12,9 @@ void GeometryBuffer::uploadVertices(GLsizei num, GLsizeiptr size,
+         glGenBuffers(1, &vbo);
+     }
+     this->num = num;
++    const auto* bytes = static_cast<const uint8_t*>(mem);
++    cpuData.assign(bytes, bytes + size);
++    cpuStride = num > 0 ? static_cast<std::size_t>(size) / num : 0;
+     glBindBuffer(GL_ARRAY_BUFFER, vbo);
+     glBufferData(GL_ARRAY_BUFFER, size, mem, GL_STATIC_DRAW);
+ }
+diff --git a/rwcore/gl/GeometryBuffer.hpp b/rwcore/gl/GeometryBuffer.hpp
+index 3a03a53e..37b12919 100644
+--- a/rwcore/gl/GeometryBuffer.hpp
++++ b/rwcore/gl/GeometryBuffer.hpp
+@@ -3,6 +3,7 @@
+ 
+ #include <gl/gl_core_3_3.h>
+ 
++#include <cstdint>
+ #include <vector>
+ 
+ /**
+@@ -41,6 +42,9 @@ class GeometryBuffer {
+     GLsizei num = 0;
+ 
+     AttributeList attributes{};
++    /// CPU copy of the vertices, for the software renderer.
++    std::vector<uint8_t> cpuData{};
++    std::size_t cpuStride = 0;
+ 
+ public:
+     GeometryBuffer() = default;
+@@ -77,6 +81,13 @@ public:
+      */
+     void uploadVertices(GLsizei num, GLsizeiptr size, const GLvoid* mem);
+ 
++    const uint8_t* getCpuData() const {
++        return cpuData.data();
++    }
++    std::size_t getCpuStride() const {
++        return cpuStride;
++    }
++
+     const AttributeList& getDataAttributes() const {
+         return attributes;
+     }
+diff --git a/rwcore/gl/TextureData.hpp b/rwcore/gl/TextureData.hpp
+index 575e3117..b7ac7cb5 100644
+--- a/rwcore/gl/TextureData.hpp
++++ b/rwcore/gl/TextureData.hpp
+@@ -4,7 +4,9 @@
+ #include <gl/gl_core_3_3.h>
+ #include <glm/vec2.hpp>
+ 
++#include <cstdint>
+ #include <memory>
++#include <vector>
+ #include <string>
+ #include <unordered_map>
+ 
+@@ -15,9 +17,19 @@ class TextureData {
+ public:
+     TextureData(GLuint name, const glm::ivec2& dims, bool alpha)
+         : texName(name), size(dims), hasAlpha(alpha) {
++        if (texName != 0) {
++            registry()[texName] = this;
++        }
+     }
+ 
+     ~TextureData() {
++        if (texName != 0) {
++            auto& r = registry();
++            auto it = r.find(texName);
++            if (it != r.end() && it->second == this) {
++                r.erase(it);
++            }
++        }
+         glDeleteTextures(1, &texName);
+     }
+ 
+@@ -38,7 +50,23 @@ public:
+         return std::make_unique<TextureData>(name, size, transparent);
+     }
+ 
++    /// CPU copy of the texels, R G B A bytes per texel (the software
++    /// renderer's input). Empty for textures made without one.
++    std::vector<uint32_t> pixels;
++
++    /// The TextureData that owns a GL texture name, or null.
++    static TextureData* lookup(GLuint name) {
++        auto& r = registry();
++        auto it = r.find(name);
++        return it == r.end() ? nullptr : it->second;
++    }
++
+ private:
++    static std::unordered_map<GLuint, TextureData*>& registry() {
++        static std::unordered_map<GLuint, TextureData*> r;
++        return r;
++    }
++
+     GLuint texName;
+     glm::ivec2 size;
+     bool hasAlpha;
+diff --git a/rwcore/loaders/LoaderDFF.cpp b/rwcore/loaders/LoaderDFF.cpp
+index c0bb48fd..44ceb6e2 100644
+--- a/rwcore/loaders/LoaderDFF.cpp
++++ b/rwcore/loaders/LoaderDFF.cpp
+@@ -267,6 +267,11 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
+         glBufferSubData(GL_ELEMENT_ARRAY_BUFFER, sg.start * sizeof(uint32_t),
+                         sizeof(uint32_t) * sg.numIndices, sg.indices.data());
+     }
++    geom->dbuff.indices.assign(icount, 0u);
++    for (auto &sg : geom->subgeom) {
++        std::copy(sg.indices.begin(), sg.indices.end(),
++                  geom->dbuff.indices.begin() + sg.start);
++    }
+ 
+     return geom;
+ }
+diff --git a/rwcore/loaders/LoaderTXD.cpp b/rwcore/loaders/LoaderTXD.cpp
+index d1c91d3f..94922aec 100644
+--- a/rwcore/loaders/LoaderTXD.cpp
++++ b/rwcore/loaders/LoaderTXD.cpp
+@@ -80,6 +80,7 @@ static std::unique_ptr<TextureData> createTexture(
+     }
+ 
+     GLuint textureName = 0;
++    std::vector<uint32_t> cpuPixels;
+ 
+     if (isPal8) {
+         std::vector<uint32_t> fullColor(texNative.width * texNative.height);
+@@ -91,6 +92,7 @@ static std::unique_ptr<TextureData> createTexture(
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texNative.width,
+                      texNative.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                      fullColor.data());
++        cpuPixels = std::move(fullColor);
+     } else if (isFulc) {
+         auto coldata = rootSection.raw() + sizeof(RW::BSTextureNative);
+         coldata += sizeof(uint32_t);
+@@ -119,6 +121,27 @@ static std::unique_ptr<TextureData> createTexture(
+         glBindTexture(GL_TEXTURE_2D, textureName);
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texNative.width,
+                      texNative.height, 0, format, type, coldata);
++
++        // The same texels as GL gets, as R G B A bytes.
++        const size_t n = size_t(texNative.width) * texNative.height;
++        cpuPixels.resize(n);
++        const auto* src = reinterpret_cast<const uint8_t*>(coldata);
++        if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
++            for (size_t i = 0; i < n; ++i) {
++                const uint16_t p = uint16_t(src[i * 2] | (src[i * 2 + 1] << 8));
++                const uint32_t r = (p & 0x1F) * 255 / 31;
++                const uint32_t g = ((p >> 5) & 0x1F) * 255 / 31;
++                const uint32_t b = ((p >> 10) & 0x1F) * 255 / 31;
++                const uint32_t a = (p & 0x8000) ? 255 : 0;
++                cpuPixels[i] = r | (g << 8) | (b << 16) | (a << 24);
++            }
++        } else {  // BGRA bytes
++            for (size_t i = 0; i < n; ++i) {
++                const uint8_t* p = src + i * 4;
++                cpuPixels[i] = uint32_t(p[2]) | (uint32_t(p[1]) << 8) |
++                               (uint32_t(p[0]) << 16) | (uint32_t(p[3]) << 24);
++            }
++        }
+     } else {
+         return getErrorTexture();
+     }
+@@ -169,8 +192,10 @@ static std::unique_ptr<TextureData> createTexture(
+ 
+     glGenerateMipmap(GL_TEXTURE_2D);
+ 
+-    return TextureData::create(textureName, {texNative.width, texNative.height},
+-                               transparent);
++    auto texture = TextureData::create(
++        textureName, {texNative.width, texNative.height}, transparent);
++    texture->pixels = std::move(cpuPixels);
++    return texture;
+ }
+ 
+ bool TextureLoader::loadFromMemory(const FileContentsInfo& file,
+diff --git a/rwengine/CMakeLists.txt b/rwengine/CMakeLists.txt
+index 5e8bc248..681fa471 100644
+--- a/rwengine/CMakeLists.txt
++++ b/rwengine/CMakeLists.txt
+@@ -124,6 +124,10 @@ set(RWENGINE_SOURCES
+     src/render/MapRenderer.hpp
+     src/render/ObjectRenderer.cpp
+     src/render/ObjectRenderer.hpp
++    src/render/SoftRasterizer.cpp
++    src/render/SoftRasterizer.hpp
++    src/render/SoftRenderer.cpp
++    src/render/SoftRenderer.hpp
+     src/render/OpenGLRenderer.cpp
+     src/render/OpenGLRenderer.hpp
+     src/render/TextRenderer.cpp
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 84004873..72cd4ccf 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -1,3 +1,5 @@
++#include <cstdio>
++#include <cstdlib>
+ #include "render/GameRenderer.hpp"
+ 
+ #include <algorithm>
+@@ -235,6 +237,34 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+ 
+     culled = 0;
+ 
++    if (!softRenderer) {
++        if (const char* s = std::getenv("RW_SOFT")) {
++            if (s[0] == '2') {
++                softRenderer = std::make_unique<SoftRenderer>(800, 480);
++            } else if (s[0] != '0') {
++                softRenderer = std::make_unique<SoftRenderer>(400, 240);
++            }
++        }
++    }
++
++    if (softRenderer) {
++        softRenderer->beginFrame(sceneParams, weather.skyTopColor,
++                                 weather.skyBottomColor);
++        RenderList renderList = createObjectRenderList(world);
++        softRenderer->drawList(renderList);
++        if (std::getenv("RW_SOFTSTATS")) {
++            static int frame = 0;
++            if (++frame % 60 == 0) {
++                const auto& st = softRenderer->stats;
++                std::fprintf(stderr, "SOFT list %zu draws %llu tris in %llu drawn %llu pixels %llu\n",
++                             renderList.size(), (unsigned long long)st.draws,
++                             (unsigned long long)st.trianglesIn,
++                             (unsigned long long)st.trianglesDrawn,
++                             (unsigned long long)softRenderer->raster().stats.pixels);
++            }
++        }
++        presentSoft();
++    } else {
+     renderer->pushDebugGroup("Water");
+ 
+     water.render(*this, world);
+@@ -264,6 +294,7 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+     renderer->pushDebugGroup("Effects");
+     renderEffects(world);
+     profEffects = renderer->popDebugGroup();
++    }  // !softRenderer
+ 
+     glDisable(GL_DEPTH_TEST);
+ 
+@@ -293,6 +324,42 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+     renderPostProcess();
+ }
+ 
++void GameRenderer::presentSoft() {
++    auto& raster = softRenderer->raster();
++    const GLsizei w = raster.width(), h = raster.height();
++
++    if (softTexture == 0) {
++        glGenTextures(1, &softTexture);
++        glBindTexture(GL_TEXTURE_2D, softTexture);
++        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, w, h, 0, GL_RGB,
++                     GL_UNSIGNED_SHORT_5_6_5, nullptr);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
++        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
++    }
++    glBindTexture(GL_TEXTURE_2D, softTexture);
++    glPixelStorei(GL_UNPACK_ALIGNMENT, 2);
++    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, w, h, GL_RGB,
++                    GL_UNSIGNED_SHORT_5_6_5, raster.colour());
++    renderer->invalidate();
++
++    // A full-screen quad with the screen-space rectangle shader: colour
++    // (0, 0, 0, 1) is its textured mode, and it maps row 0 to the top.
++    renderer->useProgram(ssRectProg.get());
++    renderer->setUniform(ssRectProg.get(), "colour", glm::vec4{0.f, 0.f, 0.f, 1.f});
++    renderer->setUniform(ssRectProg.get(), "size", glm::vec2{1.f, 1.f});
++    renderer->setUniform(ssRectProg.get(), "offset", glm::vec2{0.f, 0.f});
++
++    Renderer::DrawParameters dp;
++    dp.depthMode = DepthMode::OFF;
++    dp.depthWrite = false;
++    dp.blendMode = BlendMode::BLEND_NONE;
++    dp.count = ssRectGeom.getCount();
++    dp.textures = {{softTexture}};
++    renderer->drawArrays(glm::mat4(1.0f), &ssRectDraw, dp);
++}
++
+ void GameRenderer::renderObjects(const GameWorld *world) {
+     RW_PROFILE_SCOPE(__func__);
+ 
+diff --git a/rwengine/src/render/GameRenderer.hpp b/rwengine/src/render/GameRenderer.hpp
+index 70c2464b..a7fdb00a 100644
+--- a/rwengine/src/render/GameRenderer.hpp
++++ b/rwengine/src/render/GameRenderer.hpp
+@@ -14,6 +14,7 @@
+ #include <render/TextRenderer.hpp>
+ #include <render/ViewCamera.hpp>
+ #include <render/WaterRenderer.hpp>
++#include <render/SoftRenderer.hpp>
+ 
+ class Logger;
+ class GameData;
+@@ -116,6 +117,12 @@ public:
+     void setupRender();
+     void renderPostProcess();
+ 
++    /// The CPU renderer for the world (RW_SOFT=1: 400x240, RW_SOFT=2:
++    /// 800x480), or null for GL.
++    std::unique_ptr<SoftRenderer> softRenderer;
++    /// Scale the software frame onto the current GL framebuffer.
++    void presentSoft();
++
+     Renderer& getRenderer() {
+         return *renderer;
+     }
+@@ -154,6 +161,7 @@ public:
+     }
+ 
+ private:
++    GLuint softTexture = 0;
+     /// Hard-coded models to use for each of the special models
+     ClumpPtr specialmodels_[SpecialModel::SpecialModelCount];
+     ClumpPtr getSpecialModel(SpecialModel usage) const {
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+new file mode 100644
+index 00000000..03dca835
+--- /dev/null
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -0,0 +1,180 @@
++#include "render/SoftRasterizer.hpp"
++
++#include <algorithm>
++#include <cmath>
++#include <utility>
++
++namespace soft {
++
++namespace {
++constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
++
++void attributes(const Vertex& v, float* out) {
++    out[0] = v.invW;
++    out[1] = v.uOverW;
++    out[2] = v.vOverW;
++    out[3] = v.r;
++    out[4] = v.g;
++    out[5] = v.b;
++    out[6] = v.a;
++    out[7] = v.fog;
++}
++
++float edgeX(const Vertex& a, const Vertex& b, float y) {
++    const float dy = b.y - a.y;
++    if (dy == 0.f) {
++        return a.x;
++    }
++    return a.x + (b.x - a.x) * (y - a.y) / dy;
++}
++
++int clampByte(float v) {
++    return v <= 0.f ? 0 : (v >= 255.f ? 255 : int(v));
++}
++
++int wrap(int i, int n) {
++    if ((n & (n - 1)) == 0) {
++        return i & (n - 1);
++    }
++    i %= n;
++    return i < 0 ? i + n : i;
++}
++}  // namespace
++
++Rasterizer::Rasterizer(int width, int height)
++    : w(width), h(height), fb(size_t(width) * height), zb(size_t(width) * height) {
++}
++
++void Rasterizer::clear(float topR, float topG, float topB, float bottomR,
++                       float bottomG, float bottomB) {
++    for (int y = 0; y < h; ++y) {
++        const float t = h > 1 ? float(y) / float(h - 1) : 0.f;
++        const uint16_t c = pack565(clampByte(topR + (bottomR - topR) * t),
++                                   clampByte(topG + (bottomG - topG) * t),
++                                   clampByte(topB + (bottomB - topB) * t));
++        std::fill(fb.begin() + size_t(y) * w, fb.begin() + size_t(y + 1) * w, c);
++    }
++    std::fill(zb.begin(), zb.end(), 0.f);
++}
++
++void Rasterizer::clearRows(const uint16_t* rowColours) {
++    for (int y = 0; y < h; ++y) {
++        std::fill(fb.begin() + size_t(y) * w, fb.begin() + size_t(y + 1) * w,
++                  rowColours[y]);
++    }
++    std::fill(zb.begin(), zb.end(), 0.f);
++}
++
++void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
++                          const Vertex& v2) {
++    const float area =
++        (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
++    if (std::fabs(area) < 1e-6f) {
++        return;
++    }
++    stats.triangles++;
++
++    // Attribute gradients across the screen (the plane through the
++    // three vertices), so every pixel gets f0 + dfdx*dx + dfdy*dy.
++    float f0[kAttributes], f1[kAttributes], f2[kAttributes];
++    attributes(v0, f0);
++    attributes(v1, f1);
++    attributes(v2, f2);
++    float dfdx[kAttributes], dfdy[kAttributes];
++    const float inv = 1.f / area;
++    for (int i = 0; i < kAttributes; ++i) {
++        const float d1 = f1[i] - f0[i];
++        const float d2 = f2[i] - f0[i];
++        dfdx[i] = (d1 * (v2.y - v0.y) - d2 * (v1.y - v0.y)) * inv;
++        dfdy[i] = (d2 * (v1.x - v0.x) - d1 * (v2.x - v0.x)) * inv;
++    }
++
++    const Vertex* a = &v0;
++    const Vertex* b = &v1;
++    const Vertex* c = &v2;
++    if (a->y > b->y) std::swap(a, b);
++    if (b->y > c->y) std::swap(b, c);
++    if (a->y > b->y) std::swap(a, b);
++
++    // Rows whose centre lies in [a.y, c.y).
++    const int yStart = std::max(0, int(std::ceil(a->y - 0.5f)));
++    const int yEnd = std::min(h, int(std::ceil(c->y - 0.5f)));
++
++    const Texture* tex = st.texture;
++    const bool textured = tex && tex->texels && tex->width > 0 && tex->height > 0;
++    const float tw = textured ? float(tex->width) : 0.f;
++    const float th = textured ? float(tex->height) : 0.f;
++
++    for (int y = yStart; y < yEnd; ++y) {
++        const float py = float(y) + 0.5f;
++        const float xLong = edgeX(*a, *c, py);
++        const float xShort = py < b->y ? edgeX(*a, *b, py) : edgeX(*b, *c, py);
++        const float left = std::min(xLong, xShort);
++        const float right = std::max(xLong, xShort);
++        const int xStart = std::max(0, int(std::ceil(left - 0.5f)));
++        const int xEnd = std::min(w, int(std::ceil(right - 0.5f)));
++        if (xStart >= xEnd) {
++            continue;
++        }
++
++        float f[kAttributes];
++        const float dx = float(xStart) + 0.5f - v0.x;
++        const float dy = py - v0.y;
++        for (int i = 0; i < kAttributes; ++i) {
++            f[i] = f0[i] + dfdx[i] * dx + dfdy[i] * dy;
++        }
++
++        uint16_t* crow = fb.data() + size_t(y) * w;
++        float* zrow = zb.data() + size_t(y) * w;
++        for (int x = xStart; x < xEnd; ++x) {
++            const float invW = f[0];
++            if (!st.depthTest || invW > zrow[x]) {
++                float r = f[3], g = f[4], bl = f[5], al = f[6];
++                if (textured) {
++                    const float wv = 1.f / invW;
++                    const int tx = wrap(int(std::floor(f[1] * wv * tw)), tex->width);
++                    const int ty = wrap(int(std::floor(f[2] * wv * th)), tex->height);
++                    const uint32_t t = tex->texels[size_t(ty) * tex->width + tx];
++                    r *= float(t & 0xFF) * (1.f / 255.f);
++                    g *= float((t >> 8) & 0xFF) * (1.f / 255.f);
++                    bl *= float((t >> 16) & 0xFF) * (1.f / 255.f);
++                    al *= float(t >> 24) * (1.f / 255.f);
++                }
++                if (al > 1.f) {  // the shader discards alpha <= 1/255
++                    const float fog = std::clamp(f[7], 0.f, 1.f);
++                    r += (st.fogR - r) * fog;
++                    g += (st.fogG - g) * fog;
++                    bl += (st.fogB - bl) * fog;
++
++                    int sr = clampByte(r), sg = clampByte(g), sb = clampByte(bl);
++                    if (st.blend != Blend::None) {
++                        const uint16_t d = crow[x];
++                        const int dr = ((d >> 11) & 0x1F) * 255 / 31;
++                        const int dg = ((d >> 5) & 0x3F) * 255 / 63;
++                        const int db = (d & 0x1F) * 255 / 31;
++                        if (st.blend == Blend::Alpha) {
++                            const int sa = clampByte(al);
++                            sr = (sr * sa + dr * (255 - sa)) / 255;
++                            sg = (sg * sa + dg * (255 - sa)) / 255;
++                            sb = (sb * sa + db * (255 - sa)) / 255;
++                        } else {
++                            sr = std::min(255, sr + dr);
++                            sg = std::min(255, sg + dg);
++                            sb = std::min(255, sb + db);
++                        }
++                    }
++                    crow[x] = pack565(sr, sg, sb);
++                    if (st.depthWrite) {
++                        zrow[x] = invW;
++                    }
++                    stats.pixels++;
++                }
++            }
++            for (int i = 0; i < kAttributes; ++i) {
++                f[i] += dfdx[i];
++            }
++        }
++    }
++}
++
++}  // namespace soft
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+new file mode 100644
+index 00000000..d7483cab
+--- /dev/null
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -0,0 +1,89 @@
++#ifndef _RWENGINE_SOFTRASTERIZER_HPP_
++#define _RWENGINE_SOFTRASTERIZER_HPP_
++
++#include <cstdint>
++#include <vector>
++
++/**
++ * A triangle rasterizer for machines without a GPU (the Tanmatsu's
++ * ESP32-P4). No GL and no OpenRW types: it takes projected vertices and
++ * draws into an RGB565 colour buffer with a 1/w depth buffer.
++ *
++ * Per pixel it does what OpenRW's world shader does: texture times the
++ * interpolated colour, discard at alpha <= 1/255, linear fog, then the
++ * blend mode. Texture coordinates are perspective-correct; colour and fog
++ * are interpolated in screen space.
++ */
++namespace soft {
++
++struct Texture {
++    const uint32_t* texels = nullptr;  ///< R G B A bytes, row 0 first
++    int width = 0;
++    int height = 0;
++};
++
++enum class Blend { None, Alpha, Additive };
++
++struct State {
++    const Texture* texture = nullptr;  ///< null: white
++    Blend blend = Blend::None;
++    bool depthTest = true;
++    bool depthWrite = true;
++    float fogR = 0.f, fogG = 0.f, fogB = 0.f;  ///< 0..255
++};
++
++/// A vertex after projection to the screen.
++struct Vertex {
++    float x, y;          ///< pixels; pixel centres are at +0.5
++    float invW;          ///< 1/w
++    float uOverW, vOverW;
++    float r, g, b, a;    ///< 0..255, before the texture
++    float fog;           ///< 0 (none) .. 1 (fog colour only)
++};
++
++class Rasterizer {
++public:
++    Rasterizer(int width, int height);
++
++    int width() const {
++        return w;
++    }
++    int height() const {
++        return h;
++    }
++    uint16_t* colour() {
++        return fb.data();
++    }
++    const float* depth() const {
++        return zb.data();
++    }
++
++    /// Fill with a vertical gradient (the sky) and reset depth.
++    void clear(float topR, float topG, float topB, float bottomR,
++               float bottomG, float bottomB);
++
++    /// Fill each row with its own colour (565) and reset depth.
++    void clearRows(const uint16_t* rowColours);
++
++    void triangle(const State& state, const Vertex& v0, const Vertex& v1,
++                  const Vertex& v2);
++
++    struct Stats {
++        uint64_t triangles = 0;
++        uint64_t pixels = 0;
++    };
++    Stats stats;
++
++    static uint16_t pack565(int r, int g, int b) {
++        return uint16_t(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
++    }
++
++private:
++    int w, h;
++    std::vector<uint16_t> fb;
++    std::vector<float> zb;
++};
++
++}  // namespace soft
++
++#endif
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+new file mode 100644
+index 00000000..29e8b9d7
+--- /dev/null
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -0,0 +1,208 @@
++#include "render/SoftRenderer.hpp"
++
++#include <algorithm>
++#include <cstring>
++
++#include <data/Clump.hpp>
++#include <gl/DrawBuffer.hpp>
++#include <gl/GeometryBuffer.hpp>
++#include <gl/TextureData.hpp>
++
++SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
++}
++
++void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
++                              const glm::vec3& skyTop,
++                              const glm::vec3& skyBottom) {
++    scene = sceneData;
++    viewProjection = scene.projection * scene.view;
++    stats = {};
++    rasterizer.stats = {};
++    // The sky like OpenRW's sky dome shader: mix(bottom, top, clamp(z)),
++    // with z the height of the view ray through the middle of each row.
++    const glm::mat4 rotationOnly = scene.projection * glm::mat4(glm::mat3(scene.view));
++    const glm::mat4 inverse = glm::inverse(rotationOnly);
++    const int h = rasterizer.height();
++    skyRows.resize(size_t(h));
++    for (int y = 0; y < h; ++y) {
++        const float ndcY = 1.f - 2.f * (float(y) + 0.5f) / float(h);
++        glm::vec4 p = inverse * glm::vec4(0.f, ndcY, 1.f, 1.f);
++        const glm::vec3 dir = glm::normalize(glm::vec3(p) / p.w);
++        const glm::vec3 c =
++            glm::mix(skyBottom, skyTop, glm::clamp(dir.z, 0.f, 1.f)) * 255.f;
++        skyRows[size_t(y)] = soft::Rasterizer::pack565(
++            int(glm::clamp(c.r, 0.f, 255.f)), int(glm::clamp(c.g, 0.f, 255.f)),
++            int(glm::clamp(c.b, 0.f, 255.f)));
++    }
++    rasterizer.clearRows(skyRows.data());
++}
++
++void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
++                        const Renderer::DrawParameters& p) {
++    if (!dbuff || dbuff->indices.empty()) {
++        return;
++    }
++    const GeometryBuffer* gbuff = dbuff->getGeometry();
++    if (!gbuff || gbuff->getCpuStride() != sizeof(GeometryVertex)) {
++        return;  // not a world mesh (sky, particles, 2D)
++    }
++    const auto* vertices =
++        reinterpret_cast<const GeometryVertex*>(gbuff->getCpuData());
++    const auto vertexCount = static_cast<size_t>(gbuff->getCount());
++    if (p.start + p.count > dbuff->indices.size()) {
++        return;
++    }
++    stats.draws++;
++
++    if (cache.size() < vertexCount) {
++        cache.resize(vertexCount);
++        cacheStamp.resize(vertexCount, 0);
++    }
++    if (++stamp == 0) {
++        std::fill(cacheStamp.begin(), cacheStamp.end(), 0);
++        stamp = 1;
++    }
++
++    soft::Texture texture;
++    soft::State st;
++    if (auto td = TextureData::lookup(p.textures[0])) {
++        if (!td->pixels.empty()) {
++            texture.texels = td->pixels.data();
++            texture.width = td->getSize().x;
++            texture.height = td->getSize().y;
++            st.texture = &texture;
++        }
++    }
++    switch (p.blendMode) {
++        case BlendMode::BLEND_ALPHA:
++            st.blend = soft::Blend::Alpha;
++            break;
++        case BlendMode::BLEND_ADDITIVE:
++            st.blend = soft::Blend::Additive;
++            break;
++        default:
++            st.blend = soft::Blend::None;
++            break;
++    }
++    st.depthTest = p.depthMode != DepthMode::OFF;
++    st.depthWrite = p.depthWrite;
++    st.fogR = scene.fogColour.r * 255.f;
++    st.fogG = scene.fogColour.g * 255.f;
++    st.fogB = scene.fogColour.b * 255.f;
++
++    const glm::mat4 mvp = viewProjection * model;
++    const glm::vec4 material = glm::vec4(p.colour) * (1.f / 255.f);
++    const glm::vec3 ambient = glm::vec3(scene.ambient) * p.ambient;
++    const glm::vec3 campos = glm::vec3(scene.campos);
++    const float fogRange = std::max(scene.fogEnd - scene.fogStart, 1e-3f);
++
++    auto fetch = [&](uint32_t i) -> const ClipVertex& {
++        ClipVertex& cv = cache[i];
++        if (cacheStamp[i] != stamp) {
++            cacheStamp[i] = stamp;
++            const GeometryVertex& v = vertices[i];
++            const glm::vec4 pos(v.position, 1.f);
++            cv.clip = mvp * pos;
++            cv.uv = v.texcoord;
++            glm::vec4 c = glm::vec4(v.colour) * (1.f / 255.f);
++            c += glm::vec4(ambient, 0.f);
++            c *= material;
++            cv.colour = c * 255.f;
++            const glm::vec3 world = glm::vec3(model * pos);
++            const float dist = glm::length(world - campos);
++            cv.fog = 1.f - glm::clamp((scene.fogEnd - dist) / fogRange, 0.f, 1.f);
++        }
++        return cv;
++    };
++
++    const uint32_t* idx = dbuff->indices.data() + p.start;
++    const bool strip = dbuff->getFaceType() == GL_TRIANGLE_STRIP;
++    if (strip) {
++        for (size_t i = 0; i + 2 < p.count; ++i) {
++            uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
++            if (i0 == i1 || i1 == i2 || i0 == i2) continue;
++            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
++            if (i & 1) std::swap(i1, i2);
++            stats.trianglesIn++;
++            triangle(st, fetch(i0), fetch(i1), fetch(i2));
++        }
++    } else {
++        for (size_t i = 0; i + 2 < p.count; i += 3) {
++            const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
++            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
++            stats.trianglesIn++;
++            triangle(st, fetch(i0), fetch(i1), fetch(i2));
++        }
++    }
++    stats.pixels = rasterizer.stats.pixels;
++}
++
++soft::Vertex SoftRenderer::project(const ClipVertex& v) const {
++    const float invW = 1.f / v.clip.w;
++    soft::Vertex out;
++    out.x = (v.clip.x * invW * 0.5f + 0.5f) * float(rasterizer.width());
++    out.y = (0.5f - v.clip.y * invW * 0.5f) * float(rasterizer.height());
++    out.invW = invW;
++    out.uOverW = v.uv.x * invW;
++    out.vOverW = v.uv.y * invW;
++    out.r = v.colour.r;
++    out.g = v.colour.g;
++    out.b = v.colour.b;
++    out.a = v.colour.a;
++    out.fog = v.fog;
++    return out;
++}
++
++void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
++                            const ClipVertex& b, const ClipVertex& c) {
++    // Trivial rejects against the side, top, bottom and far planes.
++    auto outside = [&](int axis, float sign) {
++        return sign * a.clip[axis] > a.clip.w && sign * b.clip[axis] > b.clip.w &&
++               sign * c.clip[axis] > c.clip.w;
++    };
++    if (outside(0, 1.f) || outside(0, -1.f) || outside(1, 1.f) ||
++        outside(1, -1.f) || outside(2, 1.f)) {
++        return;
++    }
++
++    // Clip against the near plane, z >= -w (GL clip space).
++    const ClipVertex* in[3] = {&a, &b, &c};
++    float d[3];
++    int insideCount = 0;
++    for (int i = 0; i < 3; ++i) {
++        d[i] = in[i]->clip.z + in[i]->clip.w;
++        if (d[i] >= 0.f) insideCount++;
++    }
++    if (insideCount == 0) {
++        return;
++    }
++    if (insideCount == 3) {
++        stats.trianglesDrawn++;
++        rasterizer.triangle(st, project(a), project(b), project(c));
++        return;
++    }
++
++    ClipVertex poly[4];
++    int n = 0;
++    for (int i = 0; i < 3; ++i) {
++        const int j = (i + 1) % 3;
++        const ClipVertex& p = *in[i];
++        const ClipVertex& q = *in[j];
++        if (d[i] >= 0.f) {
++            poly[n++] = p;
++        }
++        if ((d[i] >= 0.f) != (d[j] >= 0.f)) {
++            const float t = d[i] / (d[i] - d[j]);
++            ClipVertex& r = poly[n++];
++            r.clip = p.clip + (q.clip - p.clip) * t;
++            r.uv = p.uv + (q.uv - p.uv) * t;
++            r.colour = p.colour + (q.colour - p.colour) * t;
++            r.fog = p.fog + (q.fog - p.fog) * t;
++        }
++    }
++    const soft::Vertex v0 = project(poly[0]);
++    for (int i = 1; i + 1 < n; ++i) {
++        stats.trianglesDrawn++;
++        rasterizer.triangle(st, v0, project(poly[i]), project(poly[i + 1]));
++    }
++}
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+new file mode 100644
+index 00000000..f49ae8d2
+--- /dev/null
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -0,0 +1,73 @@
++#ifndef _RWENGINE_SOFTRENDERER_HPP_
++#define _RWENGINE_SOFTRENDERER_HPP_
++
++#include <cstdint>
++#include <vector>
++
++#include <glm/glm.hpp>
++
++#include "render/OpenGLRenderer.hpp"
++#include "render/SoftRasterizer.hpp"
++
++class DrawBuffer;
++
++/**
++ * Draws OpenRW's world render list on the CPU with soft::Rasterizer.
++ *
++ * It reads the CPU copies that rwcore keeps of vertices (GeometryBuffer),
++ * indices (DrawBuffer) and texels (TextureData), and lights each vertex
++ * like OpenRW's world shader: (vertex colour + ambient * ambient factor)
++ * * material colour, with linear fog by distance from the camera.
++ */
++class SoftRenderer {
++public:
++    SoftRenderer(int width, int height);
++
++    void beginFrame(const Renderer::SceneUniformData& scene,
++                    const glm::vec3& skyTop, const glm::vec3& skyBottom);
++
++    void draw(const glm::mat4& model, DrawBuffer* dbuff,
++              const Renderer::DrawParameters& p);
++
++    void drawList(const Renderer::RenderList& list) {
++        for (const auto& ri : list) {
++            draw(ri.model, ri.dbuff, ri.drawInfo);
++        }
++    }
++
++    soft::Rasterizer& raster() {
++        return rasterizer;
++    }
++
++    struct Stats {
++        uint64_t draws = 0;
++        uint64_t trianglesIn = 0;    ///< before culling and clipping
++        uint64_t trianglesDrawn = 0; ///< handed to the rasterizer
++        uint64_t pixels = 0;
++    };
++    /// Counts for the last frame (reset by beginFrame).
++    Stats stats;
++
++private:
++    struct ClipVertex {
++        glm::vec4 clip;
++        glm::vec2 uv;
++        glm::vec4 colour;  ///< 0..255
++        float fog;
++    };
++
++    void triangle(const soft::State& st, const ClipVertex& a,
++                  const ClipVertex& b, const ClipVertex& c);
++    soft::Vertex project(const ClipVertex& v) const;
++
++    soft::Rasterizer rasterizer;
++    Renderer::SceneUniformData scene{};
++    glm::mat4 viewProjection{1.f};
++
++    std::vector<uint16_t> skyRows;
++    std::vector<ClipVertex> cache;
++    std::vector<uint32_t> cacheStamp;
++    uint32_t stamp = 0;
++};
++
++#endif
+diff --git a/rwgame/states/BenchmarkState.cpp b/rwgame/states/BenchmarkState.cpp
+index 06af3d46..c59b7132 100644
+--- a/rwgame/states/BenchmarkState.cpp
++++ b/rwgame/states/BenchmarkState.cpp
+@@ -1,3 +1,6 @@
++#include <cstdio>
++#include <cstdlib>
++#include <gl/gl_core_3_3.h>
+ #include <algorithm>
+ #include <vector>
+ #include <render/OpenGLRenderer.hpp>
+@@ -97,11 +100,34 @@ void BenchmarkState::tick(float dt) {
+     }
+ }
+ 
++static void dumpFramebuffer(const std::string& path) {
++    GLint vp[4];
++    glGetIntegerv(GL_VIEWPORT, vp);
++    std::vector<unsigned char> px(size_t(vp[2]) * vp[3] * 3);
++    glPixelStorei(GL_PACK_ALIGNMENT, 1);
++    glReadPixels(vp[0], vp[1], vp[2], vp[3], GL_RGB, GL_UNSIGNED_BYTE, px.data());
++    FILE* f = std::fopen(path.c_str(), "wb");
++    if (!f) return;
++    std::fprintf(f, "P6\n%d %d\n255\n", vp[2], vp[3]);
++    for (int y = vp[3] - 1; y >= 0; --y)
++        std::fwrite(px.data() + size_t(y) * vp[2] * 3, 1, size_t(vp[2]) * 3, f);
++    std::fclose(f);
++}
++
+ void BenchmarkState::draw(GameRenderer& r) {
+     frameCounter++;
+     statTris.push_back(g_statTris); statDraws.push_back(g_statDraws); statObj.push_back(g_statObjTris); g_statObjTris = 0;
+     g_statTris = 0; g_statDraws = 0;
+     State::draw(r);
++    // RW_DUMP=dir: screenshots at 3, 8, 13, 18 and 23 s of the flight.
++    if (const char* dir = std::getenv("RW_DUMP")) {
++        static int next = 0;
++        static const float times[] = {3.f, 8.f, 13.f, 18.f, 23.f};
++        if (next < 5 && benchmarkTime >= times[next]) {
++            dumpFramebuffer(std::string(dir) + "/shot" + std::to_string(next) + ".ppm");
++            next++;
++        }
++    }
+ }
+ 
+ void BenchmarkState::handleEvent(const SDL_Event& e) {
+-- 
+2.56.1
+

@@ -93,6 +93,8 @@ Playtest 2026-12-14 (human, 5 min, new game, on foot and driving through Portlan
 
 4. 2026-12-14: packed animation keyframes (ped.ifp 4.4 -> 1.8 MB); Bullet pools 4096 -> 256 (Bullet 5.1 -> 1.2 MB).
 
+5. 2026-12-14: software renderer for the world (`RW_SOFT=1`, 400x240 RGB565, float 1/w depth). Matches GL in the Staunton screenshots (geometry, textures, alpha test, shadow decals, sky); no water or particles yet. 367 fps on the host, one thread, untuned (float per pixel, a divide per pixel, RGBA8 textures). On the host it reaches the window as a texture drawn with the screen-space rectangle shader: a glBlitFramebuffer into GameRenderer's FBO wrote nothing, because that FBO also has a GL_R16F attachment.
+
 Test location (`-t`, RW_DRAWSCALE=0.4, 60 s) after build 4: heap peak 49.3 MB. Of that, host only: GL shaders, window and other GL about 9 MB, OpenAL 3.4 MB. The 8.3 MB under loadTextureArchive is Mesa's CPU copy, allocated from inside TextureLoader (libgallium frames). Model geometry 5.4 MB (4.1 MB CPU arrays). Estimate for the badge, with 8-bit paletted textures and no GL: about 20 to 22 MB of heap. Not yet measured as such: that needs the software renderer.
 
 Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 of it btDefaultCollisionConfiguration pools), animations (loadIFP) 4.4, all COL data 3.9, 8689 InstanceObjects 3.75, OpenAL 3.4, models 2.6.
@@ -106,6 +108,8 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 (none for the badge yet)
 
 ## Lessons for the skill
+
+- To check a software renderer against GL on the host, put screenshots at fixed times in the engine's own benchmark flight (here `RW_DUMP`), and compare the two side by side. The same camera path gives the same frames. Source: rwgame/states/BenchmarkState.cpp. Badge: no. Belongs: diagnostics.md.
 
 - OpenRW decodes a whole radio-station WAV into memory (204 MB on the host). Look at audio memory separately from the engine: a port streams it from the card anyway. Source: rwengine SoundSource::decodeAndResampleFrames, heaptrack 2026-12-14. Badge: no. Belongs: audio.md.
 
