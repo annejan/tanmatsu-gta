@@ -1,6 +1,7 @@
 option(RW_VERBOSE_DEBUG_MESSAGES "Print verbose debugging messages" ON)
 
 option(BUILD_TOOLS "Build tools")
+option(RW_NO_GL "Build without OpenGL: the software renderer draws, GL calls are stubs")
 option(BUILD_TESTS "Build test suite")
 option(BUILD_VIEWER "Build GUI data viewer")
 

@@ -448,6 +448,12 @@ int RWGame::run() {
 
         render(1, frameTime);
 
+#ifdef RW_NO_GL
+        if (auto& soft = getRenderer().softRenderer) {
+            auto& raster = soft->raster();
+            getWindow().present(raster.colour(), raster.width(), raster.height());
+        }
+#endif
         getWindow().swap();
 
         // Make sure the topmost state is the correct state

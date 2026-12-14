@@ -7,8 +7,10 @@
 #include "RWGame.hpp"
 
 #include <imgui.h>
+#ifndef RW_NO_GL
 #include <imgui_impl_sdl.h>
 #include <imgui_impl_opengl3.h>
+#endif
 
 #include <glm/glm.hpp>
 
@@ -142,10 +144,17 @@ void RWImGui::init() {
     IMGUI_CHECKVERSION();
     _context = ImGui::CreateContext();
 
+#ifdef RW_NO_GL
+    // No backend: build the font atlas so frames can be made, never drawn.
+    unsigned char* px = nullptr;
+    int w = 0, h = 0;
+    ImGui::GetIO().Fonts->GetTexDataAsRGBA32(&px, &w, &h);
+#else
     auto [window, context] = _game.getWindow().getSDLContext();
 
     ImGui_ImplSDL2_InitForOpenGL(window, context);
     ImGui_ImplOpenGL3_Init("#version 150");
+#endif
 }
 
 void RWImGui::destroy() {
@@ -153,8 +162,10 @@ void RWImGui::destroy() {
         return;
     }
     ImGui::SetCurrentContext(_context);
+#ifndef RW_NO_GL
     ImGui_ImplOpenGL3_Shutdown();
     ImGui_ImplSDL2_Shutdown();
+#endif
     ImGui::DestroyContext();
     _context = nullptr;
 }
@@ -164,9 +175,14 @@ bool RWImGui::processEvent(SDL_Event& event) {
         return false;
     }
     ImGui::SetCurrentContext(_context);
+#ifdef RW_NO_GL
+    (void)event;
+    return false;
+#else
     ImGui_ImplSDL2_ProcessEvent(&event);
     auto& io = ImGui::GetIO();
     return io.WantCaptureMouse || io.WantCaptureKeyboard;
+#endif
 }
 
 void RWImGui::startFrame() {
@@ -175,10 +191,17 @@ void RWImGui::startFrame() {
     }
     ImGui::SetCurrentContext(_context);
 
+#ifdef RW_NO_GL
+    auto& io = ImGui::GetIO();
+    const auto size = _game.getWindow().getSize();
+    io.DisplaySize = ImVec2(float(size.x), float(size.y));
+    io.DeltaTime = 1.f / 60.f;
+#else
     auto [window, sdl_glcontext] = _game.getWindow().getSDLContext();
 
     ImGui_ImplOpenGL3_NewFrame();
     ImGui_ImplSDL2_NewFrame(window);
+#endif
     ImGui::NewFrame();
 }
 
@@ -200,5 +223,7 @@ void RWImGui::endFrame(const ViewCamera& camera) {
     }
 
     ImGui::Render();
+#ifndef RW_NO_GL
     ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+#endif
 }

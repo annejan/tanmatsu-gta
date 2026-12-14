@@ -51,8 +51,10 @@ else()
     rwdep_wrap_find_packages()
 endif()
 
-set(OpenGL_GL_PREFERENCE GLVND)
-find_package(OpenGL REQUIRED)
+if(NOT RW_NO_GL)
+    set(OpenGL_GL_PREFERENCE GLVND)
+    find_package(OpenGL REQUIRED)
+endif()
 
 if(CHECK_CLANGTIDY)
     find_package(ClangTidy REQUIRED)

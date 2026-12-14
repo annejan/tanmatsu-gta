@@ -76,10 +76,18 @@ target_compile_definitions(librwgame
         RW_IMGUI
     )
 
-target_link_libraries(librwgame
-    PUBLIC
-        imgui::sdl_gl3
-    )
+if(RW_NO_GL)
+    # ImGui without its GL backend: frames are built, never drawn.
+    target_link_libraries(librwgame
+        PUBLIC
+            imgui::core
+        )
+else()
+    target_link_libraries(librwgame
+        PUBLIC
+            imgui::sdl_gl3
+        )
+endif()
 
 add_executable(rwgame
     main.cpp

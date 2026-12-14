@@ -25,8 +25,13 @@ public:
     glm::ivec2 getSize() const;
 
     void swap() const {
+#ifndef RW_NO_GL
         SDL_GL_SwapWindow(window);
+#endif
     }
+
+    /// Scale an RGB565 frame onto the window (the RW_NO_GL build).
+    void present(const uint16_t* pixels, int w, int h);
 
     bool isOpen() const {
         return !!window;

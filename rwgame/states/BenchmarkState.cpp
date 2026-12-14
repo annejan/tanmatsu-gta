@@ -3,7 +3,9 @@
 #include <gl/gl_core_3_3.h>
 #include <algorithm>
 #include <vector>
+#include <render/GameRenderer.hpp>
 #include <render/OpenGLRenderer.hpp>
+#include <render/SoftRenderer.hpp>
 #include "BenchmarkState.hpp"
 #include <engine/GameState.hpp>
 #include "RWGame.hpp"
@@ -100,7 +102,27 @@ void BenchmarkState::tick(float dt) {
     }
 }
 
-static void dumpFramebuffer(const std::string& path) {
+static void dumpFramebuffer(const std::string& path, GameRenderer& r) {
+#ifdef RW_NO_GL
+    // The software frame itself.
+    if (!r.softRenderer) return;
+    auto& raster = r.softRenderer->raster();
+    FILE* sf = std::fopen(path.c_str(), "wb");
+    if (!sf) return;
+    std::fprintf(sf, "P6\n%d %d\n255\n", raster.width(), raster.height());
+    const uint16_t* c = raster.colour();
+    for (int i = 0; i < raster.width() * raster.height(); ++i) {
+        const unsigned char rgb[3] = {
+            static_cast<unsigned char>(((c[i] >> 11) & 0x1F) * 255 / 31),
+            static_cast<unsigned char>(((c[i] >> 5) & 0x3F) * 255 / 63),
+            static_cast<unsigned char>((c[i] & 0x1F) * 255 / 31)};
+        std::fwrite(rgb, 1, 3, sf);
+    }
+    std::fclose(sf);
+    return;
+#else
+    (void)r;
+#endif
     GLint vp[4];
     glGetIntegerv(GL_VIEWPORT, vp);
     std::vector<unsigned char> px(size_t(vp[2]) * vp[3] * 3);
@@ -124,7 +146,7 @@ void BenchmarkState::draw(GameRenderer& r) {
         static int next = 0;
         static const float times[] = {3.f, 8.f, 13.f, 18.f, 23.f};
         if (next < 5 && benchmarkTime >= times[next]) {
-            dumpFramebuffer(std::string(dir) + "/shot" + std::to_string(next) + ".ppm");
+            dumpFramebuffer(std::string(dir) + "/shot" + std::to_string(next) + ".ppm", r);
             next++;
         }
     }

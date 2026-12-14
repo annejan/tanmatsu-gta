@@ -248,7 +248,11 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
     culled = 0;
 
     if (!softRenderer) {
-        if (const char* s = std::getenv("RW_SOFT")) {
+        const char* s = std::getenv("RW_SOFT");
+#ifdef RW_NO_GL
+        if (!s) s = "1";  // no GPU: always the software renderer
+#endif
+        if (s) {
             if (s[0] == '2') {
                 softRenderer = std::make_unique<SoftRenderer>(800, 480);
             } else if (s[0] != '0') {
@@ -289,7 +293,9 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
                              (unsigned long long)softRenderer->raster().stats.pixels);
             }
         }
-        presentSoft();
+#ifndef RW_NO_GL
+        presentSoft();  // without GL the window presents the frame
+#endif
     } else {
     renderer->pushDebugGroup("Water");
 
