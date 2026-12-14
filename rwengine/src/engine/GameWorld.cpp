@@ -83,7 +83,14 @@ GameWorld::GameWorld(Logger* log, GameData* dat)
     : logger(log), data(dat), sound(this) {
     data->engine = this;
 
-    collisionConfig = std::make_unique<btDefaultCollisionConfiguration>();
+    // Bullet's default pools hold 4096 manifolds and 4096 collision
+    // algorithms (4.2 MB). Past the pool it allocates from the heap, and a
+    // streamed world has a few hundred bodies near the player.
+    btDefaultCollisionConstructionInfo collisionInfo;
+    collisionInfo.m_defaultMaxPersistentManifoldPoolSize = 256;
+    collisionInfo.m_defaultMaxCollisionAlgorithmPoolSize = 256;
+    collisionConfig =
+        std::make_unique<btDefaultCollisionConfiguration>(collisionInfo);
     collisionDispatcher =
         std::make_unique<WorldCollisionDispatcher>(collisionConfig.get());
     broadphase = std::make_unique<btDbvtBroadphase>();
