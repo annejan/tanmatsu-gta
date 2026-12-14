@@ -31,6 +31,56 @@
 
 - Cause: `RWGame::newGame` calls `GameWorld::placeItems`, which calls `createInstance` and then `loadModel` for every IPL instance. OpenRW loads the whole city up front and does not stream it. The PS2 game streamed by sector in 32 MB.
 
+## GTA 3 go/no-go (2026-12-14): go, with fog and a short draw distance
+
+Measured on the host. A chance exists; the plan is below.
+
+Memory, from `tools/stream_estimate.py` (raw DFF and TXD sizes from `gta3.img` of
+the instances whose IDE draw distance reaches a point; 40 random points):
+
+| IDE distance x | median MB | max MB | instances | triangles, 360 degrees |
+|---|---|---|---|---|
+| 1.0 | 14.3 | 17.3 | 615 | 86 k |
+| 0.5 | 7.9 | 11.6 | 259 | 31 k |
+| 0.3 | 4.8 | 7.2 | 82 | 16 k |
+
+Textures are about 3/4 of that. Kept as 8-bit paletted and at half size, they shrink
+about 4 times.
+
+Triangles a frame in the built-in Staunton benchmark (`rwgame -b benchmarks/staunton.txt`,
+patch `host/openrw-render-stats.patch`, `RW_DRAWSCALE` multiplies OpenRW's 1.5x
+factor):
+
+| RW_DRAWSCALE | all tris p50 | world objects p50 | p90 | draws p50 |
+|---|---|---|---|---|
+| 1.0 | 55.5 k | 22.4 k | 29.5 k | 527 |
+| 0.5 | 41.6 k | 8.5 k | 11.8 k | 170 |
+| 0.3 | 34.6 k | 1.4 k | 2.8 k | 47 |
+
+About 33 k of each frame is the GL water grid and the sky. A software renderer
+draws those as a few large polygons and a gradient. The benchmark is a camera
+flight: cars and peds come on top of these numbers.
+
+For comparison, Carmageddon (tanmatsu-dethrace) draws about 870 triangles a frame
+at 20 fps at 320x200 on the badge.
+
+Target: RW_DRAWSCALE about 0.35 to 0.4 with fog, 320x240, low-LOD cars and peds:
+2 to 5 k triangles a frame, 5 to 8 MB of map data.
+
+OpenRW has an abstract `Renderer` (rwengine/src/render/OpenGLRenderer.hpp:75).
+GL also leaks into GameRenderer, WaterRenderer, MapRenderer, DebugDraw and the
+`gl/` buffer and texture types.
+
+### Plan, all on the host first
+
+1. Streamer: load models and TXDs near the player, reference-count them, unload
+   them when far away. Create Bullet bodies only near the player. Goal: an engine
+   heap under 24 MB in heaptrack while driving.
+2. Compact data: 8-bit paletted textures at half size; no GL copies.
+3. A software `Renderer` backend at 320x240, run on the host and compared with GL.
+4. Audio without OpenAL and FFmpeg; Boost and SDL2 out of rwengine.
+5. Then the badge: port-kit scaffold, first boot.
+
 ## Badge protocol
 
 (not yet: no badge work so far)
@@ -40,6 +90,8 @@
 (none for the badge yet)
 
 ## Lessons for the skill
+
+- An engine's triangle count can hide a fixed GL cost: OpenRW's water grid and sky are about 33 k of each frame's 35 to 55 k. Count the world render list on its own before you judge a 3D engine for the badge. Source: host/openrw-render-stats.patch, 2026-12-14. Badge: no. Belongs: choosing.md.
 
 - OpenRW loads every map instance, model, texture and Bullet collision mesh at new game: 136 MB of engine heap. Getting under 32 MB of PSRAM needs a streamer, which is an engine change, not platform glue. Source: rwengine/GameWorld.cpp `placeItems`, heaptrack 2026-12-14. Badge: no. Belongs: choosing.md.
 - Mesa's own heap is only about 3 MB of a GL game's peak. RSS (250 MB here) overstates the engine; use heaptrack's peak with the driver frames filtered out. Badge: no. Belongs: storage-memory.md.
