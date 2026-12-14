@@ -110,12 +110,21 @@ bool LoaderCOL::load(const std::string& path) {
         }
 
         auto numtriangles = readU32();
-        model->faces.resize(numtriangles);
-        for (auto& t : model->faces) {
-            t.tri[0] = readU32();
-            t.tri[1] = readU32();
-            t.tri[2] = readU32();
-            t.surface = readSurface();
+        model->faces.reserve(numtriangles);
+        for (uint32_t i = 0; i < numtriangles; ++i) {
+            const uint32_t a = readU32(), b = readU32(), c = readU32();
+            const auto surface = readSurface();
+            // 16-bit indices: see CollisionModel::Triangle.
+            const uint32_t limit = std::min<uint32_t>(numvertices, 65536u);
+            if (a >= limit || b >= limit || c >= limit) {
+                continue;
+            }
+            CollisionModel::Triangle t;
+            t.tri[0] = static_cast<uint16_t>(a);
+            t.tri[1] = static_cast<uint16_t>(b);
+            t.tri[2] = static_cast<uint16_t>(c);
+            t.surface = surface;
+            model->faces.push_back(t);
         }
 
         collisions.emplace_back(std::move(model));

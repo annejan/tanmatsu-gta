@@ -93,13 +93,20 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
     auto& faces = collision->faces;
     if (!verts.empty() && !faces.empty()) {
         if (!collision->sharedMeshShape) {
-            auto vertArray = std::make_shared<btTriangleIndexVertexArray>(
-                static_cast<int>(faces.size()),
-                reinterpret_cast<int*>(faces.data()),
-                static_cast<int>(sizeof(CollisionModel::Triangle)),
-                static_cast<int>(verts.size()),
-                reinterpret_cast<float*>(verts.data()),
-                static_cast<int>(sizeof(glm::vec3)));
+            auto vertArray = std::make_shared<btTriangleIndexVertexArray>();
+            btIndexedMesh mesh;
+            mesh.m_numTriangles = static_cast<int>(faces.size());
+            mesh.m_triangleIndexBase =
+                reinterpret_cast<const unsigned char*>(faces.data());
+            mesh.m_triangleIndexStride =
+                static_cast<int>(sizeof(CollisionModel::Triangle));
+            mesh.m_numVertices = static_cast<int>(verts.size());
+            mesh.m_vertexBase =
+                reinterpret_cast<const unsigned char*>(verts.data());
+            mesh.m_vertexStride = static_cast<int>(sizeof(glm::vec3));
+            mesh.m_indexType = PHY_SHORT;
+            mesh.m_vertexType = PHY_FLOAT;
+            vertArray->addIndexedMesh(mesh, PHY_SHORT);
             auto trishape =
                 std::make_shared<btBvhTriangleMeshShape>(vertArray.get(), true);
             trishape->setMargin(0.05f);
