@@ -25,8 +25,14 @@ VARIANT := -release
 VARIANT_SDKCONFIG := ;sdkconfigs/release
 endif
 # The 512 KB L2 cache (tanmatsu-dethrace NOTES build 41: 12 to 14% faster
-# than 256 KB for a software rasteriser).
+# than 256 KB for a software rasteriser), except with CACHE=256: ESP-IDF's
+# default, as tanmatsu-halflife runs it (NOTES, badge builds 2 and 3).
+CACHE ?= 512
+ifeq ($(CACHE), 256)
+VARIANT := $(VARIANT)-cache256
+else
 VARIANT_SDKCONFIG := $(VARIANT_SDKCONFIG);sdkconfigs/cache512
+endif
 IDF_VERSION ?= v6.0.2
 BUILD ?= build/$(DEVICE)$(VARIANT)
 SDKCONFIG_DEFAULTS ?= sdkconfigs/general;sdkconfigs/$(DEVICE)$(VARIANT_SDKCONFIG)

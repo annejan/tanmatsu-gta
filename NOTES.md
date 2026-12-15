@@ -131,6 +131,9 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 
 - Build 3 (2026-12-15 00:58, 2,317,776 bytes, entry rw_call_start_cpu0): worse. The console showed only "cpu_start: Pro cpu start user code" (at 525 and then 595 ms, so probably more than one boot), never the "cpu freq" line that comes right after it in init_show_cpu_freq. The panel was dark. badge_recover twice set the PC, but no launcher, console or BadgeLink came back. The badge needs a cold start by the human; the broker was told at 01:05, and the claim was released. com.annejan.openrw is still in AppFS: whoever gets the badge first may delete it. Open: why the entry from tanmatsu-halflife hangs here (512 KB L2 cache? the PSRAM stack options?). The Half Life session was asked. Do not install again until this is understood.
 
+- Build 4, ready, not run (2026-12-15 01:08, `make build CACHE=256`, build/tanmatsu-cache256, 2,316,464 bytes): the entry of build 3 with ESP-IDF's 256 KB L2 cache and without sdkconfigs/cache512 (so also no HEAP_PLACE_FUNCTION_INTO_FLASH, panic handler back in IRAM). This is tanmatsu-halflife's setup, which started 15 builds with the same entry (Half Life session, 01:07). Run it only while the human is awake: build 3 needed a cold start.
+- Reading of builds 2 and 3: both died at a flash access early in start-up. The panic handler (flash, with cache512) and tpk_crashlog's `__wrap_esp_panic_handler` (flash, no IRAM_ATTR: port-kit src/tpk_crashlog.c:67) then panic again, which skips the wrapper's own loop guard. Not proven on the badge.
+
 ## Badge protocol
 
 (not yet: no badge work so far)
@@ -145,6 +148,7 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 (none for the badge yet)
 
 ## Lessons for the skill
+- tpk_crashlog's `__wrap_esp_panic_handler` and what it calls (memset, strlcpy, clear_app_slot) run from flash. A panic from a bad flash cache line, or with the cache off, panics again in the wrapper ("Panic handler entered multiple times"), and its loop guard never runs: the badge loops. Source: port-kit src/tpk_crashlog.c:67 (f4ace9c); confirmed by reading by the Half Life session. Badge: the loop yes (build 2), the cause not proven. Belongs: symptoms/2-boot-loop.md.
 
 - To check a software renderer against GL on the host, put screenshots at fixed times in the engine's own benchmark flight (here `RW_DUMP`), and compare the two side by side. The same camera path gives the same frames. Source: rwgame/states/BenchmarkState.cpp. Badge: no. Belongs: diagnostics.md.
 
