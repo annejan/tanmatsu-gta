@@ -1,13 +1,28 @@
 #include "data/AnimGroup.hpp"
 
 #include <algorithm>
+#include <initializer_list>
+#include <iterator>
 #include <vector>
 
 #include <rw/debug.hpp>
 #include <rw/forward.hpp>
 
-// The default animations for every cycle
-const std::vector<AnimGroup> kBuiltInAnimGroups{
+namespace {
+// The default animations for every cycle. Plain pointers and numbers, so the
+// table is constant data: a table of AnimGroups (one AnimCycleInfo per cycle
+// each) was built by a static constructor whose stack frame was 185 KB.
+struct BuiltInCycle {
+    const char* name;
+    uint32_t flags;
+};
+
+struct BuiltInGroup {
+    const char* name;
+    std::initializer_list<BuiltInCycle> cycles;
+};
+
+const BuiltInGroup kBuiltInAnimGroups[] = {
     {"man",
      {
          {"walk_civi", 0xe2},
@@ -364,29 +379,35 @@ const std::vector<AnimGroup> kBuiltInAnimGroups{
          {"walkst_rocket_right", 0x1040},
      }}};
 
+AnimCycleInfo builtInCycle(const BuiltInGroup& group, uint32_t id) {
+    if (id >= group.cycles.size()) {
+        return AnimCycleInfo();
+    }
+    const BuiltInCycle& cycle = group.cycles.begin()[id];
+    return AnimCycleInfo(cycle.name, cycle.flags);
+}
+}  // namespace
+
 AnimGroup AnimGroup::getBuiltInAnimGroup(AnimationSet &animations,
                                          const std::string &name) {
-    auto findgroup = [&]() {
-        auto it =
-            std::find_if(kBuiltInAnimGroups.begin(), kBuiltInAnimGroups.end(),
-                         [&](const AnimGroup &g) { return g.name_ == name; });
-        if (it != kBuiltInAnimGroups.end()) {
-            return *it;
-        } else {
-            RW_MESSAGE("No such animation group: " + name +
-                       ". Returning first animation group");
-            return kBuiltInAnimGroups[0];
-        }
-    };
+    const BuiltInGroup *found =
+        std::find_if(std::begin(kBuiltInAnimGroups), std::end(kBuiltInAnimGroups),
+                     [&](const BuiltInGroup &g) { return name == g.name; });
+    if (found == std::end(kBuiltInAnimGroups)) {
+        RW_MESSAGE("No such animation group: " + name +
+                   ". Returning first animation group");
+        found = &kBuiltInAnimGroups[0];
+    }
 
-    auto group = AnimGroup(findgroup());
+    AnimGroup group(found->name);
 
     uint32_t id = 0;
     for (auto &a : group.animations_) {
+        a = builtInCycle(*found, id);
         // Copy from the first animgroup if this entry is empty
         /// @todo check if this is realy how we should do this
         if (a.name.empty()) {
-            a = kBuiltInAnimGroups[0].animations_[id];
+            a = builtInCycle(kBuiltInAnimGroups[0], id);
         }
 
         a.id = static_cast<AnimCycle>(id++);
