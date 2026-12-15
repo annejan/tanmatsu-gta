@@ -129,6 +129,8 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 
 - Build 2 (2026-12-15 00:53, 2,317,744 bytes, 36 pages): first boot. Boot loop: a panic right after "spi_flash: flash io: qio", then "Panic handler entered multiple times. Abort panic handling. Rebooting ...", about once a second; the panel stayed light blue (the badge's boot screen). badge_recover with the ELF got it to the launcher; the app was deleted at release. Cause, by reading (not proven): stale flash cache lines from the AppFS bootloader's first mapping (skill symptoms/1-black-screen.md, last row; tanmatsu-halflife dd04b68). The segment headers were at file offsets 0x18, 0x806a0, 0x80730, 0x8f018, 0x90018, which after the remap are our IROM code. Fix: main/entry.c, an IRAM entry point that invalidates 4 MB of the flash window before call_start_cpu0.
 
+- Build 3 (2026-12-15 00:58, 2,317,776 bytes, entry rw_call_start_cpu0): worse. The console showed only "cpu_start: Pro cpu start user code" (at 525 and then 595 ms, so probably more than one boot), never the "cpu freq" line that comes right after it in init_show_cpu_freq. The panel was dark. badge_recover twice set the PC, but no launcher, console or BadgeLink came back. The badge needs a cold start by the human; the broker was told at 01:05, and the claim was released. com.annejan.openrw is still in AppFS: whoever gets the badge first may delete it. Open: why the entry from tanmatsu-halflife hangs here (512 KB L2 cache? the PSRAM stack options?). The Half Life session was asked. Do not install again until this is understood.
+
 ## Badge protocol
 
 (not yet: no badge work so far)
