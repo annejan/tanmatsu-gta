@@ -1,0 +1,105 @@
+From 5537eeaab9ea99c7fcd5876391d521391aa28fba Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Tue, 15 Dec 2026 10:21:12 +0100
+Subject: [PATCH 19/19] Built-in anim groups as constant data, not a static
+ constructor
+
+The table of AnimGroups (one AnimCycleInfo per cycle each) was built by a
+static constructor whose stack frame was 185 KB. On the ESP32-P4 static
+constructors run on the 8 KB start-up stack, so it wrote over the heap and
+IRAM: a spin on a garbage heap lock, or a panic loop. The table is now
+plain pointers and numbers; getBuiltInAnimGroup builds the group it needs.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/data/AnimGroup.cpp | 53 +++++++++++++++++++++++----------
+ 1 file changed, 37 insertions(+), 16 deletions(-)
+
+diff --git a/rwengine/src/data/AnimGroup.cpp b/rwengine/src/data/AnimGroup.cpp
+index 35980a16..7cc494cb 100644
+--- a/rwengine/src/data/AnimGroup.cpp
++++ b/rwengine/src/data/AnimGroup.cpp
+@@ -1,13 +1,28 @@
+ #include "data/AnimGroup.hpp"
+ 
+ #include <algorithm>
++#include <initializer_list>
++#include <iterator>
+ #include <vector>
+ 
+ #include <rw/debug.hpp>
+ #include <rw/forward.hpp>
+ 
+-// The default animations for every cycle
+-const std::vector<AnimGroup> kBuiltInAnimGroups{
++namespace {
++// The default animations for every cycle. Plain pointers and numbers, so the
++// table is constant data: a table of AnimGroups (one AnimCycleInfo per cycle
++// each) was built by a static constructor whose stack frame was 185 KB.
++struct BuiltInCycle {
++    const char* name;
++    uint32_t flags;
++};
++
++struct BuiltInGroup {
++    const char* name;
++    std::initializer_list<BuiltInCycle> cycles;
++};
++
++const BuiltInGroup kBuiltInAnimGroups[] = {
+     {"man",
+      {
+          {"walk_civi", 0xe2},
+@@ -364,29 +379,35 @@ const std::vector<AnimGroup> kBuiltInAnimGroups{
+          {"walkst_rocket_right", 0x1040},
+      }}};
+ 
++AnimCycleInfo builtInCycle(const BuiltInGroup& group, uint32_t id) {
++    if (id >= group.cycles.size()) {
++        return AnimCycleInfo();
++    }
++    const BuiltInCycle& cycle = group.cycles.begin()[id];
++    return AnimCycleInfo(cycle.name, cycle.flags);
++}
++}  // namespace
++
+ AnimGroup AnimGroup::getBuiltInAnimGroup(AnimationSet &animations,
+                                          const std::string &name) {
+-    auto findgroup = [&]() {
+-        auto it =
+-            std::find_if(kBuiltInAnimGroups.begin(), kBuiltInAnimGroups.end(),
+-                         [&](const AnimGroup &g) { return g.name_ == name; });
+-        if (it != kBuiltInAnimGroups.end()) {
+-            return *it;
+-        } else {
+-            RW_MESSAGE("No such animation group: " + name +
+-                       ". Returning first animation group");
+-            return kBuiltInAnimGroups[0];
+-        }
+-    };
++    const BuiltInGroup *found =
++        std::find_if(std::begin(kBuiltInAnimGroups), std::end(kBuiltInAnimGroups),
++                     [&](const BuiltInGroup &g) { return name == g.name; });
++    if (found == std::end(kBuiltInAnimGroups)) {
++        RW_MESSAGE("No such animation group: " + name +
++                   ". Returning first animation group");
++        found = &kBuiltInAnimGroups[0];
++    }
+ 
+-    auto group = AnimGroup(findgroup());
++    AnimGroup group(found->name);
+ 
+     uint32_t id = 0;
+     for (auto &a : group.animations_) {
++        a = builtInCycle(*found, id);
+         // Copy from the first animgroup if this entry is empty
+         /// @todo check if this is realy how we should do this
+         if (a.name.empty()) {
+-            a = kBuiltInAnimGroups[0].animations_[id];
++            a = builtInCycle(kBuiltInAnimGroups[0], id);
+         }
+ 
+         a.id = static_cast<AnimCycle>(id++);
+-- 
+2.56.1
+
