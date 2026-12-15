@@ -118,6 +118,9 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
    Over badgelink it would take far longer than one 10-minute claim. The
    port writes its log to `/openrw` on the card. Until then the badge can
    only show the "Game data not found" screen.
+   Done 2026-12-15: the human put the card in the PC's reader; the whole
+   Steam folder without .exe/.dll (1230 MB, audio included) went to
+   `/gta3` with rsync, about 7 minutes at 3 MB/s. `/openrw` made for the log.
 
 2. 2026-12-15 00:50: AppFS is full. OpenRW needs 36 pages of 64K (2,317,744 bytes since ImGui left the badge build; 42 before); 3 are free. Installed: com.annejan.themehospital 1895K, com.annejan.halflife 1794K, com.annejan.doom 1350K, com.annejan.ponycamp2027 955K, com.annejan.opendune 908K, com.annejan.doom-dg 768K. Which app may go for the first boot? Nothing was deleted; the claim was released.
 
