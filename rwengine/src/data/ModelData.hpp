@@ -112,7 +112,11 @@ private:
 using ModelInfoTable =
     std::unordered_map<ModelID, std::unique_ptr<BaseModelInfo>>;
 
-const static std::unordered_set<std::string> doorModels = {
+/// Models of doors and garage doors. Plain names in one function, not a
+/// static set in this header: each file that included it built its own copy
+/// of the set at start-up.
+inline bool isDoorModelName(const std::string& name) {
+    static constexpr const char* kDoorModels[] = {
     "oddjgaragdoor",      "bombdoor",           "door_bombshop",
     "vheistlocdoor",      "door2_garage",       "ind_slidedoor",
     "bankjobdoor",        "door_jmsgrage",      "jamesgrge_kb",
@@ -125,6 +129,13 @@ const static std::unordered_set<std::string> doorModels = {
     "impexpsubgrgdoor",   "Sub_sprayshopdoor",  "ind_plyrwoor",
     "8ballsuburbandoor",  "crushercrush",       "crushertop",
 };
+    for (const char* door : kDoorModels) {
+        if (name == door) {
+            return true;
+        }
+    }
+    return false;
+}
 
 /**
  * Model data for simple types
@@ -264,7 +275,7 @@ public:
     }
 
     static bool isDoorModel(std::string m) {
-        return doorModels.find(m) != doorModels.end();
+        return isDoorModelName(m);
     }
 
 private:
