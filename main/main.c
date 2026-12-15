@@ -29,6 +29,7 @@
 #include "pax_fonts.h"
 #include "pax_gfx.h"
 #include "pax_text.h"
+#include "esp_heap_caps.h"
 #include "tpk_crashlog.h"
 #include "tpk_sdlog.h"
 
@@ -172,6 +173,11 @@ void app_main(void) {
         stdout = game_log;
     }
 #endif
+    // What the static constructors left of internal RAM (build 5 ran out).
+    ESP_LOGI(TAG, "start: internal free %u (largest %u), PSRAM free %u",
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
     esp_log_level_set("BADGE_HID_HOST", ESP_LOG_WARN);
 
     // The build stamp changes at every link: it names the build of this log.

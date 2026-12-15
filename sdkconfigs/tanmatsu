@@ -58,7 +58,10 @@ CONFIG_FREERTOS_USE_TRACE_FACILITY=y
 # (scaffold.md, sdkconfig audit).
 CONFIG_SPIRAM_ALLOW_BSS_SEG_EXTERNAL_MEMORY=y
 CONFIG_SPIRAM_ALLOW_STACK_EXTERNAL_MEMORY=y
-CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=512
+# 16, not dethrace's 512: OpenRW's static constructors make thousands of small
+# allocations (font maps, name sets) before app_main; at 512 they filled
+# internal RAM and the main task's stack could not be made (build 5).
+CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL=16
 CONFIG_ESP_HOSTED_ENABLE_BT_NIMBLE=n
 
 # OpenRW throws and catches C++ exceptions (runtime_error at start-up, the

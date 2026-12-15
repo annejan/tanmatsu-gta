@@ -1,0 +1,59 @@
+From 256ad2997ef86adf3673c281f4e4cd77a8a630cd Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Tue, 15 Dec 2026 13:33:59 +0100
+Subject: [PATCH 20/20] Door model names in one constexpr table, not a static
+ set in a header
+
+ModelData.hpp defined a static std::unordered_set of 33 strings, so each of
+the ~41 files that include it built its own copy before main: 1518 small
+allocations (73 KB on the host). On the ESP32-P4 these went to internal RAM
+and left no room for the main task's stack.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/data/ModelData.hpp | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/rwengine/src/data/ModelData.hpp b/rwengine/src/data/ModelData.hpp
+index eec57187..ba55c8a4 100644
+--- a/rwengine/src/data/ModelData.hpp
++++ b/rwengine/src/data/ModelData.hpp
+@@ -112,7 +112,11 @@ private:
+ using ModelInfoTable =
+     std::unordered_map<ModelID, std::unique_ptr<BaseModelInfo>>;
+ 
+-const static std::unordered_set<std::string> doorModels = {
++/// Models of doors and garage doors. Plain names in one function, not a
++/// static set in this header: each file that included it built its own copy
++/// of the set at start-up.
++inline bool isDoorModelName(const std::string& name) {
++    static constexpr const char* kDoorModels[] = {
+     "oddjgaragdoor",      "bombdoor",           "door_bombshop",
+     "vheistlocdoor",      "door2_garage",       "ind_slidedoor",
+     "bankjobdoor",        "door_jmsgrage",      "jamesgrge_kb",
+@@ -125,6 +129,13 @@ const static std::unordered_set<std::string> doorModels = {
+     "impexpsubgrgdoor",   "Sub_sprayshopdoor",  "ind_plyrwoor",
+     "8ballsuburbandoor",  "crushercrush",       "crushertop",
+ };
++    for (const char* door : kDoorModels) {
++        if (name == door) {
++            return true;
++        }
++    }
++    return false;
++}
+ 
+ /**
+  * Model data for simple types
+@@ -264,7 +275,7 @@ public:
+     }
+ 
+     static bool isDoorModel(std::string m) {
+-        return doorModels.find(m) != doorModels.end();
++        return isDoorModelName(m);
+     }
+ 
+ private:
+-- 
+2.56.1
+

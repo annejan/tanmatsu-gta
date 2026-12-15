@@ -1,7 +1,7 @@
 From 4a12fdf4ebff99efef4cf6de6d87531f57ad6dbb Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 00:29:08 +0100
-Subject: [PATCH 14/19] Build for the ESP32-P4: int32_t is long on RISC-V
+Subject: [PATCH 14/20] Build for the ESP32-P4: int32_t is long on RISC-V
  newlib
 
 - ScriptModelID was declared twice, as int32_t and as int.
