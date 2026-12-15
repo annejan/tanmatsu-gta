@@ -27,8 +27,19 @@
 
 extern void call_start_cpu0(void);
 
+#if RW_ENTRY_WAIT_MS
+#include "esp_rom_sys.h"
+#endif
+
 void IRAM_ATTR __attribute__((noreturn)) rw_call_start_cpu0(void) {
     Cache_Invalidate_Addr(CACHE_MAP_MASK, SOC_IROM_LOW, RW_FLASH_WINDOW);
+#if RW_ENTRY_WAIT_MS
+    // Debug builds only (make ENTRY_WAIT=<ms>): time for OpenOCD to attach.
+    esp_rom_printf("rw: entry waits %d ms for a debugger\n", RW_ENTRY_WAIT_MS);
+    for (int i = 0; i < RW_ENTRY_WAIT_MS; i++) {
+        esp_rom_delay_us(1000);
+    }
+#endif
     call_start_cpu0();
     __builtin_unreachable();
 }

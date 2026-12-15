@@ -54,7 +54,10 @@ else
 $(error "This port runs on the Tanmatsu only: DEVICE=tanmatsu")
 endif
 
-IDF_PARAMS := -B $(BUILD) -DRW_TANMATSU_RELEASE=$(RELEASE) -DDEVICE=$(DEVICE) -DSDKCONFIG_DEFAULTS="$(SDKCONFIG_DEFAULTS)" -DSDKCONFIG=$(SDKCONFIG) -DIDF_TARGET=$(IDF_TARGET)
+# ENTRY_WAIT=<ms>: the entry waits that long before ESP-IDF starts, so OpenOCD
+# can attach to a build that resets early (ESP-IDF then halts on a panic).
+ENTRY_WAIT ?= 0
+IDF_PARAMS := -B $(BUILD) -DRW_ENTRY_WAIT_MS=$(ENTRY_WAIT) -DRW_TANMATSU_RELEASE=$(RELEASE) -DDEVICE=$(DEVICE) -DSDKCONFIG_DEFAULTS="$(SDKCONFIG_DEFAULTS)" -DSDKCONFIG=$(SDKCONFIG) -DIDF_TARGET=$(IDF_TARGET)
 
 export IDF_PATH
 export IDF_TOOLS_PATH
