@@ -47,17 +47,33 @@ struct CollisionModel {
     Sphere boundingSphere;
     Box boundingBox;
 
-    std::vector<Sphere> spheres;
-    std::vector<Box> boxes;
-    std::vector<glm::vec3> vertices;
-    std::vector<Triangle> faces;
+    struct Shapes {
+        std::vector<Sphere> spheres;
+        std::vector<Box> boxes;
+        std::vector<glm::vec3> vertices;
+        std::vector<Triangle> faces;
 
-    /// Bullet triangle mesh built from vertices and faces, shared by every
-    /// instance of this model. Built on first use by CollisionInstance.
-    /// One BVH per model, not per instance: the city has 8689 instances of
-    /// 2909 models.
-    std::shared_ptr<void> sharedMeshData;
-    std::shared_ptr<void> sharedMeshShape;
+        /// Bullet triangle mesh built from vertices and faces, shared by
+        /// every instance of this model. Built on first use by
+        /// CollisionInstance. One BVH per model, not per instance: the city
+        /// has 8689 instances of 2909 models.
+        std::shared_ptr<void> sharedMeshData;
+        std::shared_ptr<void> sharedMeshShape;
+    };
+
+    /// Where the shapes are: their bytes in a COL file.
+    std::shared_ptr<const std::string> file;
+    uint32_t shapesOffset = 0;
+    uint32_t shapesSize = 0;
+
+    /// The shapes, read from the COL file unless someone holds them already.
+    /// They are freed with the last pointer: the shapes of the whole map take
+    /// about 3 MB, and only the ones near the player are in use.
+    /// Never null; empty if the file can't be read.
+    std::shared_ptr<Shapes> acquireShapes();
+
+private:
+    std::weak_ptr<Shapes> shapes;
 };
 
 #endif

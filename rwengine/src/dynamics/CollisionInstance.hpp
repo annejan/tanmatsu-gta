@@ -52,13 +52,15 @@ public:
     void changeMass(float newMass);
 
 private:
+    /// Keeps the model's CollisionModel::Shapes, with the triangle mesh that
+    /// cmpShape points into. First, so that it is destroyed last.
+    std::shared_ptr<void> m_sharedShapes;
+
     std::unique_ptr<btRigidBody> m_body;
 
     std::unique_ptr<btCompoundShape> cmpShape;
     std::vector<std::unique_ptr<btCollisionShape>> m_shapes;
     std::unique_ptr<btTriangleIndexVertexArray> m_vertArray;
-    /// The model's shared triangle mesh (CollisionModel::sharedMeshShape).
-    std::shared_ptr<void> m_sharedMesh;
 
     std::unique_ptr<btMotionState> m_motionState;
 

@@ -49,6 +49,8 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
                                           DynamicObjectData* dynamics,
                                           VehicleHandlingInfo* handling) {
     cmpShape = std::make_unique<btCompoundShape>();
+    const auto shapes = collision->acquireShapes();
+    m_sharedShapes = shapes;
 
     m_motionState = std::make_unique<GameObjectMotionState>(object);
     btRigidBody::btRigidBodyConstructionInfo info(0.f, m_motionState.get(),
@@ -61,7 +63,7 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
     t.setIdentity();
 
     // Boxes
-    for (const auto &box : collision->boxes) {
+    for (const auto &box : shapes->boxes) {
         auto size = (box.max - box.min) / 2.f;
         auto mid = (box.min + box.max) / 2.f;
         auto bshape = std::make_unique<btBoxShape>(
@@ -76,7 +78,7 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
     }
 
     // Spheres
-    for (const auto &sphere : collision->spheres) {
+    for (const auto &sphere : shapes->spheres) {
         auto sshape = std::make_unique<btSphereShape>(sphere.radius);
         t.setOrigin(
             btVector3(sphere.center.x, sphere.center.y, sphere.center.z));
@@ -89,10 +91,10 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
     }
 
     t.setIdentity();
-    auto& verts = collision->vertices;
-    auto& faces = collision->faces;
+    auto& verts = shapes->vertices;
+    auto& faces = shapes->faces;
     if (!verts.empty() && !faces.empty()) {
-        if (!collision->sharedMeshShape) {
+        if (!shapes->sharedMeshShape) {
             auto vertArray = std::make_shared<btTriangleIndexVertexArray>();
             btIndexedMesh mesh;
             mesh.m_numTriangles = static_cast<int>(faces.size());
@@ -110,12 +112,11 @@ bool CollisionInstance::createPhysicsBody(GameObject* object,
             auto trishape =
                 std::make_shared<btBvhTriangleMeshShape>(vertArray.get(), true);
             trishape->setMargin(0.05f);
-            collision->sharedMeshData = vertArray;
-            collision->sharedMeshShape = trishape;
+            shapes->sharedMeshData = vertArray;
+            shapes->sharedMeshShape = trishape;
         }
-        m_sharedMesh = collision->sharedMeshShape;
-        cmpShape->addChildShape(
-            t, static_cast<btBvhTriangleMeshShape*>(m_sharedMesh.get()));
+        cmpShape->addChildShape(t, static_cast<btBvhTriangleMeshShape*>(
+                                       shapes->sharedMeshShape.get()));
     }
 
     m_collisionHeight = colMax - colMin;

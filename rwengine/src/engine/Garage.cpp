@@ -179,7 +179,8 @@ bool Garage::isObjectInsideGarage(GameObject* object) const {
     auto collision = objectModel->getCollision();
     // Peds don't have collisions currently?
     if (collision) {
-        for (auto& sphere : collision->spheres) {
+        const auto shapes = collision->acquireShapes();
+        for (auto& sphere : shapes->spheres) {
             auto c = p + sphere.center;
             auto r = sphere.radius;
             if (c.x + r < min.x) return false;
