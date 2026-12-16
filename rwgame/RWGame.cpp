@@ -767,9 +767,13 @@ void RWGame::tickObjects(float dt) const {
 
     {
         RW_PROFILE_SCOPEC("allObjects", MP_HOTPINK1);
-        RW_PROFILE_COUNTER_SET("tickObjects/allObjects", world->allObjects.size());
-        for (auto &object : world->allObjects) {
-            object->tick(dt);
+        RW_PROFILE_COUNTER_SET("tickObjects/dynamicObjects", world->dynamicObjects.size());
+        // An InstanceObject's tick() does nothing. A tick can add objects (a
+        // shot adds a projectile): they get their first tick next time.
+        auto& objects = world->dynamicObjects;
+        const std::size_t count = objects.size();
+        for (std::size_t i = 0; i < count && i < objects.size(); ++i) {
+            objects[i]->tick(dt);
         }
     }
 

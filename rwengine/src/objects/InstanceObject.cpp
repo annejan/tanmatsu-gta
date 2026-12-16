@@ -1,5 +1,6 @@
 #include "objects/InstanceObject.hpp"
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 
@@ -64,7 +65,27 @@ InstanceObject::InstanceObject(GameWorld* engine, const glm::vec3& pos,
     }
 }
 
-InstanceObject::~InstanceObject() = default;
+InstanceObject::~InstanceObject() {
+    if (active_) {
+        atomic_.reset();
+        body.reset();
+        updateActive();
+    }
+}
+
+void InstanceObject::updateActive() {
+    const bool active = atomic_ || body;
+    if (active == active_) {
+        return;
+    }
+    active_ = active;
+    auto& list = engine->activeInstances;
+    if (active) {
+        list.push_back(this);
+    } else {
+        list.erase(std::find(list.begin(), list.end(), this));
+    }
+}
 
 void InstanceObject::tick(float dt) {
     RW_UNUSED(dt);
@@ -176,6 +197,7 @@ void InstanceObject::changeModel(BaseModelInfo* incoming, int atomicNumber) {
             body->createPhysicsBody(this, collision, dynamics);
         }
     }
+    updateActive();
 }
 
 void InstanceObject::setPosition(const glm::vec3& pos) {
@@ -219,6 +241,7 @@ void InstanceObject::streamOut() {
     body.reset();
     atomic_.reset();
     setModel(ClumpPtr{});
+    updateActive();
 }
 
 void InstanceObject::setStatic(bool s) {

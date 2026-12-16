@@ -23,6 +23,7 @@
 #include "engine/GameState.hpp"
 #include "engine/GameWorld.hpp"
 #include "loaders/WeatherLoader.hpp"
+#include "objects/InstanceObject.hpp"
 #include "objects/GameObject.hpp"
 #include "render/ObjectRenderer.hpp"
 #include "render/GameShaders.hpp"
@@ -400,14 +401,18 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
     // run in parallel with a good threading system.
     RenderList renderList;
     // Naive optimisation, assume 50% hitrate
-    renderList.reserve(static_cast<size_t>(world->allObjects.size() * 0.5f));
+    renderList.reserve(world->activeInstances.size() +
+                       world->dynamicObjects.size());
 
     ObjectRenderer objectRenderer(_renderWorld,
                                   (cullOverride ? cullingCamera : _camera),
                                   _renderAlpha);
 
     // World Objects
-    for (auto object : world->allObjects) {
+    for (auto object : world->activeInstances) {
+        objectRenderer.buildRenderList(object, renderList);
+    }
+    for (auto object : world->dynamicObjects) {
         objectRenderer.buildRenderList(object, renderList);
     }
 

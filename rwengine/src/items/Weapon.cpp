@@ -51,7 +51,7 @@ void Weapon::fireProjectile(WeaponData* weapon, CharacterObject* owner,
 
     auto& pool = owner->engine->getTypeObjectPool(ptr);
     pool.insert(std::move(projectile));
-    owner->engine->allObjects.push_back(ptr);
+    owner->engine->addObject(ptr);
 }
 
 void Weapon::meleeHit(WeaponData* weapon, CharacterObject* character) {

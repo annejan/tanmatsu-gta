@@ -21,12 +21,16 @@ class InstanceObject final : public GameObject {
     bool floating = false;
     bool static_ = false;
     bool usePhysics = false;
+    bool active_ = false;  // in GameWorld::activeInstances
     int changeAtomic = -1;
 
     /**
      * The Atomic instance for this object
      */
     AtomicPtr atomic_;
+
+    /// Keep GameWorld::activeInstances right after atomic_ or body changed.
+    void updateActive();
 
 public:
     glm::vec3 scale;

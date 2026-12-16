@@ -178,7 +178,7 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
         auto ptr = instance.get();
 
         instancePool.insert(std::move(instance));
-        allObjects.push_back(ptr);
+        addObject(ptr);
 
         modelInstances.emplace(oi->name, ptr);
 
@@ -254,7 +254,7 @@ CutsceneObject* GameWorld::createCutsceneObject(const uint16_t id,
     auto ptr = instance.get();
 
     cutscenePool.insert(std::move(instance));
-    allObjects.push_back(ptr);
+    addObject(ptr);
 
     return ptr;
 }
@@ -338,7 +338,7 @@ VehicleObject* GameWorld::createVehicle(const uint16_t id, const glm::vec3& pos,
     vehicle->setGameObjectID(gid);
 
     vehiclePool.insert(std::move(vehicle));
-    allObjects.push_back(ptr);
+    addObject(ptr);
 
     return ptr;
 }
@@ -362,7 +362,7 @@ CharacterObject* GameWorld::createPedestrian(const uint16_t id,
     auto ptr = ped.get();
     ped->setGameObjectID(gid);
     pedestrianPool.insert(std::move(ped));
-    allObjects.push_back(ptr);
+    addObject(ptr);
     return ptr;
 }
 
@@ -392,7 +392,7 @@ CharacterObject* GameWorld::createPlayer(const glm::vec3& pos,
     ped->setLifetime(GameObject::PlayerLifetime);
     players.push_back(controller);
     pedestrianPool.insert(std::move(ped));
-    allObjects.push_back(ptr);
+    addObject(ptr);
     return ptr;
 }
 
@@ -444,7 +444,7 @@ PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type) {
     auto ptr = pickup.get();
 
     pickupPool.insert(std::move(pickup));
-    allObjects.push_back(ptr);
+    addObject(ptr);
 
     return ptr;
 }
@@ -528,7 +528,19 @@ GameObject* GameWorld::getBlipTarget(const BlipData& blip) const {
     }
 }
 
+void GameWorld::addObject(GameObject* object) {
+    allObjects.push_back(object);
+    if (object->type() != GameObject::Instance) {
+        dynamicObjects.push_back(object);
+    }
+}
+
 void GameWorld::destroyObject(GameObject* object) {
+    if (object->type() != GameObject::Instance) {
+        dynamicObjects.erase(std::remove(dynamicObjects.begin(),
+                                         dynamicObjects.end(), object),
+                             dynamicObjects.end());
+    }
     if (streamer && object->type() == GameObject::Instance) {
         streamer->remove(static_cast<InstanceObject*>(object));
     }
@@ -784,10 +796,10 @@ void GameWorld::PhysicsTickCallback(btDynamicsWorld* physWorld,
         object->tickPhysics(timeStep);
     }
 
-    RW_PROFILE_COUNTER_SET("physicsTick/instancePool", world->instancePool.objects.size());
-    for (auto& p : world->instancePool.objects) {
-        auto object = static_cast<InstanceObject*>(p.second.get());
-        object->tickPhysics(timeStep);
+    RW_PROFILE_COUNTER_SET("physicsTick/activeInstances", world->activeInstances.size());
+    // Only instances with a body have physics.
+    for (std::size_t i = 0; i < world->activeInstances.size(); ++i) {
+        world->activeInstances[i]->tickPhysics(timeStep);
     }
 }
 

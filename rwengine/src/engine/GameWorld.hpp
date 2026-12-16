@@ -283,6 +283,19 @@ public:
      */
     std::vector<GameObject*> allObjects;
 
+    /**
+     * The parts of allObjects that need work in every tick and frame. Most
+     * map instances are streamed out and need none: visiting all of them
+     * costs a cache miss or more each.
+     */
+    /// Every object that is not an InstanceObject, in order of creation.
+    std::vector<GameObject*> dynamicObjects;
+    /// The instances with an atomic or a body; they keep this list themselves.
+    std::vector<InstanceObject*> activeInstances;
+
+    /// Adds an object that is already in its pool.
+    void addObject(GameObject* object);
+
     ObjectPool pedestrianPool;
     ObjectPool instancePool;
     ObjectPool vehiclePool;
