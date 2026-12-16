@@ -4,6 +4,7 @@
 #include <glm/gtc/quaternion.hpp>
 #include <glm/vec3.hpp>
 
+#include <cstddef>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -29,8 +30,13 @@ struct ChaseKeyframe {
         , rotation(_rotation) {
     }
 
+    /// Keyframes in the file, 0 if it can't be opened.
+    static size_t count(const std::string& filePath);
+
+    /// Appends up to maxFrames keyframes, from keyframe first on.
     static bool load(const std::string& filePath,
-                     std::vector<ChaseKeyframe>& frames);
+                     std::vector<ChaseKeyframe>& frames, size_t first = 0,
+                     size_t maxFrames = static_cast<size_t>(-1));
 };
 
 /**
@@ -57,8 +63,13 @@ public:
 
 private:
     float chaseTime{-1.f};
+    /// Holds a window of the path: the 14 whole paths of the opening chase
+    /// take 3.7 MB.
     struct ChaseObject {
-        std::vector<ChaseKeyframe> keyframes;
+        std::string pathFile;
+        size_t frameCount;
+        size_t windowStart;
+        std::vector<ChaseKeyframe> window;
         GameObject* object;
     };
 
