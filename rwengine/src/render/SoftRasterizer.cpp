@@ -20,14 +20,6 @@ void attributes(const Vertex& v, float* out) {
     out[7] = v.fog;
 }
 
-float edgeX(float ax, float ay, float bx, float by, float y) {
-    const float dy = by - ay;
-    if (dy == 0.f) {
-        return ax;
-    }
-    return ax + (bx - ax) * (y - ay) / dy;
-}
-
 /// The first row whose centre lies at or below y.
 int firstRow(float y) {
     return int(std::ceil(y - 0.5f));
@@ -60,15 +52,15 @@ Rasterizer::Rasterizer(int width, int height)
     , zb(size_t(width) * height)
     , bins(size_t(height + kBandRows - 1) / kBandRows)
     , clearColours(size_t(height)) {
-    waiting.reserve(kMaxTriangles);
+    waiting.reset(new Waiting[kMaxTriangles]);
     setState({});
 }
 
 void Rasterizer::clearRows(const uint16_t* rowColours) {
     std::copy(rowColours, rowColours + h, clearColours.begin());
     clearWaiting = true;
-    if (!waiting.empty()) {
-        waiting.clear();
+    if (waitingCount) {
+        waitingCount = 0;
         for (auto& bin : bins) bin.clear();
         states.erase(states.begin(), states.end() - 1);
     }
@@ -89,9 +81,12 @@ void Rasterizer::setState(const State& st) {
     s.st.texture = nullptr;  // drawBand() points it at the copy
     s.powerOfTwo = s.textured && (tex->width & (tex->width - 1)) == 0 &&
                    (tex->height & (tex->height - 1)) == 0;
+    s.shiftW = s.powerOfTwo ? uint8_t(__builtin_ctz(unsigned(tex->width))) : 0;
+    s.plain = s.powerOfTwo && st.blend == Blend::None && st.depthTest &&
+              st.depthWrite && !st.alphaOnly;
     // A state that no triangle used makes room for this one.
     if (!states.empty() &&
-        (waiting.empty() || waiting.back().state != states.size() - 1)) {
+        (!waitingCount || waiting[waitingCount - 1].state != states.size() - 1)) {
         states.back() = s;
     } else {
         states.push_back(s);
@@ -99,7 +94,7 @@ void Rasterizer::setState(const State& st) {
 }
 
 void Rasterizer::flush() {
-    if (waiting.empty() && !clearWaiting) {
+    if (!waitingCount && !clearWaiting) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
@@ -113,7 +108,7 @@ void Rasterizer::flush() {
     }
     stats.pixels += pixelsDrawn;
     clearWaiting = false;
-    waiting.clear();
+    waitingCount = 0;
     for (auto& bin : bins) bin.clear();
     states.erase(states.begin(), states.end() - 1);
     stats.flushUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
@@ -160,15 +155,17 @@ uint64_t Rasterizer::drawBand(int band) const {
 // linear in between; colour, alpha and fog step in 16.16 fixed point. The
 // depth test comes first, so a hidden pixel costs no texel read.
 template <bool Paletted>
-uint64_t Rasterizer::span(const State& st, const float* f, const float* dfdx,
-                          int x, int xEnd, uint16_t* crow, float* zrow) {
+uint64_t Rasterizer::span(const WaitingState& state, const float* f,
+                          const float* dfdx, int x, int xEnd, uint16_t* crow,
+                          float* zrow) {
     constexpr int kSpan = 16;
-    const Texture& tex = *st.texture;
+    const State& st = state.st;
+    const Texture& tex = state.texture;
     const uint32_t* texels = tex.texels;
     const uint8_t* indices = tex.indices;
     const uint32_t* palette = tex.palette;
     const uint32_t alphaOnly = st.alphaOnly ? 0x00FFFFFFu : 0u;
-    const int shiftW = __builtin_ctz(unsigned(tex.width));
+    const int shiftW = state.shiftW;
     const uint32_t maskU = uint32_t(tex.width - 1);
     const uint32_t maskV = uint32_t(tex.height - 1);
     const float tw = float(tex.width), th = float(tex.height);
@@ -309,6 +306,185 @@ uint64_t Rasterizer::span(const State& st, const float* f, const float* dfdx,
     return drawn;
 }
 
+// The world's normal case. It draws what span() draws, but colour and fog are
+// joined at both ends of each run and linear in between, so a pixel costs one
+// multiplication and one addition per channel, and nothing is clamped:
+//   texture * (colour * (1 - fog)) + fog colour * fog
+// Only where the light is above 255 does a pixel limit texture * colour
+// first. The depth test comes first; nothing but the depth is worked out for
+// a run with no visible pixel.
+template <bool Paletted>
+uint64_t Rasterizer::plainSpan(const WaitingState& state, const Waiting& t,
+                               float dy, float originX, int xStart, int xEnd,
+                               uint16_t* crow, float* zrow) {
+    constexpr int kSpan = 16;
+    static constexpr float kPart[kSpan + 1] = {
+        0.f,      1.f,      1.f / 2,  1.f / 3,  1.f / 4,  1.f / 5,
+        1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
+        1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
+    const float* dfdx = t.dfdx;
+    const float dz = dfdx[0];
+    // An attribute at pixel x of this row.
+    auto at = [&](int i, int x) {
+        return t.f0[i] + dfdx[i] * (float(x) + 0.5f - originX) + t.dfdy[i] * dy;
+    };
+
+    const Texture& tex = state.texture;
+    const uint32_t* texels = tex.texels;
+    const uint8_t* indices = tex.indices;
+    const uint32_t* palette = tex.palette;
+    const int shiftW = state.shiftW;
+    const uint32_t maskU = uint32_t(tex.width - 1);
+    const uint32_t maskV = uint32_t(tex.height - 1) << shiftW;
+    // u in 16.16; v the same, moved up by the row length.
+    const float scaleU = float(tex.width) * 65536.f;
+    const float scaleV = float(tex.height) * 65536.f;
+    uint64_t drawn = 0;
+
+    float zStart = at(0, xStart);
+    for (int x = xStart; x < xEnd;) {
+        const int n = std::min(kSpan, xEnd - x);
+        const float zNext = zStart + dz * float(n);
+        uint16_t* c = crow + x;
+        float* d = zrow + x;
+        float* const dEnd = d + n;
+        float z = zStart;
+        while (d < dEnd && !(z > *d)) {
+            z += dz;
+            ++d;
+        }
+        if (d == dEnd) {
+            x += n;
+            zStart = zNext;
+            continue;
+        }
+        const int skip = int(d - (zrow + x));
+        c += skip;
+
+        const float part = kPart[n];
+        // One division for both ends of the run.
+        const float zEnd = zNext > 1e-9f ? zNext : zStart;
+        const float both = 1.f / (zStart * zEnd);
+        const float wStart = both * zEnd, wEnd = both * zStart;
+        const float uw = at(1, x), vw = at(2, x);
+        float u0 = uw * wStart, v0 = vw * wStart;
+        const float u1 = (uw + dfdx[1] * float(n)) * wEnd;
+        const float v1 = (vw + dfdx[2] * float(n)) * wEnd;
+        const int32_t du = int32_t((u1 - u0) * part * scaleU);
+        const int32_t dv = int32_t((v1 - v0) * part * scaleV);
+        // Keep the 16.16 values small: drop whole texture repeats.
+        u0 -= float(int(u0));
+        v0 -= float(int(v0));
+        uint32_t u = uint32_t(int32_t(u0 * scaleU)) + uint32_t(du) * uint32_t(skip);
+        uint32_t v = uint32_t(int32_t(v0 * scaleV)) + uint32_t(dv) * uint32_t(skip);
+
+        // Colour 0..511 and fog 0..1 at both ends.
+        const float nf = float(n);
+        float c0[3], c1[3];
+        float highest = 0.f;
+        for (int i = 0; i < 3; ++i) {
+            const float s = at(3 + i, x), e = s + dfdx[3 + i] * nf;
+            c0[i] = s < 0.f ? 0.f : (s > 511.f ? 511.f : s);
+            c1[i] = e < 0.f ? 0.f : (e > 511.f ? 511.f : e);
+            highest = std::max(highest, std::max(c0[i], c1[i]));
+        }
+        float fog0 = at(7, x), fog1 = fog0 + dfdx[7] * nf;
+        fog0 = fog0 < 0.f ? 0.f : (fog0 > 1.f ? 1.f : fog0);
+        fog1 = fog1 < 0.f ? 0.f : (fog1 > 1.f ? 1.f : fog1);
+        const float clear0 = 1.f - fog0, clear1 = 1.f - fog1;
+
+        // 16.16, where a texel of 255 times a full colour gives 255.0.
+        constexpr float kOne = 65536.f;
+        auto step = [&](float from, float to) {
+            return int32_t((to - from) * part * kOne);
+        };
+        const float fogColour[3] = {state.st.fogR, state.st.fogG, state.st.fogB};
+        int32_t k[3], dk[3];  // the fog's share
+        for (int i = 0; i < 3; ++i) {
+            dk[i] = step(fogColour[i] * fog0, fogColour[i] * fog1);
+            k[i] = int32_t(fogColour[i] * fog0 * kOne) + dk[i] * skip;
+        }
+        int32_t kr = k[0], kg = k[1], kb = k[2];
+        const int32_t dkr = dk[0], dkg = dk[1], dkb = dk[2];
+        int32_t m[3], dm[3];  // the texel's factor
+        const bool bright = highest > 255.f;
+        for (int i = 0; i < 3; ++i) {
+            const float s = c0[i] * (1.f / 255.f) * (bright ? 1.f : clear0);
+            const float e = c1[i] * (1.f / 255.f) * (bright ? 1.f : clear1);
+            dm[i] = step(s, e);
+            m[i] = int32_t(s * kOne) + dm[i] * skip;
+        }
+        int32_t mr = m[0], mg = m[1], mb = m[2];
+        const int32_t dmr = dm[0], dmg = dm[1], dmb = dm[2];
+
+        auto texel = [&]() {
+            const uint32_t i = ((v >> (16 - shiftW)) & maskV) | ((u >> 16) & maskU);
+            return Paletted ? palette[indices[i]] : texels[i];
+        };
+        auto pack = [](int32_t r, int32_t g, int32_t b) {
+            return uint16_t(((uint32_t(r) >> 8) & 0xF800u) |
+                            ((uint32_t(g) >> 13) & 0x07E0u) | (uint32_t(b) >> 19));
+        };
+        if (!bright) {
+            do {
+                if (z > *d) {
+                    const uint32_t p = texel();
+                    if (p >= 0x02000000u) {  // the shader drops alpha <= 1/255
+                        *c = pack(int32_t(p & 0xFF) * mr + kr,
+                                  int32_t((p >> 8) & 0xFF) * mg + kg,
+                                  int32_t((p >> 16) & 0xFF) * mb + kb);
+                        *d = z;
+                        ++drawn;
+                    }
+                }
+                z += dz;
+                u += uint32_t(du);
+                v += uint32_t(dv);
+                mr += dmr;
+                mg += dmg;
+                mb += dmb;
+                kr += dkr;
+                kg += dkg;
+                kb += dkb;
+                ++c;
+            } while (++d < dEnd);
+        } else {
+            const int32_t dclear = step(clear0, clear1) >> 4;
+            int32_t clear = (int32_t(clear0 * kOne) >> 4) + dclear * skip;  // 4.12
+            constexpr int32_t kFull = 255 << 16;
+            auto lit = [&](uint32_t value, int32_t factor, int32_t fogShare) {
+                const int32_t l = std::min(int32_t(value) * factor, kFull);
+                return (l >> 12) * clear + fogShare;
+            };
+            do {
+                if (z > *d) {
+                    const uint32_t p = texel();
+                    if (p >= 0x02000000u) {
+                        *c = pack(lit(p & 0xFF, mr, kr), lit((p >> 8) & 0xFF, mg, kg),
+                                  lit((p >> 16) & 0xFF, mb, kb));
+                        *d = z;
+                        ++drawn;
+                    }
+                }
+                z += dz;
+                u += uint32_t(du);
+                v += uint32_t(dv);
+                mr += dmr;
+                mg += dmg;
+                mb += dmb;
+                kr += dkr;
+                kg += dkg;
+                kb += dkb;
+                clear += dclear;
+                ++c;
+            } while (++d < dEnd);
+        }
+        x += n;
+        zStart = zNext;
+    }
+    return drawn;
+}
+
 void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
                           const Vertex& v2) {
     const float area =
@@ -330,15 +506,16 @@ void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
         return;
     }
     stats.triangles++;
-    if (waiting.size() >= kMaxTriangles) {
+    if (waitingCount >= kMaxTriangles) {
         flush();
     }
 
-    waiting.emplace_back();
-    Waiting& t = waiting.back();
+    const uint16_t index = uint16_t(waitingCount++);
+    Waiting& t = waiting[index];
     t.state = uint16_t(states.size() - 1);
     t.ax = a->x, t.ay = a->y, t.bx = b->x, t.by = b->y, t.cx = c->x, t.cy = c->y;
     t.origin = a == &v0 ? 0 : (b == &v0 ? 1 : 2);
+    t.opaque = v0.a >= 255.f && v1.a >= 255.f && v2.a >= 255.f;
 
     // Attribute gradients across the screen (the plane through the
     // three vertices), so every pixel gets f0 + dfdx*dx + dfdy*dy.
@@ -354,7 +531,6 @@ void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
         t.dfdy[i] = (d2 * (v1.x - v0.x) - d1 * (v2.x - v0.x)) * inv;
     }
 
-    const uint16_t index = uint16_t(waiting.size() - 1);
     for (int band = yStart / kBandRows; band <= (yEnd - 1) / kBandRows; ++band) {
         bins[size_t(band)].push_back(index);
     }
@@ -375,16 +551,37 @@ uint64_t Rasterizer::rows(const WaitingState& state, const Waiting& t,
     const float originY = t.origin == 0 ? t.ay : (t.origin == 1 ? t.by : t.cy);
     uint64_t drawn = 0;
 
+    // The edges as slopes. Two triangles that share an edge have the same
+    // corners in the same order here, so there is no gap between them.
+    auto slope = [](float ax, float ay, float bx, float by) {
+        const float dy = by - ay;
+        return dy == 0.f ? 0.f : (bx - ax) / dy;
+    };
+    const float longSlope = slope(t.ax, t.ay, t.cx, t.cy);
+    const float topSlope = slope(t.ax, t.ay, t.bx, t.by);
+    const float bottomSlope = slope(t.bx, t.by, t.cx, t.cy);
+    const bool plain = state.plain && t.opaque;
+
     for (int y = yStart; y < yEnd; ++y) {
         const float py = float(y) + 0.5f;
-        const float xLong = edgeX(t.ax, t.ay, t.cx, t.cy, py);
-        const float xShort = py < t.by ? edgeX(t.ax, t.ay, t.bx, t.by, py)
-                                       : edgeX(t.bx, t.by, t.cx, t.cy, py);
+        const float xLong = t.ax + longSlope * (py - t.ay);
+        const float xShort = py < t.by ? t.ax + topSlope * (py - t.ay)
+                                       : t.bx + bottomSlope * (py - t.by);
         const float left = std::min(xLong, xShort);
         const float right = std::max(xLong, xShort);
         const int xStart = std::max(0, int(std::ceil(left - 0.5f)));
         const int xEnd = std::min(w, int(std::ceil(right - 0.5f)));
         if (xStart >= xEnd) {
+            continue;
+        }
+        uint16_t* crow = fb.data() + size_t(y) * w;
+        float* zrow = zb.data() + size_t(y) * w;
+        if (plain) {
+            drawn += tex->indices
+                         ? plainSpan<true>(state, t, py - originY, originX,
+                                           xStart, xEnd, crow, zrow)
+                         : plainSpan<false>(state, t, py - originY, originX,
+                                            xStart, xEnd, crow, zrow);
             continue;
         }
 
@@ -395,13 +592,11 @@ uint64_t Rasterizer::rows(const WaitingState& state, const Waiting& t,
             f[i] = f0[i] + dfdx[i] * dx + dfdy[i] * dy;
         }
 
-        uint16_t* crow = fb.data() + size_t(y) * w;
-        float* zrow = zb.data() + size_t(y) * w;
         if (state.powerOfTwo) {
             if (tex->indices) {
-                drawn += span<true>(st, f, dfdx, xStart, xEnd, crow, zrow);
+                drawn += span<true>(state, f, dfdx, xStart, xEnd, crow, zrow);
             } else {
-                drawn += span<false>(st, f, dfdx, xStart, xEnd, crow, zrow);
+                drawn += span<false>(state, f, dfdx, xStart, xEnd, crow, zrow);
             }
             continue;
         }

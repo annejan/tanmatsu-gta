@@ -3,6 +3,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 /**
@@ -115,28 +116,41 @@ private:
         float ax, ay, bx, by, cx, cy;
         uint16_t state;
         uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
+        bool opaque;     ///< alpha is 255 at all corners
     };
     struct WaitingState {
         State st;
         Texture texture;
         bool textured;
         bool powerOfTwo;
+        uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
+        /// Nothing but texture, colour and fog: no blending, depth on.
+        bool plain;
     };
 
     void drawBands();
     uint64_t drawBand(int band) const;
     uint64_t rows(const WaitingState& state, const Waiting& t, int yStart,
                   int yEnd) const;
+    /// One row with any State. f: the attributes at pixel x.
     template <bool Paletted>
-    static uint64_t span(const State& st, const float* f, const float* dfdx,
-                         int x, int xEnd, uint16_t* crow, float* zrow);
+    static uint64_t span(const WaitingState& state, const float* f,
+                         const float* dfdx, int x, int xEnd, uint16_t* crow,
+                         float* zrow);
+    /// One row with a plain state and full vertex alpha; dy is the distance
+    /// of the row from the corner that t.f0 belongs to.
+    template <bool Paletted>
+    static uint64_t plainSpan(const WaitingState& state, const Waiting& t,
+                              float dy, float originX, int x, int xEnd,
+                              uint16_t* crow, float* zrow);
 
     int w, h;
     // The bands write through these from a const object: each band has its
     // own rows.
     mutable std::vector<uint16_t> fb;
     mutable std::vector<float> zb;
-    std::vector<Waiting> waiting;
+    std::unique_ptr<Waiting[]> waiting;  ///< kMaxTriangles, not cleared
+    size_t waitingCount = 0;
     std::vector<WaitingState> states;
     std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
     std::vector<uint16_t> clearColours;       ///< per row
