@@ -5,6 +5,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "platform/DirectoryList.hpp"
 #include "platform/FileHandle.hpp"
 #include "rw/debug.hpp"
 
@@ -24,11 +25,7 @@ void FileIndex::indexTree(const std::filesystem::path &path) {
     std::filesystem::path basePath = (path / ".").lexically_normal();
     basePath = basePath.parent_path();
 
-    for (const std::filesystem::path &path :
-         std::filesystem::recursive_directory_iterator(basePath)) {
-        if (!std::filesystem::is_regular_file(path)) {
-            continue;
-        }
+    for (const std::filesystem::path &path : listFiles(basePath, true)) {
         auto relPath = path.lexically_relative(basePath);
         std::string relPathName = normalizeFilePath(relPath.string());
         indexedData_[relPathName] = {IndexedDataType::FILE, path.string(), ""};

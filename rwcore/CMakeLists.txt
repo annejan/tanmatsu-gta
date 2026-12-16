@@ -14,6 +14,8 @@ add_library(rwcore
     rw/types.hpp
     rw/debug.hpp
 
+    platform/DirectoryList.hpp
+    platform/DirectoryList.cpp
     platform/FileHandle.hpp
     platform/FileIndex.hpp
     platform/FileIndex.cpp
