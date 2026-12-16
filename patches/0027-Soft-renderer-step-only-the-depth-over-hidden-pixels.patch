@@ -1,0 +1,193 @@
+From 742b3cacfb4e9d8eaf6aaaf3723a4c154b79bf9b Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Wed, 16 Dec 2026 15:46:02 +0100
+Subject: [PATCH 27/29] Soft renderer: step only the depth over hidden pixels
+
+Three of four tested pixels are hidden. Colour, fog and texture position
+are now set up at the first visible pixel of a run and skipped ahead over
+hidden ones. Bit-exact: 120,000 random triangles give the same pictures.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/SoftRasterizer.cpp | 129 +++++++++++++++++--------
+ 1 file changed, 88 insertions(+), 41 deletions(-)
+
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 12182c39..1089ac80 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -84,41 +84,71 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
+     const float tw = float(tex.width), th = float(tex.height);
+ 
+     auto fix = [](float v) { return int32_t(v * 65536.f); };
+-    int32_t r = fix(f[3]), g = fix(f[4]), b = fix(f[5]), a = fix(f[6]);
+-    const int32_t dr = fix(dfdx[3]), dg = fix(dfdx[4]), db = fix(dfdx[5]),
+-                  da = fix(dfdx[6]);
+-    // Fog as 0..256 in 16.16, clamped per pixel.
+-    int32_t fog = fix(f[7] * 256.f);
+-    const int32_t dfog = fix(dfdx[7] * 256.f);
+-    const int fogR = clampByte(st.fogR), fogG = clampByte(st.fogG),
+-              fogB = clampByte(st.fogB);
++    // value + step * n, wrapping: the same as n single steps.
++    auto ahead = [](int32_t value, int32_t step, int n) {
++        return int32_t(uint32_t(value) + uint32_t(step) * uint32_t(n));
++    };
++    const bool depthTest = st.depthTest, depthWrite = st.depthWrite;
++    const Blend blend = st.blend;
++    const int xStart = x;
++
++    // Most pixels lie behind something nearer (the list is drawn near to
++    // far): until the first visible one, only the depth is stepped. Colour
++    // and fog are set up there, the texture position once per run.
++    bool ready = false;
++    int32_t r0 = 0, g0 = 0, b0 = 0, a0 = 0, fog0 = 0;
++    int32_t dr = 0, dg = 0, db = 0, da = 0, dfog = 0;
++    int fogR = 0, fogG = 0, fogB = 0;
++    uint64_t drawn = 0;
+ 
+     float z = f[0];
+     const float dz = dfdx[0];
+     float uw = f[1], vw = f[2];
+     const float duw = dfdx[1], dvw = dfdx[2];
+ 
+-    // Texture position at the start of the first run.
+-    float rw = 1.f / z;
+-    float u0 = uw * rw * tw, v0 = vw * rw * th;
+-
+     while (x < xEnd) {
+         const int n = std::min(kSpan, xEnd - x);
++        const float zStart = z;
+         const float zEnd = z + dz * float(n);
+-        const float rwEnd = 1.f / zEnd;
+-        const float u1 = (uw + duw * float(n)) * rwEnd * tw;
+-        const float v1 = (vw + dvw * float(n)) * rwEnd * th;
+-        // Keep the 16.16 values small: drop whole texture repeats.
+-        const float bu = std::floor(u0 / tw) * tw, bv = std::floor(v0 / th) * th;
+-        uint32_t u = uint32_t(fix(u0 - bu)), v = uint32_t(fix(v0 - bv));
+-        const uint32_t du = uint32_t(fix((u1 - u0) / float(n)));
+-        const uint32_t dv = uint32_t(fix((v1 - v0) / float(n)));
++        int i = 0;
++        if (depthTest) {
++            while (i < n && !(z > zrow[x + i])) {
++                z += dz;
++                ++i;
++            }
++        }
++        if (i < n) {
++            if (!ready) {
++                ready = true;
++                r0 = fix(f[3]), g0 = fix(f[4]), b0 = fix(f[5]), a0 = fix(f[6]);
++                dr = fix(dfdx[3]), dg = fix(dfdx[4]), db = fix(dfdx[5]);
++                da = fix(dfdx[6]);
++                // Fog as 0..256 in 16.16, clamped per pixel.
++                fog0 = fix(f[7] * 256.f);
++                dfog = fix(dfdx[7] * 256.f);
++                fogR = clampByte(st.fogR), fogG = clampByte(st.fogG);
++                fogB = clampByte(st.fogB);
++            }
++            const float rw = 1.f / zStart, rwEnd = 1.f / zEnd;
++            const float u0 = uw * rw * tw, v0 = vw * rw * th;
++            const float u1 = (uw + duw * float(n)) * rwEnd * tw;
++            const float v1 = (vw + dvw * float(n)) * rwEnd * th;
++            // Keep the 16.16 values small: drop whole texture repeats.
++            const float bu = std::floor(u0 / tw) * tw, bv = std::floor(v0 / th) * th;
++            const uint32_t du = uint32_t(fix((u1 - u0) / float(n)));
++            const uint32_t dv = uint32_t(fix((v1 - v0) / float(n)));
++            uint32_t u = uint32_t(fix(u0 - bu)) + du * uint32_t(i);
++            uint32_t v = uint32_t(fix(v0 - bv)) + dv * uint32_t(i);
++            const int steps = x + i - xStart;
++            int32_t r = ahead(r0, dr, steps), g = ahead(g0, dg, steps),
++                    b = ahead(b0, db, steps), a = ahead(a0, da, steps),
++                    fog = ahead(fog0, dfog, steps);
+ 
+-        for (int i = 0; i < n; ++i, ++x) {
+-            if (!st.depthTest || z > zrow[x]) {
+-                const uint32_t i =
++            for (;;) {
++                const uint32_t texel =
+                     (((v >> 16) & maskV) << shiftW) | ((u >> 16) & maskU);
+-                const uint32_t t = (Paletted ? palette[indices[i]] : texels[i]) | alphaOnly;
++                const uint32_t t =
++                    (Paletted ? palette[indices[texel]] : texels[texel]) | alphaOnly;
+                 const int ta = int(t >> 24);
+                 const int va = std::clamp<int32_t>(a >> 16, 0, 255);
+                 if (va * ta > 255 * 1) {  // the shader discards alpha <= 1/255
+@@ -132,12 +162,12 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
+                     cr += ((fogR - cr) * fg) >> 8;
+                     cg += ((fogG - cg) * fg) >> 8;
+                     cb += ((fogB - cb) * fg) >> 8;
+-                    if (st.blend != Blend::None) {
+-                        const uint16_t d = crow[x];
++                    if (blend != Blend::None) {
++                        const uint16_t d = crow[x + i];
+                         const int dr8 = ((d >> 11) & 0x1F) * 255 / 31;
+                         const int dg8 = ((d >> 5) & 0x3F) * 255 / 63;
+                         const int db8 = (d & 0x1F) * 255 / 31;
+-                        if (st.blend == Blend::Alpha) {
++                        if (blend == Blend::Alpha) {
+                             const int sa = (va * ta * 257) >> 16;
+                             cr = (cr * sa + dr8 * (255 - sa)) / 255;
+                             cg = (cg * sa + dg8 * (255 - sa)) / 255;
+@@ -148,28 +178,45 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
+                             cb = std::min(255, cb + db8);
+                         }
+                     }
+-                    crow[x] = pack565(cr, cg, cb);
+-                    if (st.depthWrite) {
+-                        zrow[x] = z;
++                    crow[x + i] = pack565(cr, cg, cb);
++                    if (depthWrite) {
++                        zrow[x + i] = z;
+                     }
+-                    stats.pixels++;
++                    ++drawn;
++                }
++                // To the next visible pixel of this run.
++                int skip = 0;
++                do {
++                    z += dz;
++                    ++i;
++                    ++skip;
++                } while (i < n && depthTest && !(z > zrow[x + i]));
++                if (i >= n) break;
++                if (skip == 1) {
++                    u += du;
++                    v += dv;
++                    r += dr;
++                    g += dg;
++                    b += db;
++                    a += da;
++                    fog += dfog;
++                } else {
++                    u += du * uint32_t(skip);
++                    v += dv * uint32_t(skip);
++                    r = ahead(r, dr, skip);
++                    g = ahead(g, dg, skip);
++                    b = ahead(b, db, skip);
++                    a = ahead(a, da, skip);
++                    fog = ahead(fog, dfog, skip);
+                 }
+             }
+-            z += dz;
+-            u += du;
+-            v += dv;
+-            r += dr;
+-            g += dg;
+-            b += db;
+-            a += da;
+-            fog += dfog;
+         }
++        x += n;
+         uw += duw * float(n);
+         vw += dvw * float(n);
+         z = zEnd;  // no drift across runs
+-        u0 = u1;
+-        v0 = v1;
+     }
++    stats.pixels += drawn;
+ }
+ 
+ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
+-- 
+2.56.1
+

@@ -1,0 +1,30 @@
+From 752ab4c6628c7b64a52f53db9c88efad8f0b8a00 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Wed, 16 Dec 2026 15:46:02 +0100
+Subject: [PATCH 28/29] RW_TICK_HZ: the number of world ticks a second as a
+ build setting
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwgame/game.hpp | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/rwgame/game.hpp b/rwgame/game.hpp
+index 0a8064fe..5a13c0e0 100644
+--- a/rwgame/game.hpp
++++ b/rwgame/game.hpp
+@@ -1,6 +1,10 @@
+ #ifndef GAME_HPP
+ #define GAME_HPP
+ 
+-#define GAME_TIMESTEP (1.f / 60.f)
++/// World ticks a second. 60 is upstream's; a slow machine can build with 30.
++#ifndef RW_TICK_HZ
++#define RW_TICK_HZ 60
++#endif
++#define GAME_TIMESTEP (1.f / float(RW_TICK_HZ))
+ 
+ #endif  // GAME_HPP
+-- 
+2.56.1
+

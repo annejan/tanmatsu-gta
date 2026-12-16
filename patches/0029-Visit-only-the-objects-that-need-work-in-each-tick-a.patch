@@ -1,0 +1,288 @@
+From 6c989643c442d2a8c87553b328c79474561d4d46 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Wed, 16 Dec 2026 15:46:02 +0100
+Subject: [PATCH 29/29] Visit only the objects that need work in each tick and
+ frame
+
+The tick and the physics callback each went through all 8689 map
+instances, the tick to call an empty function. GameWorld now keeps the
+objects that are not instances, and the instances that are streamed in.
+With a simulated 256 KB cache a tick goes from about 51,500 misses to
+15,800.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/engine/GameWorld.cpp       | 32 +++++++++++++++++--------
+ rwengine/src/engine/GameWorld.hpp       | 13 ++++++++++
+ rwengine/src/items/Weapon.cpp           |  2 +-
+ rwengine/src/objects/InstanceObject.cpp | 25 ++++++++++++++++++-
+ rwengine/src/objects/InstanceObject.hpp |  4 ++++
+ rwengine/src/render/GameRenderer.cpp    |  9 +++++--
+ rwgame/RWGame.cpp                       | 10 +++++---
+ 7 files changed, 78 insertions(+), 17 deletions(-)
+
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index 57b8520e..42aa324b 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -178,7 +178,7 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
+         auto ptr = instance.get();
+ 
+         instancePool.insert(std::move(instance));
+-        allObjects.push_back(ptr);
++        addObject(ptr);
+ 
+         modelInstances.emplace(oi->name, ptr);
+ 
+@@ -254,7 +254,7 @@ CutsceneObject* GameWorld::createCutsceneObject(const uint16_t id,
+     auto ptr = instance.get();
+ 
+     cutscenePool.insert(std::move(instance));
+-    allObjects.push_back(ptr);
++    addObject(ptr);
+ 
+     return ptr;
+ }
+@@ -338,7 +338,7 @@ VehicleObject* GameWorld::createVehicle(const uint16_t id, const glm::vec3& pos,
+     vehicle->setGameObjectID(gid);
+ 
+     vehiclePool.insert(std::move(vehicle));
+-    allObjects.push_back(ptr);
++    addObject(ptr);
+ 
+     return ptr;
+ }
+@@ -362,7 +362,7 @@ CharacterObject* GameWorld::createPedestrian(const uint16_t id,
+     auto ptr = ped.get();
+     ped->setGameObjectID(gid);
+     pedestrianPool.insert(std::move(ped));
+-    allObjects.push_back(ptr);
++    addObject(ptr);
+     return ptr;
+ }
+ 
+@@ -392,7 +392,7 @@ CharacterObject* GameWorld::createPlayer(const glm::vec3& pos,
+     ped->setLifetime(GameObject::PlayerLifetime);
+     players.push_back(controller);
+     pedestrianPool.insert(std::move(ped));
+-    allObjects.push_back(ptr);
++    addObject(ptr);
+     return ptr;
+ }
+ 
+@@ -444,7 +444,7 @@ PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type) {
+     auto ptr = pickup.get();
+ 
+     pickupPool.insert(std::move(pickup));
+-    allObjects.push_back(ptr);
++    addObject(ptr);
+ 
+     return ptr;
+ }
+@@ -528,7 +528,19 @@ GameObject* GameWorld::getBlipTarget(const BlipData& blip) const {
+     }
+ }
+ 
++void GameWorld::addObject(GameObject* object) {
++    allObjects.push_back(object);
++    if (object->type() != GameObject::Instance) {
++        dynamicObjects.push_back(object);
++    }
++}
++
+ void GameWorld::destroyObject(GameObject* object) {
++    if (object->type() != GameObject::Instance) {
++        dynamicObjects.erase(std::remove(dynamicObjects.begin(),
++                                         dynamicObjects.end(), object),
++                             dynamicObjects.end());
++    }
+     if (streamer && object->type() == GameObject::Instance) {
+         streamer->remove(static_cast<InstanceObject*>(object));
+     }
+@@ -784,10 +796,10 @@ void GameWorld::PhysicsTickCallback(btDynamicsWorld* physWorld,
+         object->tickPhysics(timeStep);
+     }
+ 
+-    RW_PROFILE_COUNTER_SET("physicsTick/instancePool", world->instancePool.objects.size());
+-    for (auto& p : world->instancePool.objects) {
+-        auto object = static_cast<InstanceObject*>(p.second.get());
+-        object->tickPhysics(timeStep);
++    RW_PROFILE_COUNTER_SET("physicsTick/activeInstances", world->activeInstances.size());
++    // Only instances with a body have physics.
++    for (std::size_t i = 0; i < world->activeInstances.size(); ++i) {
++        world->activeInstances[i]->tickPhysics(timeStep);
+     }
+ }
+ 
+diff --git a/rwengine/src/engine/GameWorld.hpp b/rwengine/src/engine/GameWorld.hpp
+index fa9ab82b..0c7e1679 100644
+--- a/rwengine/src/engine/GameWorld.hpp
++++ b/rwengine/src/engine/GameWorld.hpp
+@@ -283,6 +283,19 @@ public:
+      */
+     std::vector<GameObject*> allObjects;
+ 
++    /**
++     * The parts of allObjects that need work in every tick and frame. Most
++     * map instances are streamed out and need none: visiting all of them
++     * costs a cache miss or more each.
++     */
++    /// Every object that is not an InstanceObject, in order of creation.
++    std::vector<GameObject*> dynamicObjects;
++    /// The instances with an atomic or a body; they keep this list themselves.
++    std::vector<InstanceObject*> activeInstances;
++
++    /// Adds an object that is already in its pool.
++    void addObject(GameObject* object);
++
+     ObjectPool pedestrianPool;
+     ObjectPool instancePool;
+     ObjectPool vehiclePool;
+diff --git a/rwengine/src/items/Weapon.cpp b/rwengine/src/items/Weapon.cpp
+index 0fa59823..310d390a 100644
+--- a/rwengine/src/items/Weapon.cpp
++++ b/rwengine/src/items/Weapon.cpp
+@@ -51,7 +51,7 @@ void Weapon::fireProjectile(WeaponData* weapon, CharacterObject* owner,
+ 
+     auto& pool = owner->engine->getTypeObjectPool(ptr);
+     pool.insert(std::move(projectile));
+-    owner->engine->allObjects.push_back(ptr);
++    owner->engine->addObject(ptr);
+ }
+ 
+ void Weapon::meleeHit(WeaponData* weapon, CharacterObject* character) {
+diff --git a/rwengine/src/objects/InstanceObject.cpp b/rwengine/src/objects/InstanceObject.cpp
+index de2a5d1a..60fe8b97 100644
+--- a/rwengine/src/objects/InstanceObject.cpp
++++ b/rwengine/src/objects/InstanceObject.cpp
+@@ -1,5 +1,6 @@
+ #include "objects/InstanceObject.hpp"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <string>
+ 
+@@ -64,7 +65,27 @@ InstanceObject::InstanceObject(GameWorld* engine, const glm::vec3& pos,
+     }
+ }
+ 
+-InstanceObject::~InstanceObject() = default;
++InstanceObject::~InstanceObject() {
++    if (active_) {
++        atomic_.reset();
++        body.reset();
++        updateActive();
++    }
++}
++
++void InstanceObject::updateActive() {
++    const bool active = atomic_ || body;
++    if (active == active_) {
++        return;
++    }
++    active_ = active;
++    auto& list = engine->activeInstances;
++    if (active) {
++        list.push_back(this);
++    } else {
++        list.erase(std::find(list.begin(), list.end(), this));
++    }
++}
+ 
+ void InstanceObject::tick(float dt) {
+     RW_UNUSED(dt);
+@@ -176,6 +197,7 @@ void InstanceObject::changeModel(BaseModelInfo* incoming, int atomicNumber) {
+             body->createPhysicsBody(this, collision, dynamics);
+         }
+     }
++    updateActive();
+ }
+ 
+ void InstanceObject::setPosition(const glm::vec3& pos) {
+@@ -219,6 +241,7 @@ void InstanceObject::streamOut() {
+     body.reset();
+     atomic_.reset();
+     setModel(ClumpPtr{});
++    updateActive();
+ }
+ 
+ void InstanceObject::setStatic(bool s) {
+diff --git a/rwengine/src/objects/InstanceObject.hpp b/rwengine/src/objects/InstanceObject.hpp
+index 8a152a86..2de83299 100644
+--- a/rwengine/src/objects/InstanceObject.hpp
++++ b/rwengine/src/objects/InstanceObject.hpp
+@@ -21,6 +21,7 @@ class InstanceObject final : public GameObject {
+     bool floating = false;
+     bool static_ = false;
+     bool usePhysics = false;
++    bool active_ = false;  // in GameWorld::activeInstances
+     int changeAtomic = -1;
+ 
+     /**
+@@ -28,6 +29,9 @@ class InstanceObject final : public GameObject {
+      */
+     AtomicPtr atomic_;
+ 
++    /// Keep GameWorld::activeInstances right after atomic_ or body changed.
++    void updateActive();
++
+ public:
+     glm::vec3 scale;
+     std::unique_ptr<CollisionInstance> body;
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index d253f263..283399d4 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -23,6 +23,7 @@
+ #include "engine/GameState.hpp"
+ #include "engine/GameWorld.hpp"
+ #include "loaders/WeatherLoader.hpp"
++#include "objects/InstanceObject.hpp"
+ #include "objects/GameObject.hpp"
+ #include "render/ObjectRenderer.hpp"
+ #include "render/GameShaders.hpp"
+@@ -400,14 +401,18 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
+     // run in parallel with a good threading system.
+     RenderList renderList;
+     // Naive optimisation, assume 50% hitrate
+-    renderList.reserve(static_cast<size_t>(world->allObjects.size() * 0.5f));
++    renderList.reserve(world->activeInstances.size() +
++                       world->dynamicObjects.size());
+ 
+     ObjectRenderer objectRenderer(_renderWorld,
+                                   (cullOverride ? cullingCamera : _camera),
+                                   _renderAlpha);
+ 
+     // World Objects
+-    for (auto object : world->allObjects) {
++    for (auto object : world->activeInstances) {
++        objectRenderer.buildRenderList(object, renderList);
++    }
++    for (auto object : world->dynamicObjects) {
+         objectRenderer.buildRenderList(object, renderList);
+     }
+ 
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index e43d29a9..25b480e6 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -767,9 +767,13 @@ void RWGame::tickObjects(float dt) const {
+ 
+     {
+         RW_PROFILE_SCOPEC("allObjects", MP_HOTPINK1);
+-        RW_PROFILE_COUNTER_SET("tickObjects/allObjects", world->allObjects.size());
+-        for (auto &object : world->allObjects) {
+-            object->tick(dt);
++        RW_PROFILE_COUNTER_SET("tickObjects/dynamicObjects", world->dynamicObjects.size());
++        // An InstanceObject's tick() does nothing. A tick can add objects (a
++        // shot adds a projectile): they get their first tick next time.
++        auto& objects = world->dynamicObjects;
++        const std::size_t count = objects.size();
++        for (std::size_t i = 0; i < count && i < objects.size(); ++i) {
++            objects[i]->tick(dt);
+         }
+     }
+ 
+-- 
+2.56.1
+

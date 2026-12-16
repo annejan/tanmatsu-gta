@@ -1,7 +1,7 @@
 From fb3cbcdddbd69a82dc7ae1e9f7c8b6a980bc3345 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 02:14:09 +0100
-Subject: [PATCH 22/26] getWaterIndexAt: land cells give NO_WATER_INDEX
+Subject: [PATCH 22/29] getWaterIndexAt: land cells give NO_WATER_INDEX
 
 waterpro.dat marks land with 128; characters and vehicles on land then read
 past the 48 water heights (found with AddressSanitizer).
