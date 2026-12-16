@@ -64,3 +64,20 @@ set_property(SOURCE ${rwcore_srcs} ${rwengine_srcs} ${rwgame_srcs}
     ${GEN}/GitSHA1.cpp APPEND PROPERTY COMPILE_OPTIONS -w)
 target_compile_options(${COMPONENT_LIB} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17> -O2)
+
+# Small instead of fast for code that does not run every frame in a loop: an
+# app slot is a whole number of 64 KB pages. Source options come after the
+# target's -O2, so -Os wins.
+set(cold_srcs ${rwgame_srcs})
+list(FILTER cold_srcs INCLUDE REGEX "/states/|RWConfig|/main\\.cpp$")
+list(APPEND cold_srcs
+    ${RW}/rwengine/src/script/modules/GTA3Module.cpp
+    ${RW}/rwengine/src/engine/SaveGame.cpp
+    ${RW}/rwengine/src/loaders/LoaderIDE.cpp
+    ${RW}/rwengine/src/loaders/LoaderIPL.cpp)
+foreach(src ${cold_srcs})
+    if(NOT EXISTS ${src})
+        message(FATAL_ERROR "cold_srcs: ${src} does not exist")
+    endif()
+endforeach()
+set_property(SOURCE ${cold_srcs} APPEND PROPERTY COMPILE_OPTIONS -Os)
