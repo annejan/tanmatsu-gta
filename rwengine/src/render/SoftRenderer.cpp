@@ -3,6 +3,7 @@
 #include <cmath>
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 
 #include <data/Clump.hpp>
@@ -15,6 +16,11 @@ SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
 }
 
 namespace {
+// What drawParts() hands out. Static, so they sit in internal RAM on the
+// badge; only one drawList() runs at a time.
+std::atomic<unsigned> nextPart;
+std::atomic<unsigned> nextWorker;
+
 bool softTexture(const TextureData* td, soft::Texture& out) {
     if (!td || td->cpu.empty()) {
         return false;
@@ -58,8 +64,68 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
     rasterizer.clearRows(skyRows.data());
 }
 
-void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
-                        const Renderer::DrawParameters& p) {
+void SoftRenderer::drawList(const Renderer::RenderList& list) {
+    const Renderer::RenderInstruction* next = list.data();
+    const Renderer::RenderInstruction* const end = next + list.size();
+    while (next != end) {
+        partCount = 0;
+        while (next != end && partCount < kParts) {
+            Part& part = parts[partCount++];
+            if (!part.batch) {
+                part.batch = std::make_unique<soft::Batch>(rasterizer.width(),
+                                                           rasterizer.height());
+            }
+            part.first = next;
+            // Strips have about one triangle per index; lists a third.
+            std::size_t indices = 0;
+            do {
+                indices += next->drawInfo.count;
+                ++next;
+            } while (next != end &&
+                     indices + next->drawInfo.count <= kPartTriangles);
+            part.last = next;
+        }
+        nextPart = 0;
+        nextWorker = 0;
+        auto job = [](void* self) { static_cast<SoftRenderer*>(self)->drawParts(); };
+        if (soft::Rasterizer::parallel) {
+            soft::Rasterizer::parallel(job, this);
+        } else {
+            job(this);
+        }
+        soft::Batch* batches[kParts];
+        for (std::size_t i = 0; i < partCount; ++i) {
+            batches[i] = parts[i].batch.get();
+        }
+        rasterizer.draw(batches, partCount);
+    }
+    for (Worker& worker : workers) {
+        stats.draws += worker.stats.draws;
+        stats.trianglesIn += worker.stats.trianglesIn;
+        stats.trianglesDrawn += worker.stats.trianglesDrawn;
+        worker.stats = {};
+    }
+}
+
+void SoftRenderer::drawParts() {
+    const unsigned me = nextWorker.fetch_add(1);
+    if (me >= sizeof(workers) / sizeof(workers[0])) {
+        return;
+    }
+    Worker& worker = workers[me];
+    for (;;) {
+        const unsigned i = nextPart.fetch_add(1);
+        if (i >= partCount) break;
+        worker.out = parts[i].batch.get();
+        for (auto ri = parts[i].first; ri != parts[i].last; ++ri) {
+            draw(worker, ri->model, ri->dbuff, ri->drawInfo);
+        }
+    }
+}
+
+void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+                        DrawBuffer* dbuff,
+                        const Renderer::DrawParameters& p) const {
     if (!dbuff || dbuff->soft.indices.empty()) {
         return;  // not a world mesh (sky, particles, 2D)
     }
@@ -69,6 +135,10 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
     if (p.start + p.count > mesh.indices.size()) {
         return;
     }
+    Stats& stats = worker.stats;
+    auto& cache = worker.cache;
+    auto& cacheStamp = worker.cacheStamp;
+    uint32_t& stamp = worker.stamp;
     stats.draws++;
 
     if (cache.size() < vertexCount) {
@@ -102,7 +172,7 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
     st.fogG = scene.fogColour.g * 255.f;
     st.fogB = scene.fogColour.b * 255.f;
 
-    rasterizer.setState(st);
+    worker.out->setState(st);
 
     const glm::mat4 mvp = viewProjection * model;
     const glm::vec4 material = glm::vec4(p.colour) * (1.f / 255.f);
@@ -140,14 +210,14 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
             if (i & 1) std::swap(i1, i2);
             stats.trianglesIn++;
-            triangle(fetch(i0), fetch(i1), fetch(i2));
+            triangle(*worker.out, stats, fetch(i0), fetch(i1), fetch(i2));
         }
     } else {
         for (size_t i = 0; i + 2 < p.count; i += 3) {
             const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
             stats.trianglesIn++;
-            triangle(fetch(i0), fetch(i1), fetch(i2));
+            triangle(*worker.out, stats, fetch(i0), fetch(i1), fetch(i2));
         }
     }
 }
@@ -168,8 +238,9 @@ soft::Vertex SoftRenderer::project(const ClipVertex& v) const {
     return out;
 }
 
-void SoftRenderer::triangle(const ClipVertex& a, const ClipVertex& b,
-                            const ClipVertex& c) {
+template <class Out>
+void SoftRenderer::triangle(Out& out, Stats& stats, const ClipVertex& a,
+                            const ClipVertex& b, const ClipVertex& c) const {
     // Trivial rejects against the side, top, bottom and far planes.
     auto outside = [&](int axis, float sign) {
         return sign * a.clip[axis] > a.clip.w && sign * b.clip[axis] > b.clip.w &&
@@ -193,7 +264,7 @@ void SoftRenderer::triangle(const ClipVertex& a, const ClipVertex& b,
     }
     if (insideCount == 3) {
         stats.trianglesDrawn++;
-        rasterizer.triangle(project(a), project(b), project(c));
+        out.triangle(project(a), project(b), project(c));
         return;
     }
 
@@ -218,7 +289,7 @@ void SoftRenderer::triangle(const ClipVertex& a, const ClipVertex& b,
     const soft::Vertex v0 = project(poly[0]);
     for (int i = 1; i + 1 < n; ++i) {
         stats.trianglesDrawn++;
-        rasterizer.triangle(v0, project(poly[i]), project(poly[i + 1]));
+        out.triangle(v0, project(poly[i]), project(poly[i + 1]));
     }
 }
 
@@ -278,8 +349,8 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
             const ClipVertex c11 = corner(ax + tile, ay + tile, h);
             const ClipVertex c01 = corner(ax, ay + tile, h);
             stats.trianglesIn += 2;
-            triangle(c00, c10, c11);
-            triangle(c00, c11, c01);
+            triangle(rasterizer, stats, c00, c10, c11);
+            triangle(rasterizer, stats, c00, c11, c01);
         }
     }
 }

@@ -16,8 +16,8 @@
  * blend mode. Texture coordinates are perspective-correct; colour and fog
  * are interpolated in screen space.
  *
- * Triangles are collected first and drawn by flush(), in bands of kBandRows
- * rows. A band's colour and depth stay in the cache while all its triangles
+ * Triangles are collected in a Batch first and drawn later, in bands of
+ * kBandRows rows. A band's colour and depth stay in the cache while all its triangles
  * are drawn, and two cores can draw different bands at the same time. Within
  * a band the triangles keep their order, so the picture is the same as when
  * each one is drawn at once.
@@ -55,6 +55,58 @@ struct Vertex {
     float fog;           ///< 0 (none) .. 1 (fog colour only)
 };
 
+/// Triangles that wait to be drawn. Different batches can be filled on
+/// different cores at the same time.
+class Batch {
+public:
+    Batch(int width, int height);
+
+    /// The state of the triangles that follow. The texture's texels must
+    /// stay in place until the batch is drawn; the Texture itself is copied.
+    void setState(const State& state);
+
+    void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2);
+
+    std::size_t size() const {
+        return count;
+    }
+    void clear();
+
+    static constexpr int kBandRows = 16;
+    static constexpr std::size_t kMaxTriangles = 0xFFFF;
+
+private:
+    friend class Rasterizer;
+    static constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
+
+    /// A triangle that waits: the plane of each attribute, and the corners
+    /// from top to bottom. One cache line of the ESP32-P4.
+    struct alignas(128) Waiting {
+        float f0[kAttributes], dfdx[kAttributes], dfdy[kAttributes];
+        float ax, ay, bx, by, cx, cy;
+        uint16_t state;
+        uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
+        bool opaque;     ///< alpha is 255 at all corners
+    };
+    struct WaitingState {
+        State st;
+        Texture texture;
+        bool textured;
+        bool powerOfTwo;
+        uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
+        /// Nothing but texture, colour and fog: no blending, depth on.
+        bool plain;
+    };
+
+    void grow();
+
+    int w, h;
+    std::unique_ptr<Waiting[]> waiting;  ///< not cleared
+    std::size_t count = 0, capacity = 0;
+    std::vector<WaitingState> states;
+    std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
+};
+
 class Rasterizer {
 public:
     Rasterizer(int width, int height);
@@ -79,24 +131,25 @@ public:
     /// that still wait are dropped: they would be painted over.
     void clearRows(const uint16_t* rowColours);
 
-    /// The state of the triangles that follow. The texture's texels must
-    /// stay in place until the next flush(); the Texture itself is copied.
+    /// As Batch, in a batch of the rasteriser's own.
     void setState(const State& state);
-
     void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2);
 
-    /// Draw everything that waits.
+    /// Draw everything that waits in the own batch.
     void flush();
+
+    /// Draw the own batch, then these in their order, and empty them.
+    void draw(Batch* const* batches, std::size_t n);
 
     struct Stats {
         uint64_t triangles = 0;  ///< with at least one row on the screen
         uint64_t pixels = 0;
-        uint64_t flushUs = 0;    ///< time spent in flush()
+        uint64_t flushUs = 0;    ///< time spent drawing
     };
     Stats stats;
 
     /// Runs job(arg) on every core that may draw, and returns when all of
-    /// them are done. Null: flush() draws everything on the calling core.
+    /// them are done. Null: one core does everything.
     using Parallel = void (*)(void (*job)(void*), void* arg);
     static Parallel parallel;
 
@@ -105,28 +158,11 @@ public:
     }
 
 private:
-    static constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
-    static constexpr int kBandRows = 16;
-    static constexpr size_t kMaxTriangles = 4096;
-
-    /// A triangle that waits: the plane of each attribute, and the corners
-    /// from top to bottom. One cache line of the ESP32-P4.
-    struct alignas(128) Waiting {
-        float f0[kAttributes], dfdx[kAttributes], dfdy[kAttributes];
-        float ax, ay, bx, by, cx, cy;
-        uint16_t state;
-        uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
-        bool opaque;     ///< alpha is 255 at all corners
-    };
-    struct WaitingState {
-        State st;
-        Texture texture;
-        bool textured;
-        bool powerOfTwo;
-        uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
-        /// Nothing but texture, colour and fog: no blending, depth on.
-        bool plain;
-    };
+    static constexpr int kAttributes = Batch::kAttributes;
+    static constexpr int kBandRows = Batch::kBandRows;
+    static constexpr std::size_t kOwnTriangles = 4096;
+    using Waiting = Batch::Waiting;
+    using WaitingState = Batch::WaitingState;
 
     void drawBands();
     uint64_t drawBand(int band) const;
@@ -149,11 +185,9 @@ private:
     // own rows.
     mutable std::vector<uint16_t> fb;
     mutable std::vector<float> zb;
-    std::unique_ptr<Waiting[]> waiting;  ///< kMaxTriangles, not cleared
-    size_t waitingCount = 0;
-    std::vector<WaitingState> states;
-    std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
-    std::vector<uint16_t> clearColours;       ///< per row
+    Batch own;
+    std::vector<Batch*> drawing;         ///< what drawBands() draws
+    std::vector<uint16_t> clearColours;  ///< per row
     bool clearWaiting = false;
 };
 

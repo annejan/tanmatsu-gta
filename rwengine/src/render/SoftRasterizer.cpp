@@ -43,33 +43,29 @@ int wrap(int i, int n) {
 }
 }  // namespace
 
-Rasterizer::Parallel Rasterizer::parallel = nullptr;
-
-Rasterizer::Rasterizer(int width, int height)
-    : w(width)
-    , h(height)
-    , fb(size_t(width) * height)
-    , zb(size_t(width) * height)
-    , bins(size_t(height + kBandRows - 1) / kBandRows)
-    , clearColours(size_t(height)) {
-    waiting.reset(new Waiting[kMaxTriangles]);
+Batch::Batch(int width, int height)
+    : w(width), h(height), bins(std::size_t(height + kBandRows - 1) / kBandRows) {
     setState({});
 }
 
-void Rasterizer::clearRows(const uint16_t* rowColours) {
-    std::copy(rowColours, rowColours + h, clearColours.begin());
-    clearWaiting = true;
-    if (waitingCount) {
-        waitingCount = 0;
-        for (auto& bin : bins) bin.clear();
-        states.erase(states.begin(), states.end() - 1);
+void Batch::clear() {
+    if (!count) {
+        return;
     }
+    count = 0;
+    for (auto& bin : bins) bin.clear();
+    states.erase(states.begin(), states.end() - 1);
 }
 
-void Rasterizer::setState(const State& st) {
-    if (states.size() >= 0xFFFF) {
-        flush();
-    }
+void Batch::grow() {
+    const std::size_t more = std::min(kMaxTriangles, std::max<std::size_t>(1024, capacity * 2));
+    std::unique_ptr<Waiting[]> bigger(new Waiting[more]);
+    std::copy(waiting.get(), waiting.get() + count, bigger.get());
+    waiting = std::move(bigger);
+    capacity = more;
+}
+
+void Batch::setState(const State& st) {
     WaitingState s;
     s.st = st;
     const Texture* tex = st.texture;
@@ -84,17 +80,56 @@ void Rasterizer::setState(const State& st) {
     s.shiftW = s.powerOfTwo ? uint8_t(__builtin_ctz(unsigned(tex->width))) : 0;
     s.plain = s.powerOfTwo && st.blend == Blend::None && st.depthTest &&
               st.depthWrite && !st.alphaOnly;
-    // A state that no triangle used makes room for this one.
+    // A state that no triangle used makes room for this one, so there are
+    // never more states than triangles, plus one.
     if (!states.empty() &&
-        (!waitingCount || waiting[waitingCount - 1].state != states.size() - 1)) {
+        (!count || waiting[count - 1].state != states.size() - 1)) {
         states.back() = s;
     } else {
         states.push_back(s);
     }
 }
 
+Rasterizer::Parallel Rasterizer::parallel = nullptr;
+
+Rasterizer::Rasterizer(int width, int height)
+    : w(width)
+    , h(height)
+    , fb(size_t(width) * height)
+    , zb(size_t(width) * height)
+    , own(width, height)
+    , clearColours(size_t(height)) {
+}
+
+void Rasterizer::clearRows(const uint16_t* rowColours) {
+    std::copy(rowColours, rowColours + h, clearColours.begin());
+    clearWaiting = true;
+    own.clear();
+}
+
+void Rasterizer::setState(const State& state) {
+    own.setState(state);
+}
+
+void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
+                          const Vertex& v2) {
+    if (own.size() >= kOwnTriangles) {
+        flush();
+    }
+    own.triangle(v0, v1, v2);
+}
+
 void Rasterizer::flush() {
-    if (!waitingCount && !clearWaiting) {
+    draw(nullptr, 0);
+}
+
+void Rasterizer::draw(Batch* const* batches, std::size_t n) {
+    drawing.clear();
+    if (own.size()) drawing.push_back(&own);
+    for (std::size_t i = 0; i < n; ++i) {
+        if (batches[i]->size()) drawing.push_back(batches[i]);
+    }
+    if (drawing.empty() && !clearWaiting) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
@@ -108,9 +143,10 @@ void Rasterizer::flush() {
     }
     stats.pixels += pixelsDrawn;
     clearWaiting = false;
-    waitingCount = 0;
-    for (auto& bin : bins) bin.clear();
-    states.erase(states.begin(), states.end() - 1);
+    for (Batch* batch : drawing) {
+        stats.triangles += batch->size();
+        batch->clear();
+    }
     stats.flushUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
                                   std::chrono::steady_clock::now() - start)
                                   .count());
@@ -120,7 +156,7 @@ void Rasterizer::drawBands() {
     uint32_t drawn = 0;
     for (;;) {
         const int band = nextBand.fetch_add(1);
-        if (band >= int(bins.size())) break;
+        if (band * kBandRows >= h) break;
         drawn += uint32_t(drawBand(band));
     }
     pixelsDrawn += drawn;
@@ -135,17 +171,19 @@ uint64_t Rasterizer::drawBand(int band) const {
         std::fill_n(zb.begin() + size_t(top) * w, size_t(bottom - top) * w, 0.f);
     }
     uint64_t drawn = 0;
-    int current = -1;
-    WaitingState state;
-    for (const uint16_t i : bins[size_t(band)]) {
-        const Waiting& t = waiting[i];
-        if (t.state != current) {
-            current = t.state;
-            state = states[t.state];
-            state.st.texture = &state.texture;
+    for (const Batch* batch : drawing) {
+        int current = -1;
+        WaitingState state;
+        for (const uint16_t i : batch->bins[size_t(band)]) {
+            const Waiting& t = batch->waiting[i];
+            if (t.state != current) {
+                current = t.state;
+                state = batch->states[t.state];
+                state.st.texture = &state.texture;
+            }
+            drawn += rows(state, t, std::max(top, firstRow(t.ay)),
+                          std::min(bottom, firstRow(t.cy)));
         }
-        drawn += rows(state, t, std::max(top, firstRow(t.ay)),
-                      std::min(bottom, firstRow(t.cy)));
     }
     return drawn;
 }
@@ -485,8 +523,7 @@ uint64_t Rasterizer::plainSpan(const WaitingState& state, const Waiting& t,
     return drawn;
 }
 
-void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
-                          const Vertex& v2) {
+void Batch::triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
     const float area =
         (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
     if (std::fabs(area) < 1e-6f) {
@@ -505,12 +542,14 @@ void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
     if (yStart >= yEnd) {
         return;
     }
-    stats.triangles++;
-    if (waitingCount >= kMaxTriangles) {
-        flush();
+    if (count >= capacity) {
+        if (count >= kMaxTriangles) {
+            return;  // the caller keeps batches far below this
+        }
+        grow();
     }
 
-    const uint16_t index = uint16_t(waitingCount++);
+    const uint16_t index = uint16_t(count++);
     Waiting& t = waiting[index];
     t.state = uint16_t(states.size() - 1);
     t.ax = a->x, t.ay = a->y, t.bx = b->x, t.by = b->y, t.cx = c->x, t.cy = c->y;

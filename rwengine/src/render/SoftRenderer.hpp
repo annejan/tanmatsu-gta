@@ -1,7 +1,9 @@
 #ifndef _RWENGINE_SOFTRENDERER_HPP_
 #define _RWENGINE_SOFTRENDERER_HPP_
 
+#include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <vector>
 
 #include <glm/glm.hpp>
@@ -27,20 +29,15 @@ public:
     void beginFrame(const Renderer::SceneUniformData& scene,
                     const glm::vec3& skyTop, const glm::vec3& skyBottom);
 
-    void draw(const glm::mat4& model, DrawBuffer* dbuff,
-              const Renderer::DrawParameters& p);
-
     /// The sea and the canals, from OpenRW's 128x128 water table: one flat
     /// quad per tile within fog range, drawn first without depth, as the GL
     /// water pass does.
     void drawWater(const float* heights, const uint8_t* tiles,
                    const TextureData* texture);
 
-    void drawList(const Renderer::RenderList& list) {
-        for (const auto& ri : list) {
-            draw(ri.model, ri.dbuff, ri.drawInfo);
-        }
-    }
+    /// The list in its order. The vertices of different parts of it are
+    /// worked out on all cores, then the pixels.
+    void drawList(const Renderer::RenderList& list);
 
     /// 2D on top of the frame, in window pixels (x right, y down), scaled
     /// to the raster. Colour 0..1, times the texture (or its alpha only).
@@ -82,6 +79,16 @@ public:
 
 private:
     int windowW = 0, windowH = 0;
+    /// What one core needs to turn meshes into triangles.
+    struct ClipVertex;
+    struct Worker {
+        soft::Batch* out = nullptr;
+        Stats stats;
+        std::vector<ClipVertex> cache;
+        std::vector<uint32_t> cacheStamp;
+        uint32_t stamp = 0;
+    };
+
     struct ClipVertex {
         glm::vec4 clip;
         glm::vec2 uv;
@@ -89,8 +96,12 @@ private:
         float fog;
     };
 
-    void triangle(const ClipVertex& a, const ClipVertex& b,
-                  const ClipVertex& c);
+    void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,
+              const Renderer::DrawParameters& p) const;
+    void drawParts();
+    template <class Out>
+    void triangle(Out& out, Stats& stats, const ClipVertex& a,
+                  const ClipVertex& b, const ClipVertex& c) const;
     soft::Vertex project(const ClipVertex& v) const;
 
     soft::Rasterizer rasterizer;
@@ -98,9 +109,19 @@ private:
     glm::mat4 viewProjection{1.f};
 
     std::vector<uint16_t> skyRows;
-    std::vector<ClipVertex> cache;
-    std::vector<uint32_t> cacheStamp;
-    uint32_t stamp = 0;
+
+    /// drawList() cuts the list into parts of about this many triangles and
+    /// draws the pixels after every kParts of them.
+    static constexpr std::size_t kPartTriangles = 1024;
+    static constexpr std::size_t kParts = 8;
+    struct Part {
+        std::unique_ptr<soft::Batch> batch;
+        const Renderer::RenderInstruction* first = nullptr;
+        const Renderer::RenderInstruction* last = nullptr;
+    };
+    Part parts[kParts];
+    std::size_t partCount = 0;
+    Worker workers[2];
 };
 
 #endif
