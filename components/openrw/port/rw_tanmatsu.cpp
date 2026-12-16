@@ -74,7 +74,7 @@ void start_second_core() {
     gSecond.go = xSemaphoreCreateBinary();
     gSecond.done = xSemaphoreCreateBinary();
     if (!gSecond.go || !gSecond.done ||
-        xTaskCreatePinnedToCore(raster_task, "rw-raster", 4096, nullptr, 4,
+        xTaskCreatePinnedToCore(raster_task, "rw-raster", 8192, nullptr, 4,
                                 nullptr, 1) != pdPASS) {
         ESP_LOGW(TAG, "no second core for drawing: not enough internal RAM");
         return;
