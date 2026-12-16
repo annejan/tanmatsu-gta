@@ -261,7 +261,7 @@ private:
             }
             if (inLen_ == 0) return false;
             mp3dec_frame_info_t info;
-            int samples = mp3dec_decode_frame(&dec_, in_, static_cast<int>(inLen_),
+            int samples = mp3dec_decode_frame(&dec_, &work_, in_, static_cast<int>(inLen_),
                                               pcm_, &info);
             size_t consumed = static_cast<size_t>(info.frame_bytes);
             if (consumed == 0) {
@@ -298,6 +298,7 @@ private:
     static constexpr size_t kIn = 16 * 1024;
     FilePtr file_;
     mp3dec_t dec_{};
+    mp3dec_scratch_t work_;  // 16 KB: too large for the audio task's stack
     uint8_t in_[kIn];
     size_t inLen_ = 0;
     bool eof_ = false;
