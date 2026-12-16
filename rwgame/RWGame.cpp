@@ -50,6 +50,55 @@ static constexpr std::array<
                     {GameRenderer::Arrow, "arrow.dff", ""}}};
 
 constexpr float kMaxPhysicsSubSteps = 2;
+
+#ifdef RW_NO_GL
+/// Where the time goes: a log line every 5 seconds, for the badge's SD log.
+struct FrameSplit {
+    using Clock = std::chrono::steady_clock;
+    enum Part { Stream, Physics, State, Objects, Render, Present, Count };
+    float ms[Count]{};
+    float worst = 0.f;
+    int frames = 0;
+    int ticks = 0;
+    Clock::time_point since = Clock::now();
+    Clock::time_point mark = since;
+
+    void start() {
+        mark = Clock::now();
+    }
+    void stop(Part part) {
+        const auto now = Clock::now();
+        ms[part] += std::chrono::duration<float, std::milli>(now - mark).count();
+        mark = now;
+    }
+    void frame(Logger& log, float seconds, unsigned triangles) {
+        ++frames;
+        worst = std::max(worst, seconds * 1000.f);
+        const auto now = Clock::now();
+        const float total =
+            std::chrono::duration<float, std::milli>(now - since).count();
+        if (total < 5000.f) return;
+        const float n = static_cast<float>(frames);
+        const float t = static_cast<float>(std::max(ticks, 1));
+        char line[256];
+        std::snprintf(line, sizeof(line),
+                      "%.1f fps, worst %.0f ms, %.1f ticks a frame; a tick: "
+                      "stream %.1f physics %.1f state %.1f objects %.1f ms; "
+                      "a frame: render %.1f present %.1f ms, %u triangles",
+                      n * 1000.f / total, worst, ticks / n, ms[Stream] / t,
+                      ms[Physics] / t, ms[State] / t, ms[Objects] / t,
+                      ms[Render] / n, ms[Present] / n, triangles);
+        log.info("Frame", line);
+        *this = FrameSplit{};
+    }
+};
+FrameSplit gSplit;
+#define RW_SPLIT_START() gSplit.start()
+#define RW_SPLIT(part) gSplit.stop(FrameSplit::part)
+#else
+#define RW_SPLIT_START() ((void)0)
+#define RW_SPLIT(part) ((void)0)
+#endif
 }  // namespace
 
 #define MOUSE_SENSITIVITY_SCALE 2.5f
@@ -435,17 +484,20 @@ int RWGame::run() {
         lastFrame = currentFrame;
 
         if (!world->isPaused()) {
-            accumulatedTime += frameTime;
-
-            // Clamp frameTime, so we won't freeze completely
+            // Clamp frameTime, so we won't freeze completely. Before the sum:
+            // else the world catches up on every second of a long load, with
+            // no picture until it is done, and never on a slow machine.
             if (frameTime > 0.1f) {
                 frameTime = 0.1f;
             }
+            accumulatedTime += frameTime;
 
             accumulatedTime = tickWorld(deltaTime, accumulatedTime);
         }
 
+        RW_SPLIT_START();
         render(1, frameTime);
+        RW_SPLIT(Render);
 
 #ifdef RW_NO_GL
         if (auto& soft = getRenderer().softRenderer) {
@@ -477,6 +529,16 @@ int RWGame::run() {
         }
 #endif
         getWindow().swap();
+        RW_SPLIT(Present);
+#ifdef RW_NO_GL
+        gSplit.frame(log,
+                     chrono::duration<float>(chrono::steady_clock::now() -
+                                             currentFrame).count(),
+                     getRenderer().softRenderer
+                         ? static_cast<unsigned>(getRenderer()
+                                   .softRenderer->raster().stats.triangles)
+                         : 0);
+#endif
 
         // Make sure the topmost state is the correct state
         stateManager.updateStack();
@@ -497,6 +559,7 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
             break;
         }
 
+        RW_SPLIT_START();
         if (world->streamer) {
             RW_PROFILE_SCOPEC("streamer", MP_DARKORANGE1);
             // Around the player when there is one, so the ground is there
@@ -549,15 +612,23 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
             }
         }
 
+        RW_SPLIT(Stream);
         {
             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
             world->dynamicsWorld->stepSimulation(
                     deltaTimeWithTimeScale, kMaxPhysicsSubSteps, deltaTime);
         }
 
+        RW_SPLIT(Physics);
+
         stateManager.tick(deltaTimeWithTimeScale);
+        RW_SPLIT(State);
 
         tick(deltaTimeWithTimeScale);
+        RW_SPLIT(Objects);
+#ifdef RW_NO_GL
+        ++gSplit.ticks;
+#endif
 
         getState()->swapInputState();
 

@@ -4,6 +4,10 @@
 #include <iostream>
 #include <map>
 
+#ifdef RW_TANMATSU
+#include <esp_log.h>
+#endif
+
 void Logger::log(const std::string& component, Logger::MessageSeverity severity,
                  const std::string& message) {
     LogMessage m{component, severity, message};
@@ -39,6 +43,16 @@ void Logger::verbose(const std::string& component, const std::string& message) {
 }
 
 void StdOutReceiver::messageReceived(const Logger::LogMessage& message) {
+#ifdef RW_TANMATSU
+    // std::cout keeps the console as it was at start-up. ESP-IDF's log also
+    // goes to the SD card, and there it survives a crash.
+    const bool bad = message.severity == Logger::Error;
+    const bool odd = message.severity == Logger::Warning;
+    ESP_LOG_LEVEL(bad ? ESP_LOG_ERROR : odd ? ESP_LOG_WARN : ESP_LOG_INFO,
+                  "openrw", "[%s] %s", message.component.c_str(),
+                  message.message.c_str());
+#else
     std::cout << Logger::messageSeverityName[message.severity] << " ["
               << message.component << "] " << message.message << '\n';
+#endif
 }
