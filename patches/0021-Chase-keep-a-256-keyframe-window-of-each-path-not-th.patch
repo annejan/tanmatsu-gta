@@ -1,0 +1,207 @@
+From 4ed42bff6250acfbb255e4e8896d963d3e454aa7 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Wed, 16 Dec 2026 02:03:55 +0100
+Subject: [PATCH 21/23] Chase: keep a 256-keyframe window of each path, not the
+ whole file
+
+The 14 paths of the opening chase took 3.7 MB for as long as the chase ran.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/data/Chase.cpp | 102 ++++++++++++++++++++++++------------
+ rwengine/src/data/Chase.hpp |  15 +++++-
+ 2 files changed, 82 insertions(+), 35 deletions(-)
+
+diff --git a/rwengine/src/data/Chase.cpp b/rwengine/src/data/Chase.cpp
+index b70c1d89..8fc43271 100644
+--- a/rwengine/src/data/Chase.cpp
++++ b/rwengine/src/data/Chase.cpp
+@@ -1,8 +1,10 @@
+ #include "data/Chase.hpp"
+ 
++#include <algorithm>
+ #include <cstdint>
+ #include <cstddef>
+ #include <fstream>
++#include <utility>
+ 
+ #include <rw/debug.hpp>
+ 
+@@ -13,40 +15,58 @@
+ 
+ #define KEYFRAMES_PER_SECOND 30
+ 
++namespace {
++struct ChaseEntryRecord {
++    int16_t velocity[3];
++    int8_t right[3];
++    int8_t up[3];
++    uint8_t steering;
++    uint8_t driving;
++    uint8_t braking;
++    uint8_t handbrake;
++    glm::vec3 position{};
++};
++
++static_assert(sizeof(ChaseEntryRecord) == 28,
++              "ChaseEntryRecord is not 28 bytes");
++
++constexpr size_t kWindowFrames = 256;
++
++size_t recordCount(std::ifstream &chaseFile) {
++    chaseFile.seekg(0, std::ios_base::end);
++    size_t fileLength = chaseFile.tellg();
++    RW_CHECK(fileLength % sizeof(ChaseEntryRecord) == 0,
++             "File is not a mulitple of 28 byte");
++    return fileLength / sizeof(ChaseEntryRecord);
++}
++}  // namespace
++
++size_t ChaseKeyframe::count(const std::string &filePath) {
++    std::ifstream chaseFile(filePath, std::ios_base::binary);
++    return chaseFile.is_open() ? recordCount(chaseFile) : 0;
++}
++
+ bool ChaseKeyframe::load(const std::string &filePath,
+-                         std::vector<ChaseKeyframe> &frames) {
++                         std::vector<ChaseKeyframe> &frames, size_t first,
++                         size_t maxFrames) {
+     std::ifstream chaseFile(filePath, std::ios_base::binary);
+     RW_CHECK(chaseFile.is_open(), "Failed to open chase file");
+     if (!chaseFile.is_open()) {
+         return false;
+     }
+ 
+-    chaseFile.seekg(0, std::ios_base::end);
+-    size_t fileLength = chaseFile.tellg();
+-    chaseFile.seekg(0);
+-
+-    struct ChaseEntryRecord {
+-        int16_t velocity[3];
+-        int8_t right[3];
+-        int8_t up[3];
+-        uint8_t steering;
+-        uint8_t driving;
+-        uint8_t braking;
+-        uint8_t handbrake;
+-        glm::vec3 position{};
+-    };
+-
+-    static_assert(sizeof(ChaseEntryRecord) == 28,
+-                  "ChaseEntryRecord is not 28 bytes");
+-    RW_CHECK(fileLength % sizeof(ChaseEntryRecord) == 0,
+-             "File is not a mulitple of 28 byte");
+-
+-    size_t recordCount = fileLength / sizeof(ChaseEntryRecord);
++    const size_t total = recordCount(chaseFile);
++    first = std::min(first, total);
++    std::vector<ChaseEntryRecord> records(std::min(maxFrames, total - first));
++    chaseFile.seekg(first * sizeof(ChaseEntryRecord));
++    chaseFile.read(reinterpret_cast<char *>(records.data()),
++                   records.size() * sizeof(ChaseEntryRecord));
++    if (!chaseFile) {
++        return false;
++    }
+ 
+-    for (size_t i = 0; i < recordCount; ++i) {
+-        ChaseEntryRecord rec;
+-        chaseFile.read(reinterpret_cast<char *>(&rec),
+-                       sizeof(ChaseEntryRecord));
++    frames.reserve(frames.size() + records.size());
++    for (const ChaseEntryRecord &rec : records) {
+         glm::vec3 velocity{
+             rec.velocity[0] / 16383.5f,
+             rec.velocity[1] / 16383.5f,
+@@ -73,10 +93,15 @@ bool ChaseKeyframe::load(const std::string &filePath,
+ 
+ bool ChaseCoordinator::addChaseVehicle(GameObject *vehicle, int index,
+                                        const std::string &pathFile) {
+-    std::vector<ChaseKeyframe> keyframes;
+-    bool result = ChaseKeyframe::load(pathFile, keyframes);
++    // The first windows differ in length, so that the vehicles don't all
++    // read their file in the same frame later on.
++    const size_t firstWindow =
++        kWindowFrames / 2 + (static_cast<size_t>(index) % 16) * 8;
++    std::vector<ChaseKeyframe> window;
++    bool result = ChaseKeyframe::load(pathFile, window, 0, firstWindow);
+     RW_CHECK(result, "Failed to load chase keyframes: " + pathFile);
+-    chaseVehicles[index] = {std::move(keyframes), vehicle};
++    chaseVehicles[index] = {pathFile, ChaseKeyframe::count(pathFile), 0,
++                            std::move(window), vehicle};
+     return result;
+ }
+ 
+@@ -98,13 +123,24 @@ void ChaseCoordinator::start() {
+ 
+ void ChaseCoordinator::update(float dt) {
+     chaseTime += dt;
++    if (chaseTime < 0.f) return;
+     auto frameNum = static_cast<size_t>(chaseTime * KEYFRAMES_PER_SECOND);
+     for (auto &[index, chase] : chaseVehicles) {
+-        RW_CHECK(frameNum < chase.keyframes.size(),
++        RW_CHECK(frameNum < chase.frameCount,
+                  "Vehicle out of chase keyframes");
+-        if (frameNum >= chase.keyframes.size()) continue;
+-
+-        const ChaseKeyframe &kf = chase.keyframes[frameNum];
++        if (frameNum >= chase.frameCount) continue;
++
++        if (frameNum < chase.windowStart ||
++            frameNum >= chase.windowStart + chase.window.size()) {
++            chase.window.clear();
++            chase.windowStart = frameNum;
++            if (!ChaseKeyframe::load(chase.pathFile, chase.window, frameNum,
++                                     kWindowFrames)) {
++                continue;
++            }
++        }
++
++        const ChaseKeyframe &kf = chase.window[frameNum - chase.windowStart];
+         chase.object->setPosition(kf.position);
+         chase.object->setRotation(kf.rotation);
+     }
+diff --git a/rwengine/src/data/Chase.hpp b/rwengine/src/data/Chase.hpp
+index 306b19a0..2ce50ab8 100644
+--- a/rwengine/src/data/Chase.hpp
++++ b/rwengine/src/data/Chase.hpp
+@@ -4,6 +4,7 @@
+ #include <glm/gtc/quaternion.hpp>
+ #include <glm/vec3.hpp>
+ 
++#include <cstddef>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -29,8 +30,13 @@ struct ChaseKeyframe {
+         , rotation(_rotation) {
+     }
+ 
++    /// Keyframes in the file, 0 if it can't be opened.
++    static size_t count(const std::string& filePath);
++
++    /// Appends up to maxFrames keyframes, from keyframe first on.
+     static bool load(const std::string& filePath,
+-                     std::vector<ChaseKeyframe>& frames);
++                     std::vector<ChaseKeyframe>& frames, size_t first = 0,
++                     size_t maxFrames = static_cast<size_t>(-1));
+ };
+ 
+ /**
+@@ -57,8 +63,13 @@ public:
+ 
+ private:
+     float chaseTime{-1.f};
++    /// Holds a window of the path: the 14 whole paths of the opening chase
++    /// take 3.7 MB.
+     struct ChaseObject {
+-        std::vector<ChaseKeyframe> keyframes;
++        std::string pathFile;
++        size_t frameCount;
++        size_t windowStart;
++        std::vector<ChaseKeyframe> window;
+         GameObject* object;
+     };
+ 
+-- 
+2.56.1
+
