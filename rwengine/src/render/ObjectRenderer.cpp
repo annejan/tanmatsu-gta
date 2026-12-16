@@ -130,7 +130,9 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
 
     auto transform = worldtransform * frame->getWorldTransform();
 
-    glm::vec3 boundpos = bounds.center + glm::vec3(transform[3]);
+    // The centre turns with the object: without that, a turned road or wall
+    // whose origin is far from its middle goes missing while it is in view.
+    glm::vec3 boundpos = glm::vec3(transform * glm::vec4(bounds.center, 1.f));
     if (!m_camera.frustum.intersects(boundpos, bounds.radius)) {
         culled++;
         return;
@@ -195,8 +197,10 @@ void ObjectRenderer::renderInstance(InstanceObject* instance,
         }
     }
 
-    Atomic* distanceatomic =
-        modelinfo->getDistanceAtomic(mindist / kDrawDistanceFactor);
+    // mindist is already scaled by the draw distance. Scaling it again, with
+    // a factor below 1, dropped the model at a distance where its far stand-in
+    // is still hidden.
+    Atomic* distanceatomic = modelinfo->getDistanceAtomic(mindist);
     if (!distanceatomic) {
         return;
     }
