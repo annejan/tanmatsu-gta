@@ -38,6 +38,29 @@
 
 const float CharacterObject::DefaultJumpSpeed = 2.f;
 
+namespace {
+/// A character that stands still on the ground looks for that ground only on
+/// every fourth step: the full step sweeps the capsule up and down each time.
+class StandingCharacter final : public btKinematicCharacterController {
+public:
+    using btKinematicCharacterController::btKinematicCharacterController;
+
+    void updateAction(btCollisionWorld* world, btScalar step) override {
+        if (mayRest && m_walkDirection.fuzzyZero() && onGround()) {
+            if (++rested % 4 != 0) return;
+        } else {
+            rested = 0;
+        }
+        btKinematicCharacterController::updateAction(world, step);
+    }
+
+    bool mayRest = false;
+
+private:
+    unsigned rested = 0;
+};
+}  // namespace
+
 CharacterObject::CharacterObject(GameWorld* engine, const glm::vec3& pos,
                                  const glm::quat& rot, BaseModelInfo* modelinfo,
                                  ai::CharacterController* controller)
@@ -81,10 +104,10 @@ void CharacterObject::createActor(const glm::vec2& size) {
         physObject->setCollisionShape(physShape.get());
         physObject->setCollisionFlags(btCollisionObject::CF_KINEMATIC_OBJECT);
 #if BT_BULLET_VERSION < 285
-        physCharacter = std::make_unique<btKinematicCharacterController>(
+        physCharacter = std::make_unique<StandingCharacter>(
             physObject.get(), physShape.get(), 0.30f, 2);
 #else
-        physCharacter = std::make_unique<btKinematicCharacterController>(
+        physCharacter = std::make_unique<StandingCharacter>(
             physObject.get(), physShape.get(), 0.30f, btVector3(0.f, 0.f, 1.f));
 #endif
         physCharacter->setFallSpeed(20.f);
@@ -305,6 +328,7 @@ void CharacterObject::tick(float dt) {
 
 void CharacterObject::tickPhysics(float dt) {
     if (physCharacter) {
+        static_cast<StandingCharacter*>(physCharacter.get())->mayRest = !isPlayer();
         auto s = currenteMovementStep * dt;
         physCharacter->setWalkDirection(btVector3(s.x, s.y, s.z));
     }

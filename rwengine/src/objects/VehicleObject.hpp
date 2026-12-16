@@ -151,6 +151,9 @@ public:
 
     void tickPhysics(float dt);
 
+    /// False when nobody drives the vehicle, so that it may fall asleep.
+    bool mustStayAwake() const;
+
     bool isFlipped() const;
 
     bool isUpright() const;
