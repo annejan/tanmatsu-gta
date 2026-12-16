@@ -1,7 +1,7 @@
 From 1fd0141d4ca3b8aab8068c7593daca74bffc0fc9 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 00:23:34 +0100
-Subject: [PATCH 13/24] Read RW_DRAWSCALE at first use, not at static
+Subject: [PATCH 13/26] Read RW_DRAWSCALE at first use, not at static
  initialisation
 
 The badge sets it in its game task, after static constructors ran.
