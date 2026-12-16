@@ -1,0 +1,184 @@
+From f2f4d83442187a0ad3ff10532097a23985272617 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 00:24:18 +0100
+Subject: [PATCH 33/34] Let vehicles that nobody drives sleep; idle characters
+ step less often
+
+Every vehicle had Bullet's sleeping switched off, so parked cars and waiting
+traffic cast their wheel rays and were solved on every tick. Characters that
+stand still, except the player, look for the ground on every fourth step.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/objects/CharacterObject.cpp | 28 ++++++++++++-
+ rwengine/src/objects/VehicleObject.cpp   | 50 +++++++++++++++++++++++-
+ rwengine/src/objects/VehicleObject.hpp   |  3 ++
+ 3 files changed, 78 insertions(+), 3 deletions(-)
+
+diff --git a/rwengine/src/objects/CharacterObject.cpp b/rwengine/src/objects/CharacterObject.cpp
+index 5816b50f..78ce39d9 100644
+--- a/rwengine/src/objects/CharacterObject.cpp
++++ b/rwengine/src/objects/CharacterObject.cpp
+@@ -38,6 +38,29 @@
+ 
+ const float CharacterObject::DefaultJumpSpeed = 2.f;
+ 
++namespace {
++/// A character that stands still on the ground looks for that ground only on
++/// every fourth step: the full step sweeps the capsule up and down each time.
++class StandingCharacter final : public btKinematicCharacterController {
++public:
++    using btKinematicCharacterController::btKinematicCharacterController;
++
++    void updateAction(btCollisionWorld* world, btScalar step) override {
++        if (mayRest && m_walkDirection.fuzzyZero() && onGround()) {
++            if (++rested % 4 != 0) return;
++        } else {
++            rested = 0;
++        }
++        btKinematicCharacterController::updateAction(world, step);
++    }
++
++    bool mayRest = false;
++
++private:
++    unsigned rested = 0;
++};
++}  // namespace
++
+ CharacterObject::CharacterObject(GameWorld* engine, const glm::vec3& pos,
+                                  const glm::quat& rot, BaseModelInfo* modelinfo,
+                                  ai::CharacterController* controller)
+@@ -81,10 +104,10 @@ void CharacterObject::createActor(const glm::vec2& size) {
+         physObject->setCollisionShape(physShape.get());
+         physObject->setCollisionFlags(btCollisionObject::CF_KINEMATIC_OBJECT);
+ #if BT_BULLET_VERSION < 285
+-        physCharacter = std::make_unique<btKinematicCharacterController>(
++        physCharacter = std::make_unique<StandingCharacter>(
+             physObject.get(), physShape.get(), 0.30f, 2);
+ #else
+-        physCharacter = std::make_unique<btKinematicCharacterController>(
++        physCharacter = std::make_unique<StandingCharacter>(
+             physObject.get(), physShape.get(), 0.30f, btVector3(0.f, 0.f, 1.f));
+ #endif
+         physCharacter->setFallSpeed(20.f);
+@@ -305,6 +328,7 @@ void CharacterObject::tick(float dt) {
+ 
+ void CharacterObject::tickPhysics(float dt) {
+     if (physCharacter) {
++        static_cast<StandingCharacter*>(physCharacter.get())->mayRest = !isPlayer();
+         auto s = currenteMovementStep * dt;
+         physCharacter->setWalkDirection(btVector3(s.x, s.y, s.z));
+     }
+diff --git a/rwengine/src/objects/VehicleObject.cpp b/rwengine/src/objects/VehicleObject.cpp
+index a4374809..fc674e93 100644
+--- a/rwengine/src/objects/VehicleObject.cpp
++++ b/rwengine/src/objects/VehicleObject.cpp
+@@ -66,6 +66,18 @@ public:
+     }
+ };
+ 
++/// A vehicle whose wheels rest while its body sleeps: no ray casts then.
++class SleepingVehicle final : public btRaycastVehicle {
++public:
++    using btRaycastVehicle::btRaycastVehicle;
++
++    void updateAction(btCollisionWorld* world, btScalar step) override {
++        if (getRigidBody()->isActive()) {
++            btRaycastVehicle::updateAction(world, step);
++        }
++    }
++};
++
+ class VehiclePartMotionState final : public btMotionState {
+ public:
+     VehiclePartMotionState(VehicleObject* object, VehicleObject::Part* part)
+@@ -128,7 +140,7 @@ VehicleObject::VehicleObject(GameWorld* engine, const glm::vec3& pos,
+     tuning.m_frictionSlip = 1.8f + maxVelocity * accelerationFloor / massFloor;
+     tuning.m_maxSuspensionTravelCm = travel * 100.f;
+ 
+-    physVehicle = std::make_unique<btRaycastVehicle>(
++    physVehicle = std::make_unique<SleepingVehicle>(
+         tuning, collision->getBulletBody(), physRaycaster.get());
+     physVehicle->setCoordinateSystem(0, 2, 1);
+     engine->dynamicsWorld->addAction(physVehicle.get());
+@@ -284,6 +296,7 @@ void VehicleObject::setPosition(const glm::vec3& pos) {
+         auto t = collision->getBulletBody()->getWorldTransform();
+         t.setOrigin(btVector3(pos.x, pos.y, pos.z));
+         collision->getBulletBody()->setWorldTransform(t);
++        collision->getBulletBody()->activate(true);
+     }
+ }
+ 
+@@ -305,6 +318,7 @@ void VehicleObject::setRotation(const glm::quat& orientation) {
+         t.setRotation(btQuaternion(orientation.x, orientation.y, orientation.z,
+                                    orientation.w));
+         collision->getBulletBody()->setWorldTransform(t);
++        collision->getBulletBody()->activate(true);
+     }
+     GameObject::setRotation(orientation);
+ }
+@@ -323,12 +337,46 @@ void VehicleObject::tick(float dt) {
+     // Moved to tickPhysics
+ }
+ 
++bool VehicleObject::mustStayAwake() const {
++    if (inWater || std::abs(throttle) > 0.01f ||
++        getVehicle()->vehicletype_ == VehicleModelInfo::BOAT) {
++        return true;
++    }
++    for (const auto& seat : seatOccupants) {
++        // Traffic that waits may sleep: its driver's throttle wakes it.
++        auto character = static_cast<CharacterObject*>(seat.second);
++        if (character && (character->isPlayer() ||
++                          character->isEnteringOrExitingVehicle())) {
++            return true;
++        }
++    }
++    for (const auto& part : dynamicParts) {
++        if (part.second.moveToAngle) return true;
++    }
++    return false;
++}
++
+ void VehicleObject::tickPhysics(float dt) {
+     RW_UNUSED(dt);
+ 
+     static constexpr float steeringWeight = 1.f/0.35f;
+ 
+     if (physVehicle) {
++        // A vehicle that nobody drives may fall asleep: Bullet does that when it has
++        // stood still for two seconds, and wakes it when something hits it.
++        auto body = collision->getBulletBody();
++        if (mustStayAwake()) {
++            if (body->getActivationState() != DISABLE_DEACTIVATION) {
++                body->activate(true);
++                body->forceActivationState(DISABLE_DEACTIVATION);
++            }
++        } else if (body->getActivationState() == DISABLE_DEACTIVATION) {
++            body->forceActivationState(ACTIVE_TAG);
++            body->setDeactivationTime(0.f);
++        } else if (!body->isActive()) {
++            return;
++        }
++
+         // todo: a real engine function
+         float velFac = info->handling.maxVelocity;
+         float velocity = collision->getBulletBody()->getLinearVelocity().length();
+diff --git a/rwengine/src/objects/VehicleObject.hpp b/rwengine/src/objects/VehicleObject.hpp
+index fac730ff..68dcd626 100644
+--- a/rwengine/src/objects/VehicleObject.hpp
++++ b/rwengine/src/objects/VehicleObject.hpp
+@@ -151,6 +151,9 @@ public:
+ 
+     void tickPhysics(float dt);
+ 
++    /// False when nobody drives the vehicle, so that it may fall asleep.
++    bool mustStayAwake() const;
++
+     bool isFlipped() const;
+ 
+     bool isUpright() const;
+-- 
+2.56.1
+

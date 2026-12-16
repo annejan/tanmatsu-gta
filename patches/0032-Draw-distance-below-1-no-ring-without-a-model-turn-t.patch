@@ -1,7 +1,7 @@
 From cf43d8fd597c7bbc4e28fa43a17fe18a740595c7 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 23:52:45 +0100
-Subject: [PATCH 32/32] Draw distance below 1: no ring without a model; turn
+Subject: [PATCH 32/34] Draw distance below 1: no ring without a model; turn
  the bounding centre
 
 The distance was divided by the draw distance factor twice. With the badge's

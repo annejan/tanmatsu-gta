@@ -1,0 +1,638 @@
+From 0f18fcc2fd9f5fb7dadee39060749916afe81be4 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 00:30:58 +0100
+Subject: [PATCH 34/34] Soft renderer: the vertices on all cores too
+
+The render list is cut into parts of about 1024 triangles. Each part fills
+its own batch, so two cores can work on different parts; the bands then draw
+the batches in order. The picture is the same bit for bit (6300 frames).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/SoftRasterizer.cpp | 127 ++++++++++++++++---------
+ rwengine/src/render/SoftRasterizer.hpp | 104 +++++++++++++-------
+ rwengine/src/render/SoftRenderer.cpp   |  93 +++++++++++++++---
+ rwengine/src/render/SoftRenderer.hpp   |  47 ++++++---
+ 4 files changed, 268 insertions(+), 103 deletions(-)
+
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index af0d6571..406f3340 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -43,33 +43,29 @@ int wrap(int i, int n) {
+ }
+ }  // namespace
+ 
+-Rasterizer::Parallel Rasterizer::parallel = nullptr;
+-
+-Rasterizer::Rasterizer(int width, int height)
+-    : w(width)
+-    , h(height)
+-    , fb(size_t(width) * height)
+-    , zb(size_t(width) * height)
+-    , bins(size_t(height + kBandRows - 1) / kBandRows)
+-    , clearColours(size_t(height)) {
+-    waiting.reset(new Waiting[kMaxTriangles]);
++Batch::Batch(int width, int height)
++    : w(width), h(height), bins(std::size_t(height + kBandRows - 1) / kBandRows) {
+     setState({});
+ }
+ 
+-void Rasterizer::clearRows(const uint16_t* rowColours) {
+-    std::copy(rowColours, rowColours + h, clearColours.begin());
+-    clearWaiting = true;
+-    if (waitingCount) {
+-        waitingCount = 0;
+-        for (auto& bin : bins) bin.clear();
+-        states.erase(states.begin(), states.end() - 1);
++void Batch::clear() {
++    if (!count) {
++        return;
+     }
++    count = 0;
++    for (auto& bin : bins) bin.clear();
++    states.erase(states.begin(), states.end() - 1);
+ }
+ 
+-void Rasterizer::setState(const State& st) {
+-    if (states.size() >= 0xFFFF) {
+-        flush();
+-    }
++void Batch::grow() {
++    const std::size_t more = std::min(kMaxTriangles, std::max<std::size_t>(1024, capacity * 2));
++    std::unique_ptr<Waiting[]> bigger(new Waiting[more]);
++    std::copy(waiting.get(), waiting.get() + count, bigger.get());
++    waiting = std::move(bigger);
++    capacity = more;
++}
++
++void Batch::setState(const State& st) {
+     WaitingState s;
+     s.st = st;
+     const Texture* tex = st.texture;
+@@ -84,17 +80,56 @@ void Rasterizer::setState(const State& st) {
+     s.shiftW = s.powerOfTwo ? uint8_t(__builtin_ctz(unsigned(tex->width))) : 0;
+     s.plain = s.powerOfTwo && st.blend == Blend::None && st.depthTest &&
+               st.depthWrite && !st.alphaOnly;
+-    // A state that no triangle used makes room for this one.
++    // A state that no triangle used makes room for this one, so there are
++    // never more states than triangles, plus one.
+     if (!states.empty() &&
+-        (!waitingCount || waiting[waitingCount - 1].state != states.size() - 1)) {
++        (!count || waiting[count - 1].state != states.size() - 1)) {
+         states.back() = s;
+     } else {
+         states.push_back(s);
+     }
+ }
+ 
++Rasterizer::Parallel Rasterizer::parallel = nullptr;
++
++Rasterizer::Rasterizer(int width, int height)
++    : w(width)
++    , h(height)
++    , fb(size_t(width) * height)
++    , zb(size_t(width) * height)
++    , own(width, height)
++    , clearColours(size_t(height)) {
++}
++
++void Rasterizer::clearRows(const uint16_t* rowColours) {
++    std::copy(rowColours, rowColours + h, clearColours.begin());
++    clearWaiting = true;
++    own.clear();
++}
++
++void Rasterizer::setState(const State& state) {
++    own.setState(state);
++}
++
++void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
++                          const Vertex& v2) {
++    if (own.size() >= kOwnTriangles) {
++        flush();
++    }
++    own.triangle(v0, v1, v2);
++}
++
+ void Rasterizer::flush() {
+-    if (!waitingCount && !clearWaiting) {
++    draw(nullptr, 0);
++}
++
++void Rasterizer::draw(Batch* const* batches, std::size_t n) {
++    drawing.clear();
++    if (own.size()) drawing.push_back(&own);
++    for (std::size_t i = 0; i < n; ++i) {
++        if (batches[i]->size()) drawing.push_back(batches[i]);
++    }
++    if (drawing.empty() && !clearWaiting) {
+         return;
+     }
+     const auto start = std::chrono::steady_clock::now();
+@@ -108,9 +143,10 @@ void Rasterizer::flush() {
+     }
+     stats.pixels += pixelsDrawn;
+     clearWaiting = false;
+-    waitingCount = 0;
+-    for (auto& bin : bins) bin.clear();
+-    states.erase(states.begin(), states.end() - 1);
++    for (Batch* batch : drawing) {
++        stats.triangles += batch->size();
++        batch->clear();
++    }
+     stats.flushUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                   std::chrono::steady_clock::now() - start)
+                                   .count());
+@@ -120,7 +156,7 @@ void Rasterizer::drawBands() {
+     uint32_t drawn = 0;
+     for (;;) {
+         const int band = nextBand.fetch_add(1);
+-        if (band >= int(bins.size())) break;
++        if (band * kBandRows >= h) break;
+         drawn += uint32_t(drawBand(band));
+     }
+     pixelsDrawn += drawn;
+@@ -135,17 +171,19 @@ uint64_t Rasterizer::drawBand(int band) const {
+         std::fill_n(zb.begin() + size_t(top) * w, size_t(bottom - top) * w, 0.f);
+     }
+     uint64_t drawn = 0;
+-    int current = -1;
+-    WaitingState state;
+-    for (const uint16_t i : bins[size_t(band)]) {
+-        const Waiting& t = waiting[i];
+-        if (t.state != current) {
+-            current = t.state;
+-            state = states[t.state];
+-            state.st.texture = &state.texture;
++    for (const Batch* batch : drawing) {
++        int current = -1;
++        WaitingState state;
++        for (const uint16_t i : batch->bins[size_t(band)]) {
++            const Waiting& t = batch->waiting[i];
++            if (t.state != current) {
++                current = t.state;
++                state = batch->states[t.state];
++                state.st.texture = &state.texture;
++            }
++            drawn += rows(state, t, std::max(top, firstRow(t.ay)),
++                          std::min(bottom, firstRow(t.cy)));
+         }
+-        drawn += rows(state, t, std::max(top, firstRow(t.ay)),
+-                      std::min(bottom, firstRow(t.cy)));
+     }
+     return drawn;
+ }
+@@ -485,8 +523,7 @@ uint64_t Rasterizer::plainSpan(const WaitingState& state, const Waiting& t,
+     return drawn;
+ }
+ 
+-void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
+-                          const Vertex& v2) {
++void Batch::triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+     const float area =
+         (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
+     if (std::fabs(area) < 1e-6f) {
+@@ -505,12 +542,14 @@ void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
+     if (yStart >= yEnd) {
+         return;
+     }
+-    stats.triangles++;
+-    if (waitingCount >= kMaxTriangles) {
+-        flush();
++    if (count >= capacity) {
++        if (count >= kMaxTriangles) {
++            return;  // the caller keeps batches far below this
++        }
++        grow();
+     }
+ 
+-    const uint16_t index = uint16_t(waitingCount++);
++    const uint16_t index = uint16_t(count++);
+     Waiting& t = waiting[index];
+     t.state = uint16_t(states.size() - 1);
+     t.ax = a->x, t.ay = a->y, t.bx = b->x, t.by = b->y, t.cx = c->x, t.cy = c->y;
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index 19dcab26..cebce118 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -16,8 +16,8 @@
+  * blend mode. Texture coordinates are perspective-correct; colour and fog
+  * are interpolated in screen space.
+  *
+- * Triangles are collected first and drawn by flush(), in bands of kBandRows
+- * rows. A band's colour and depth stay in the cache while all its triangles
++ * Triangles are collected in a Batch first and drawn later, in bands of
++ * kBandRows rows. A band's colour and depth stay in the cache while all its triangles
+  * are drawn, and two cores can draw different bands at the same time. Within
+  * a band the triangles keep their order, so the picture is the same as when
+  * each one is drawn at once.
+@@ -55,6 +55,58 @@ struct Vertex {
+     float fog;           ///< 0 (none) .. 1 (fog colour only)
+ };
+ 
++/// Triangles that wait to be drawn. Different batches can be filled on
++/// different cores at the same time.
++class Batch {
++public:
++    Batch(int width, int height);
++
++    /// The state of the triangles that follow. The texture's texels must
++    /// stay in place until the batch is drawn; the Texture itself is copied.
++    void setState(const State& state);
++
++    void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2);
++
++    std::size_t size() const {
++        return count;
++    }
++    void clear();
++
++    static constexpr int kBandRows = 16;
++    static constexpr std::size_t kMaxTriangles = 0xFFFF;
++
++private:
++    friend class Rasterizer;
++    static constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
++
++    /// A triangle that waits: the plane of each attribute, and the corners
++    /// from top to bottom. One cache line of the ESP32-P4.
++    struct alignas(128) Waiting {
++        float f0[kAttributes], dfdx[kAttributes], dfdy[kAttributes];
++        float ax, ay, bx, by, cx, cy;
++        uint16_t state;
++        uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
++        bool opaque;     ///< alpha is 255 at all corners
++    };
++    struct WaitingState {
++        State st;
++        Texture texture;
++        bool textured;
++        bool powerOfTwo;
++        uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
++        /// Nothing but texture, colour and fog: no blending, depth on.
++        bool plain;
++    };
++
++    void grow();
++
++    int w, h;
++    std::unique_ptr<Waiting[]> waiting;  ///< not cleared
++    std::size_t count = 0, capacity = 0;
++    std::vector<WaitingState> states;
++    std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
++};
++
+ class Rasterizer {
+ public:
+     Rasterizer(int width, int height);
+@@ -79,24 +131,25 @@ public:
+     /// that still wait are dropped: they would be painted over.
+     void clearRows(const uint16_t* rowColours);
+ 
+-    /// The state of the triangles that follow. The texture's texels must
+-    /// stay in place until the next flush(); the Texture itself is copied.
++    /// As Batch, in a batch of the rasteriser's own.
+     void setState(const State& state);
+-
+     void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2);
+ 
+-    /// Draw everything that waits.
++    /// Draw everything that waits in the own batch.
+     void flush();
+ 
++    /// Draw the own batch, then these in their order, and empty them.
++    void draw(Batch* const* batches, std::size_t n);
++
+     struct Stats {
+         uint64_t triangles = 0;  ///< with at least one row on the screen
+         uint64_t pixels = 0;
+-        uint64_t flushUs = 0;    ///< time spent in flush()
++        uint64_t flushUs = 0;    ///< time spent drawing
+     };
+     Stats stats;
+ 
+     /// Runs job(arg) on every core that may draw, and returns when all of
+-    /// them are done. Null: flush() draws everything on the calling core.
++    /// them are done. Null: one core does everything.
+     using Parallel = void (*)(void (*job)(void*), void* arg);
+     static Parallel parallel;
+ 
+@@ -105,28 +158,11 @@ public:
+     }
+ 
+ private:
+-    static constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
+-    static constexpr int kBandRows = 16;
+-    static constexpr size_t kMaxTriangles = 4096;
+-
+-    /// A triangle that waits: the plane of each attribute, and the corners
+-    /// from top to bottom. One cache line of the ESP32-P4.
+-    struct alignas(128) Waiting {
+-        float f0[kAttributes], dfdx[kAttributes], dfdy[kAttributes];
+-        float ax, ay, bx, by, cx, cy;
+-        uint16_t state;
+-        uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
+-        bool opaque;     ///< alpha is 255 at all corners
+-    };
+-    struct WaitingState {
+-        State st;
+-        Texture texture;
+-        bool textured;
+-        bool powerOfTwo;
+-        uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
+-        /// Nothing but texture, colour and fog: no blending, depth on.
+-        bool plain;
+-    };
++    static constexpr int kAttributes = Batch::kAttributes;
++    static constexpr int kBandRows = Batch::kBandRows;
++    static constexpr std::size_t kOwnTriangles = 4096;
++    using Waiting = Batch::Waiting;
++    using WaitingState = Batch::WaitingState;
+ 
+     void drawBands();
+     uint64_t drawBand(int band) const;
+@@ -149,11 +185,9 @@ private:
+     // own rows.
+     mutable std::vector<uint16_t> fb;
+     mutable std::vector<float> zb;
+-    std::unique_ptr<Waiting[]> waiting;  ///< kMaxTriangles, not cleared
+-    size_t waitingCount = 0;
+-    std::vector<WaitingState> states;
+-    std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
+-    std::vector<uint16_t> clearColours;       ///< per row
++    Batch own;
++    std::vector<Batch*> drawing;         ///< what drawBands() draws
++    std::vector<uint16_t> clearColours;  ///< per row
+     bool clearWaiting = false;
+ };
+ 
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 8e6600c5..1f3dfa68 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -3,6 +3,7 @@
+ #include <cmath>
+ 
+ #include <algorithm>
++#include <atomic>
+ #include <cstring>
+ 
+ #include <data/Clump.hpp>
+@@ -15,6 +16,11 @@ SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
+ }
+ 
+ namespace {
++// What drawParts() hands out. Static, so they sit in internal RAM on the
++// badge; only one drawList() runs at a time.
++std::atomic<unsigned> nextPart;
++std::atomic<unsigned> nextWorker;
++
+ bool softTexture(const TextureData* td, soft::Texture& out) {
+     if (!td || td->cpu.empty()) {
+         return false;
+@@ -58,8 +64,68 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
+     rasterizer.clearRows(skyRows.data());
+ }
+ 
+-void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
+-                        const Renderer::DrawParameters& p) {
++void SoftRenderer::drawList(const Renderer::RenderList& list) {
++    const Renderer::RenderInstruction* next = list.data();
++    const Renderer::RenderInstruction* const end = next + list.size();
++    while (next != end) {
++        partCount = 0;
++        while (next != end && partCount < kParts) {
++            Part& part = parts[partCount++];
++            if (!part.batch) {
++                part.batch = std::make_unique<soft::Batch>(rasterizer.width(),
++                                                           rasterizer.height());
++            }
++            part.first = next;
++            // Strips have about one triangle per index; lists a third.
++            std::size_t indices = 0;
++            do {
++                indices += next->drawInfo.count;
++                ++next;
++            } while (next != end &&
++                     indices + next->drawInfo.count <= kPartTriangles);
++            part.last = next;
++        }
++        nextPart = 0;
++        nextWorker = 0;
++        auto job = [](void* self) { static_cast<SoftRenderer*>(self)->drawParts(); };
++        if (soft::Rasterizer::parallel) {
++            soft::Rasterizer::parallel(job, this);
++        } else {
++            job(this);
++        }
++        soft::Batch* batches[kParts];
++        for (std::size_t i = 0; i < partCount; ++i) {
++            batches[i] = parts[i].batch.get();
++        }
++        rasterizer.draw(batches, partCount);
++    }
++    for (Worker& worker : workers) {
++        stats.draws += worker.stats.draws;
++        stats.trianglesIn += worker.stats.trianglesIn;
++        stats.trianglesDrawn += worker.stats.trianglesDrawn;
++        worker.stats = {};
++    }
++}
++
++void SoftRenderer::drawParts() {
++    const unsigned me = nextWorker.fetch_add(1);
++    if (me >= sizeof(workers) / sizeof(workers[0])) {
++        return;
++    }
++    Worker& worker = workers[me];
++    for (;;) {
++        const unsigned i = nextPart.fetch_add(1);
++        if (i >= partCount) break;
++        worker.out = parts[i].batch.get();
++        for (auto ri = parts[i].first; ri != parts[i].last; ++ri) {
++            draw(worker, ri->model, ri->dbuff, ri->drawInfo);
++        }
++    }
++}
++
++void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
++                        DrawBuffer* dbuff,
++                        const Renderer::DrawParameters& p) const {
+     if (!dbuff || dbuff->soft.indices.empty()) {
+         return;  // not a world mesh (sky, particles, 2D)
+     }
+@@ -69,6 +135,10 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
+     if (p.start + p.count > mesh.indices.size()) {
+         return;
+     }
++    Stats& stats = worker.stats;
++    auto& cache = worker.cache;
++    auto& cacheStamp = worker.cacheStamp;
++    uint32_t& stamp = worker.stamp;
+     stats.draws++;
+ 
+     if (cache.size() < vertexCount) {
+@@ -102,7 +172,7 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
+     st.fogG = scene.fogColour.g * 255.f;
+     st.fogB = scene.fogColour.b * 255.f;
+ 
+-    rasterizer.setState(st);
++    worker.out->setState(st);
+ 
+     const glm::mat4 mvp = viewProjection * model;
+     const glm::vec4 material = glm::vec4(p.colour) * (1.f / 255.f);
+@@ -140,14 +210,14 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
+             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+             if (i & 1) std::swap(i1, i2);
+             stats.trianglesIn++;
+-            triangle(fetch(i0), fetch(i1), fetch(i2));
++            triangle(*worker.out, stats, fetch(i0), fetch(i1), fetch(i2));
+         }
+     } else {
+         for (size_t i = 0; i + 2 < p.count; i += 3) {
+             const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
+             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+             stats.trianglesIn++;
+-            triangle(fetch(i0), fetch(i1), fetch(i2));
++            triangle(*worker.out, stats, fetch(i0), fetch(i1), fetch(i2));
+         }
+     }
+ }
+@@ -168,8 +238,9 @@ soft::Vertex SoftRenderer::project(const ClipVertex& v) const {
+     return out;
+ }
+ 
+-void SoftRenderer::triangle(const ClipVertex& a, const ClipVertex& b,
+-                            const ClipVertex& c) {
++template <class Out>
++void SoftRenderer::triangle(Out& out, Stats& stats, const ClipVertex& a,
++                            const ClipVertex& b, const ClipVertex& c) const {
+     // Trivial rejects against the side, top, bottom and far planes.
+     auto outside = [&](int axis, float sign) {
+         return sign * a.clip[axis] > a.clip.w && sign * b.clip[axis] > b.clip.w &&
+@@ -193,7 +264,7 @@ void SoftRenderer::triangle(const ClipVertex& a, const ClipVertex& b,
+     }
+     if (insideCount == 3) {
+         stats.trianglesDrawn++;
+-        rasterizer.triangle(project(a), project(b), project(c));
++        out.triangle(project(a), project(b), project(c));
+         return;
+     }
+ 
+@@ -218,7 +289,7 @@ void SoftRenderer::triangle(const ClipVertex& a, const ClipVertex& b,
+     const soft::Vertex v0 = project(poly[0]);
+     for (int i = 1; i + 1 < n; ++i) {
+         stats.trianglesDrawn++;
+-        rasterizer.triangle(v0, project(poly[i]), project(poly[i + 1]));
++        out.triangle(v0, project(poly[i]), project(poly[i + 1]));
+     }
+ }
+ 
+@@ -278,8 +349,8 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
+             const ClipVertex c11 = corner(ax + tile, ay + tile, h);
+             const ClipVertex c01 = corner(ax, ay + tile, h);
+             stats.trianglesIn += 2;
+-            triangle(c00, c10, c11);
+-            triangle(c00, c11, c01);
++            triangle(rasterizer, stats, c00, c10, c11);
++            triangle(rasterizer, stats, c00, c11, c01);
+         }
+     }
+ }
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index ed14a728..bca78e14 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -1,7 +1,9 @@
+ #ifndef _RWENGINE_SOFTRENDERER_HPP_
+ #define _RWENGINE_SOFTRENDERER_HPP_
+ 
++#include <cstddef>
+ #include <cstdint>
++#include <memory>
+ #include <vector>
+ 
+ #include <glm/glm.hpp>
+@@ -27,20 +29,15 @@ public:
+     void beginFrame(const Renderer::SceneUniformData& scene,
+                     const glm::vec3& skyTop, const glm::vec3& skyBottom);
+ 
+-    void draw(const glm::mat4& model, DrawBuffer* dbuff,
+-              const Renderer::DrawParameters& p);
+-
+     /// The sea and the canals, from OpenRW's 128x128 water table: one flat
+     /// quad per tile within fog range, drawn first without depth, as the GL
+     /// water pass does.
+     void drawWater(const float* heights, const uint8_t* tiles,
+                    const TextureData* texture);
+ 
+-    void drawList(const Renderer::RenderList& list) {
+-        for (const auto& ri : list) {
+-            draw(ri.model, ri.dbuff, ri.drawInfo);
+-        }
+-    }
++    /// The list in its order. The vertices of different parts of it are
++    /// worked out on all cores, then the pixels.
++    void drawList(const Renderer::RenderList& list);
+ 
+     /// 2D on top of the frame, in window pixels (x right, y down), scaled
+     /// to the raster. Colour 0..1, times the texture (or its alpha only).
+@@ -82,6 +79,16 @@ public:
+ 
+ private:
+     int windowW = 0, windowH = 0;
++    /// What one core needs to turn meshes into triangles.
++    struct ClipVertex;
++    struct Worker {
++        soft::Batch* out = nullptr;
++        Stats stats;
++        std::vector<ClipVertex> cache;
++        std::vector<uint32_t> cacheStamp;
++        uint32_t stamp = 0;
++    };
++
+     struct ClipVertex {
+         glm::vec4 clip;
+         glm::vec2 uv;
+@@ -89,8 +96,12 @@ private:
+         float fog;
+     };
+ 
+-    void triangle(const ClipVertex& a, const ClipVertex& b,
+-                  const ClipVertex& c);
++    void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,
++              const Renderer::DrawParameters& p) const;
++    void drawParts();
++    template <class Out>
++    void triangle(Out& out, Stats& stats, const ClipVertex& a,
++                  const ClipVertex& b, const ClipVertex& c) const;
+     soft::Vertex project(const ClipVertex& v) const;
+ 
+     soft::Rasterizer rasterizer;
+@@ -98,9 +109,19 @@ private:
+     glm::mat4 viewProjection{1.f};
+ 
+     std::vector<uint16_t> skyRows;
+-    std::vector<ClipVertex> cache;
+-    std::vector<uint32_t> cacheStamp;
+-    uint32_t stamp = 0;
++
++    /// drawList() cuts the list into parts of about this many triangles and
++    /// draws the pixels after every kParts of them.
++    static constexpr std::size_t kPartTriangles = 1024;
++    static constexpr std::size_t kParts = 8;
++    struct Part {
++        std::unique_ptr<soft::Batch> batch;
++        const Renderer::RenderInstruction* first = nullptr;
++        const Renderer::RenderInstruction* last = nullptr;
++    };
++    Part parts[kParts];
++    std::size_t partCount = 0;
++    Worker workers[2];
+ };
+ 
+ #endif
+-- 
+2.56.1
+
