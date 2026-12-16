@@ -1,6 +1,7 @@
 #ifndef _RWENGINE_SOFTRASTERIZER_HPP_
 #define _RWENGINE_SOFTRASTERIZER_HPP_
 
+#include <cstddef>
 #include <cstdint>
 #include <vector>
 
@@ -13,6 +14,12 @@
  * interpolated colour, discard at alpha <= 1/255, linear fog, then the
  * blend mode. Texture coordinates are perspective-correct; colour and fog
  * are interpolated in screen space.
+ *
+ * Triangles are collected first and drawn by flush(), in bands of kBandRows
+ * rows. A band's colour and depth stay in the cache while all its triangles
+ * are drawn, and two cores can draw different bands at the same time. Within
+ * a band the triangles keep their order, so the picture is the same as when
+ * each one is drawn at once.
  */
 namespace soft {
 
@@ -57,41 +64,83 @@ public:
     int height() const {
         return h;
     }
+    /// The finished picture: draws what is still waiting.
     uint16_t* colour() {
+        flush();
         return fb.data();
     }
-    const float* depth() const {
+    const float* depth() {
+        flush();
         return zb.data();
     }
 
-    /// Fill with a vertical gradient (the sky) and reset depth.
-    void clear(float topR, float topG, float topB, float bottomR,
-               float bottomG, float bottomB);
-
-    /// Fill each row with its own colour (565) and reset depth.
+    /// Fill each row with its own colour (565) and reset depth. Triangles
+    /// that still wait are dropped: they would be painted over.
     void clearRows(const uint16_t* rowColours);
 
-    void triangle(const State& state, const Vertex& v0, const Vertex& v1,
-                  const Vertex& v2);
+    /// The state of the triangles that follow. The texture's texels must
+    /// stay in place until the next flush(); the Texture itself is copied.
+    void setState(const State& state);
+
+    void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2);
+
+    /// Draw everything that waits.
+    void flush();
 
     struct Stats {
-        uint64_t triangles = 0;
+        uint64_t triangles = 0;  ///< with at least one row on the screen
         uint64_t pixels = 0;
+        uint64_t flushUs = 0;    ///< time spent in flush()
     };
     Stats stats;
+
+    /// Runs job(arg) on every core that may draw, and returns when all of
+    /// them are done. Null: flush() draws everything on the calling core.
+    using Parallel = void (*)(void (*job)(void*), void* arg);
+    static Parallel parallel;
 
     static uint16_t pack565(int r, int g, int b) {
         return uint16_t(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
     }
 
 private:
+    static constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
+    static constexpr int kBandRows = 16;
+    static constexpr size_t kMaxTriangles = 4096;
+
+    /// A triangle that waits: the plane of each attribute, and the corners
+    /// from top to bottom. One cache line of the ESP32-P4.
+    struct alignas(128) Waiting {
+        float f0[kAttributes], dfdx[kAttributes], dfdy[kAttributes];
+        float ax, ay, bx, by, cx, cy;
+        uint16_t state;
+        uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
+    };
+    struct WaitingState {
+        State st;
+        Texture texture;
+        bool textured;
+        bool powerOfTwo;
+    };
+
+    void drawBands();
+    uint64_t drawBand(int band) const;
+    uint64_t rows(const WaitingState& state, const Waiting& t, int yStart,
+                  int yEnd) const;
     template <bool Paletted>
-    void span(const State& st, const float* f, const float* dfdx, int x,
-              int xEnd, uint16_t* crow, float* zrow);
+    static uint64_t span(const State& st, const float* f, const float* dfdx,
+                         int x, int xEnd, uint16_t* crow, float* zrow);
 
     int w, h;
-    std::vector<uint16_t> fb;
-    std::vector<float> zb;
+    // The bands write through these from a const object: each band has its
+    // own rows.
+    mutable std::vector<uint16_t> fb;
+    mutable std::vector<float> zb;
+    std::vector<Waiting> waiting;
+    std::vector<WaitingState> states;
+    std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
+    std::vector<uint16_t> clearColours;       ///< per row
+    bool clearWaiting = false;
 };
 
 }  // namespace soft

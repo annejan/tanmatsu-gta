@@ -1,14 +1,14 @@
 #include "render/SoftRasterizer.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cmath>
 #include <utility>
 
 namespace soft {
 
 namespace {
-constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
-
 void attributes(const Vertex& v, float* out) {
     out[0] = v.invW;
     out[1] = v.uOverW;
@@ -20,13 +20,23 @@ void attributes(const Vertex& v, float* out) {
     out[7] = v.fog;
 }
 
-float edgeX(const Vertex& a, const Vertex& b, float y) {
-    const float dy = b.y - a.y;
+float edgeX(float ax, float ay, float bx, float by, float y) {
+    const float dy = by - ay;
     if (dy == 0.f) {
-        return a.x;
+        return ax;
     }
-    return a.x + (b.x - a.x) * (y - a.y) / dy;
+    return ax + (bx - ax) * (y - ay) / dy;
 }
+
+/// The first row whose centre lies at or below y.
+int firstRow(float y) {
+    return int(std::ceil(y - 0.5f));
+}
+
+// What drawBands() hands out. Static, so it sits in internal RAM on the
+// badge; only one flush() runs at a time.
+std::atomic<int> nextBand;
+std::atomic<uint32_t> pixelsDrawn;
 
 int clampByte(float v) {
     return v <= 0.f ? 0 : (v >= 255.f ? 255 : int(v));
@@ -41,28 +51,108 @@ int wrap(int i, int n) {
 }
 }  // namespace
 
-Rasterizer::Rasterizer(int width, int height)
-    : w(width), h(height), fb(size_t(width) * height), zb(size_t(width) * height) {
-}
+Rasterizer::Parallel Rasterizer::parallel = nullptr;
 
-void Rasterizer::clear(float topR, float topG, float topB, float bottomR,
-                       float bottomG, float bottomB) {
-    for (int y = 0; y < h; ++y) {
-        const float t = h > 1 ? float(y) / float(h - 1) : 0.f;
-        const uint16_t c = pack565(clampByte(topR + (bottomR - topR) * t),
-                                   clampByte(topG + (bottomG - topG) * t),
-                                   clampByte(topB + (bottomB - topB) * t));
-        std::fill(fb.begin() + size_t(y) * w, fb.begin() + size_t(y + 1) * w, c);
-    }
-    std::fill(zb.begin(), zb.end(), 0.f);
+Rasterizer::Rasterizer(int width, int height)
+    : w(width)
+    , h(height)
+    , fb(size_t(width) * height)
+    , zb(size_t(width) * height)
+    , bins(size_t(height + kBandRows - 1) / kBandRows)
+    , clearColours(size_t(height)) {
+    waiting.reserve(kMaxTriangles);
+    setState({});
 }
 
 void Rasterizer::clearRows(const uint16_t* rowColours) {
-    for (int y = 0; y < h; ++y) {
-        std::fill(fb.begin() + size_t(y) * w, fb.begin() + size_t(y + 1) * w,
-                  rowColours[y]);
+    std::copy(rowColours, rowColours + h, clearColours.begin());
+    clearWaiting = true;
+    if (!waiting.empty()) {
+        waiting.clear();
+        for (auto& bin : bins) bin.clear();
+        states.erase(states.begin(), states.end() - 1);
     }
-    std::fill(zb.begin(), zb.end(), 0.f);
+}
+
+void Rasterizer::setState(const State& st) {
+    if (states.size() >= 0xFFFF) {
+        flush();
+    }
+    WaitingState s;
+    s.st = st;
+    const Texture* tex = st.texture;
+    s.textured = tex && (tex->texels || (tex->indices && tex->palette)) &&
+                 tex->width > 0 && tex->height > 0;
+    if (s.textured) {
+        s.texture = *tex;
+    }
+    s.st.texture = nullptr;  // drawBand() points it at the copy
+    s.powerOfTwo = s.textured && (tex->width & (tex->width - 1)) == 0 &&
+                   (tex->height & (tex->height - 1)) == 0;
+    // A state that no triangle used makes room for this one.
+    if (!states.empty() &&
+        (waiting.empty() || waiting.back().state != states.size() - 1)) {
+        states.back() = s;
+    } else {
+        states.push_back(s);
+    }
+}
+
+void Rasterizer::flush() {
+    if (waiting.empty() && !clearWaiting) {
+        return;
+    }
+    const auto start = std::chrono::steady_clock::now();
+    nextBand = 0;
+    pixelsDrawn = 0;
+    auto job = [](void* self) { static_cast<Rasterizer*>(self)->drawBands(); };
+    if (parallel) {
+        parallel(job, this);
+    } else {
+        job(this);
+    }
+    stats.pixels += pixelsDrawn;
+    clearWaiting = false;
+    waiting.clear();
+    for (auto& bin : bins) bin.clear();
+    states.erase(states.begin(), states.end() - 1);
+    stats.flushUs += uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                                  std::chrono::steady_clock::now() - start)
+                                  .count());
+}
+
+void Rasterizer::drawBands() {
+    uint32_t drawn = 0;
+    for (;;) {
+        const int band = nextBand.fetch_add(1);
+        if (band >= int(bins.size())) break;
+        drawn += uint32_t(drawBand(band));
+    }
+    pixelsDrawn += drawn;
+}
+
+uint64_t Rasterizer::drawBand(int band) const {
+    const int top = band * kBandRows, bottom = std::min(h, top + kBandRows);
+    if (clearWaiting) {
+        for (int y = top; y < bottom; ++y) {
+            std::fill_n(fb.begin() + size_t(y) * w, w, clearColours[size_t(y)]);
+        }
+        std::fill_n(zb.begin() + size_t(top) * w, size_t(bottom - top) * w, 0.f);
+    }
+    uint64_t drawn = 0;
+    int current = -1;
+    WaitingState state;
+    for (const uint16_t i : bins[size_t(band)]) {
+        const Waiting& t = waiting[i];
+        if (t.state != current) {
+            current = t.state;
+            state = states[t.state];
+            state.st.texture = &state.texture;
+        }
+        drawn += rows(state, t, std::max(top, firstRow(t.ay)),
+                      std::min(bottom, firstRow(t.cy)));
+    }
+    return drawn;
 }
 
 // One row of a textured triangle with power-of-two texture sides. The
@@ -70,8 +160,8 @@ void Rasterizer::clearRows(const uint16_t* rowColours) {
 // linear in between; colour, alpha and fog step in 16.16 fixed point. The
 // depth test comes first, so a hidden pixel costs no texel read.
 template <bool Paletted>
-void Rasterizer::span(const State& st, const float* f, const float* dfdx,
-                      int x, int xEnd, uint16_t* crow, float* zrow) {
+uint64_t Rasterizer::span(const State& st, const float* f, const float* dfdx,
+                          int x, int xEnd, uint16_t* crow, float* zrow) {
     constexpr int kSpan = 16;
     const Texture& tex = *st.texture;
     const uint32_t* texels = tex.texels;
@@ -216,33 +306,16 @@ void Rasterizer::span(const State& st, const float* f, const float* dfdx,
         vw += dvw * float(n);
         z = zEnd;  // no drift across runs
     }
-    stats.pixels += drawn;
+    return drawn;
 }
 
-void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
+void Rasterizer::triangle(const Vertex& v0, const Vertex& v1,
                           const Vertex& v2) {
     const float area =
         (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
     if (std::fabs(area) < 1e-6f) {
         return;
     }
-    stats.triangles++;
-
-    // Attribute gradients across the screen (the plane through the
-    // three vertices), so every pixel gets f0 + dfdx*dx + dfdy*dy.
-    float f0[kAttributes], f1[kAttributes], f2[kAttributes];
-    attributes(v0, f0);
-    attributes(v1, f1);
-    attributes(v2, f2);
-    float dfdx[kAttributes], dfdy[kAttributes];
-    const float inv = 1.f / area;
-    for (int i = 0; i < kAttributes; ++i) {
-        const float d1 = f1[i] - f0[i];
-        const float d2 = f2[i] - f0[i];
-        dfdx[i] = (d1 * (v2.y - v0.y) - d2 * (v1.y - v0.y)) * inv;
-        dfdy[i] = (d2 * (v1.x - v0.x) - d1 * (v2.x - v0.x)) * inv;
-    }
-
     const Vertex* a = &v0;
     const Vertex* b = &v1;
     const Vertex* c = &v2;
@@ -251,21 +324,62 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
     if (a->y > b->y) std::swap(a, b);
 
     // Rows whose centre lies in [a.y, c.y).
-    const int yStart = std::max(0, int(std::ceil(a->y - 0.5f)));
-    const int yEnd = std::min(h, int(std::ceil(c->y - 0.5f)));
+    const int yStart = std::max(0, firstRow(a->y));
+    const int yEnd = std::min(h, firstRow(c->y));
+    if (yStart >= yEnd) {
+        return;
+    }
+    stats.triangles++;
+    if (waiting.size() >= kMaxTriangles) {
+        flush();
+    }
 
-    const Texture* tex = st.texture;
-    const bool textured = tex && (tex->texels || (tex->indices && tex->palette)) &&
-                          tex->width > 0 && tex->height > 0;
+    waiting.emplace_back();
+    Waiting& t = waiting.back();
+    t.state = uint16_t(states.size() - 1);
+    t.ax = a->x, t.ay = a->y, t.bx = b->x, t.by = b->y, t.cx = c->x, t.cy = c->y;
+    t.origin = a == &v0 ? 0 : (b == &v0 ? 1 : 2);
+
+    // Attribute gradients across the screen (the plane through the
+    // three vertices), so every pixel gets f0 + dfdx*dx + dfdy*dy.
+    float f1[kAttributes], f2[kAttributes];
+    attributes(v0, t.f0);
+    attributes(v1, f1);
+    attributes(v2, f2);
+    const float inv = 1.f / area;
+    for (int i = 0; i < kAttributes; ++i) {
+        const float d1 = f1[i] - t.f0[i];
+        const float d2 = f2[i] - t.f0[i];
+        t.dfdx[i] = (d1 * (v2.y - v0.y) - d2 * (v1.y - v0.y)) * inv;
+        t.dfdy[i] = (d2 * (v1.x - v0.x) - d1 * (v2.x - v0.x)) * inv;
+    }
+
+    const uint16_t index = uint16_t(waiting.size() - 1);
+    for (int band = yStart / kBandRows; band <= (yEnd - 1) / kBandRows; ++band) {
+        bins[size_t(band)].push_back(index);
+    }
+}
+
+// The rows yStart to yEnd (not included) of one triangle.
+uint64_t Rasterizer::rows(const WaitingState& state, const Waiting& t,
+                          int yStart, int yEnd) const {
+    const State& st = state.st;
+    const Texture* tex = &state.texture;
+    const bool textured = state.textured;
     const float tw = textured ? float(tex->width) : 0.f;
     const float th = textured ? float(tex->height) : 0.f;
-    const bool fast = textured && (tex->width & (tex->width - 1)) == 0 &&
-                      (tex->height & (tex->height - 1)) == 0;
+    const float* f0 = t.f0;
+    const float* dfdx = t.dfdx;
+    const float* dfdy = t.dfdy;
+    const float originX = t.origin == 0 ? t.ax : (t.origin == 1 ? t.bx : t.cx);
+    const float originY = t.origin == 0 ? t.ay : (t.origin == 1 ? t.by : t.cy);
+    uint64_t drawn = 0;
 
     for (int y = yStart; y < yEnd; ++y) {
         const float py = float(y) + 0.5f;
-        const float xLong = edgeX(*a, *c, py);
-        const float xShort = py < b->y ? edgeX(*a, *b, py) : edgeX(*b, *c, py);
+        const float xLong = edgeX(t.ax, t.ay, t.cx, t.cy, py);
+        const float xShort = py < t.by ? edgeX(t.ax, t.ay, t.bx, t.by, py)
+                                       : edgeX(t.bx, t.by, t.cx, t.cy, py);
         const float left = std::min(xLong, xShort);
         const float right = std::max(xLong, xShort);
         const int xStart = std::max(0, int(std::ceil(left - 0.5f)));
@@ -275,19 +389,19 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
         }
 
         float f[kAttributes];
-        const float dx = float(xStart) + 0.5f - v0.x;
-        const float dy = py - v0.y;
+        const float dx = float(xStart) + 0.5f - originX;
+        const float dy = py - originY;
         for (int i = 0; i < kAttributes; ++i) {
             f[i] = f0[i] + dfdx[i] * dx + dfdy[i] * dy;
         }
 
         uint16_t* crow = fb.data() + size_t(y) * w;
         float* zrow = zb.data() + size_t(y) * w;
-        if (fast) {
+        if (state.powerOfTwo) {
             if (tex->indices) {
-                span<true>(st, f, dfdx, xStart, xEnd, crow, zrow);
+                drawn += span<true>(st, f, dfdx, xStart, xEnd, crow, zrow);
             } else {
-                span<false>(st, f, dfdx, xStart, xEnd, crow, zrow);
+                drawn += span<false>(st, f, dfdx, xStart, xEnd, crow, zrow);
             }
             continue;
         }
@@ -333,7 +447,7 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
                     if (st.depthWrite) {
                         zrow[x] = invW;
                     }
-                    stats.pixels++;
+                    ++drawn;
                 }
             }
             for (int i = 0; i < kAttributes; ++i) {
@@ -341,6 +455,7 @@ void Rasterizer::triangle(const State& st, const Vertex& v0, const Vertex& v1,
             }
         }
     }
+    return drawn;
 }
 
 }  // namespace soft

@@ -102,6 +102,8 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
     st.fogG = scene.fogColour.g * 255.f;
     st.fogB = scene.fogColour.b * 255.f;
 
+    rasterizer.setState(st);
+
     const glm::mat4 mvp = viewProjection * model;
     const glm::vec4 material = glm::vec4(p.colour) * (1.f / 255.f);
     const glm::vec3 ambient = glm::vec3(scene.ambient) * p.ambient;
@@ -138,17 +140,16 @@ void SoftRenderer::draw(const glm::mat4& model, DrawBuffer* dbuff,
             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
             if (i & 1) std::swap(i1, i2);
             stats.trianglesIn++;
-            triangle(st, fetch(i0), fetch(i1), fetch(i2));
+            triangle(fetch(i0), fetch(i1), fetch(i2));
         }
     } else {
         for (size_t i = 0; i + 2 < p.count; i += 3) {
             const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
             stats.trianglesIn++;
-            triangle(st, fetch(i0), fetch(i1), fetch(i2));
+            triangle(fetch(i0), fetch(i1), fetch(i2));
         }
     }
-    stats.pixels = rasterizer.stats.pixels;
 }
 
 soft::Vertex SoftRenderer::project(const ClipVertex& v) const {
@@ -167,8 +168,8 @@ soft::Vertex SoftRenderer::project(const ClipVertex& v) const {
     return out;
 }
 
-void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
-                            const ClipVertex& b, const ClipVertex& c) {
+void SoftRenderer::triangle(const ClipVertex& a, const ClipVertex& b,
+                            const ClipVertex& c) {
     // Trivial rejects against the side, top, bottom and far planes.
     auto outside = [&](int axis, float sign) {
         return sign * a.clip[axis] > a.clip.w && sign * b.clip[axis] > b.clip.w &&
@@ -192,7 +193,7 @@ void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
     }
     if (insideCount == 3) {
         stats.trianglesDrawn++;
-        rasterizer.triangle(st, project(a), project(b), project(c));
+        rasterizer.triangle(project(a), project(b), project(c));
         return;
     }
 
@@ -217,7 +218,7 @@ void SoftRenderer::triangle(const soft::State& st, const ClipVertex& a,
     const soft::Vertex v0 = project(poly[0]);
     for (int i = 1; i + 1 < n; ++i) {
         stats.trianglesDrawn++;
-        rasterizer.triangle(st, v0, project(poly[i]), project(poly[i + 1]));
+        rasterizer.triangle(v0, project(poly[i]), project(poly[i + 1]));
     }
 }
 
@@ -234,6 +235,8 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
     st.fogR = scene.fogColour.r * 255.f;
     st.fogG = scene.fogColour.g * 255.f;
     st.fogB = scene.fogColour.b * 255.f;
+
+    rasterizer.setState(st);
 
     constexpr int edge = WATER_HQ_DATA_SIZE;
     constexpr float tile = WATER_WORLD_SIZE / edge;
@@ -275,8 +278,8 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
             const ClipVertex c11 = corner(ax + tile, ay + tile, h);
             const ClipVertex c01 = corner(ax, ay + tile, h);
             stats.trianglesIn += 2;
-            triangle(st, c00, c10, c11);
-            triangle(st, c00, c11, c01);
+            triangle(c00, c10, c11);
+            triangle(c00, c11, c01);
         }
     }
 }
@@ -301,8 +304,9 @@ void SoftRenderer::quad2D(float x0, float y0, float x1, float y1, float u0,
     };
     const soft::Vertex tl = v(x0, y0, u0, v0), tr = v(x1, y0, u1, v0),
                        bl = v(x0, y1, u0, v1), br = v(x1, y1, u1, v1);
-    rasterizer.triangle(st, tl, tr, bl);
-    rasterizer.triangle(st, tr, br, bl);
+    rasterizer.setState(st);
+    rasterizer.triangle(tl, tr, bl);
+    rasterizer.triangle(tr, br, bl);
 }
 
 bool SoftRenderer::toSoftTexture(const TextureData* td, soft::Texture& out) {
@@ -332,6 +336,7 @@ void SoftRenderer::quadRotated2D(const glm::vec2& centre, float size,
     };
     const soft::Vertex a = v(-.5f, -.5f), b = v(.5f, -.5f), cc = v(.5f, .5f),
                        d = v(-.5f, .5f);
-    rasterizer.triangle(st, a, b, cc);
-    rasterizer.triangle(st, a, cc, d);
+    rasterizer.setState(st);
+    rasterizer.triangle(a, b, cc);
+    rasterizer.triangle(a, cc, d);
 }

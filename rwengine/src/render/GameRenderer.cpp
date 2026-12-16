@@ -8,6 +8,7 @@
 #include <cmath>
 #include <string>
 #include <vector>
+#include <thread>
 
 #include <glm/gtc/constants.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -265,10 +266,16 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
                       if (ao != bo) return ao;
                       return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
                   });
+        softRenderer->stats.listUs = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::microseconds>(
+                std::chrono::steady_clock::now() - t0).count());
         softRenderer->drawWater(
             world->data->waterHeights, world->data->realWater,
             world->data->findSlotTexture("particle", "water_old"));
         softRenderer->drawList(renderList);
+        // The textures of this list stay loaded until the next world tick,
+        // but draw now: the time below is then the whole scene's.
+        softRenderer->raster().flush();
         const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                             std::chrono::steady_clock::now() - t0).count();
         if (std::getenv("RW_SOFTSTATS")) {
@@ -604,6 +611,18 @@ void GameRenderer::drawColour(const glm::vec4& colour, glm::vec4 extents) {
 
 void GameRenderer::ensureSoftRenderer() {
     if (softRenderer) return;
+#ifndef RW_TANMATSU
+    // RW_SOFTTHREADS=2: draw the bands on two threads, to test on a PC what
+    // the badge does on its two cores (its platform layer sets this itself).
+    const char* threads = std::getenv("RW_SOFTTHREADS");
+    if (threads && threads[0] == '2') {
+        soft::Rasterizer::parallel = [](void (*job)(void*), void* arg) {
+            std::thread second(job, arg);
+            job(arg);
+            second.join();
+        };
+    }
+#endif
     const char* s = std::getenv("RW_SOFT");
 #ifdef RW_NO_GL
     if (!s) s = "1";  // no GPU: always the software renderer

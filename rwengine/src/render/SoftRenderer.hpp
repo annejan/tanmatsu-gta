@@ -75,7 +75,7 @@ public:
         uint64_t draws = 0;
         uint64_t trianglesIn = 0;    ///< before culling and clipping
         uint64_t trianglesDrawn = 0; ///< handed to the rasterizer
-        uint64_t pixels = 0;
+        uint64_t listUs = 0;         ///< building and sorting the list
     };
     /// Counts for the last frame (reset by beginFrame).
     Stats stats;
@@ -89,8 +89,8 @@ private:
         float fog;
     };
 
-    void triangle(const soft::State& st, const ClipVertex& a,
-                  const ClipVertex& b, const ClipVertex& c);
+    void triangle(const ClipVertex& a, const ClipVertex& b,
+                  const ClipVertex& c);
     soft::Vertex project(const ClipVertex& v) const;
 
     soft::Rasterizer rasterizer;
