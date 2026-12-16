@@ -1,7 +1,7 @@
 From a067d883d461c2fd4536e315e98f2f03cfeb1b65 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 13:16:00 +0100
-Subject: [PATCH 25/29] MP3 decoder: work data in the decoder, not on the stack
+Subject: [PATCH 25/31] MP3 decoder: work data in the decoder, not on the stack
 
 minimp3 keeps 16 KB of work data on the caller's stack. The badge's audio
 task has 12 KB and overflowed at the first cutscene track. Output is

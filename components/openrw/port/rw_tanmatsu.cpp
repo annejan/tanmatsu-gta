@@ -16,10 +16,13 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "tpk_audio.h"
 #include "tpk_display.h"
 #include "tpk_sdlog.h"
+
+#include "render/SoftRasterizer.hpp"
 
 int rwgame_main(int argc, const char* argv[]);
 
@@ -42,7 +45,46 @@ void heartbeat(void*) {
              static_cast<unsigned long>(ds.presented), static_cast<unsigned long>(ds.replaced));
 }
 
+// The rasteriser's second core. The game draws on core 0; this task draws
+// on core 1, below audio (10) and present (8), so they still interrupt it.
+struct SecondCore {
+    SemaphoreHandle_t go = nullptr, done = nullptr;
+    void (*job)(void*) = nullptr;
+    void* arg = nullptr;
+};
+SecondCore gSecond;
+
+void raster_task(void*) {
+    for (;;) {
+        xSemaphoreTake(gSecond.go, portMAX_DELAY);
+        gSecond.job(gSecond.arg);
+        xSemaphoreGive(gSecond.done);
+    }
+}
+
+void on_both_cores(void (*job)(void*), void* arg) {
+    gSecond.job = job;
+    gSecond.arg = arg;
+    xSemaphoreGive(gSecond.go);
+    job(arg);
+    xSemaphoreTake(gSecond.done, portMAX_DELAY);
+}
+
+void start_second_core() {
+    gSecond.go = xSemaphoreCreateBinary();
+    gSecond.done = xSemaphoreCreateBinary();
+    if (!gSecond.go || !gSecond.done ||
+        xTaskCreatePinnedToCore(raster_task, "rw-raster", 4096, nullptr, 4,
+                                nullptr, 1) != pdPASS) {
+        ESP_LOGW(TAG, "no second core for drawing: not enough internal RAM");
+        return;
+    }
+    soft::Rasterizer::parallel = on_both_cores;
+}
+
 void game_task(void*) {
+    start_second_core();
+
     // The settings the host measured (NOTES.md, host builds 3, 7 and 9):
     // a short draw distance with fog, half-size textures.
     setenv("RW_DRAWSCALE", "0.4", 0);
