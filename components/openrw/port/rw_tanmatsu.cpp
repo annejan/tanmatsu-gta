@@ -37,11 +37,11 @@ esp_timer_handle_t gHeartbeat = nullptr;
 void heartbeat(void*) {
     tpk_display_stats_t ds{};
     tpk_display_get_stats(&ds);
-    ESP_LOGI(TAG, "heartbeat: PSRAM free %u (largest %u), internal free %u (largest %u), shown %lu replaced %lu",
+    // Not the largest free block: that walks the whole heap with interrupts
+    // off, the panel misses a refresh and blinks light blue.
+    ESP_LOGI(TAG, "heartbeat: PSRAM free %u, internal free %u, shown %lu replaced %lu",
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned long>(ds.presented), static_cast<unsigned long>(ds.replaced));
 }
 

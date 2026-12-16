@@ -1,7 +1,7 @@
 From 6d425b535c01f159109d0c63a49f72ed1c70a8ae Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 00:49:32 +0100
-Subject: [PATCH 18/31] No ImGui in the no-GL build
+Subject: [PATCH 18/32] No ImGui in the no-GL build
 
 ImGui draws only through GL. Without GL it built a frame every tick
 that nothing showed. With RW_NO_GL, RWImGui's methods are empty, the

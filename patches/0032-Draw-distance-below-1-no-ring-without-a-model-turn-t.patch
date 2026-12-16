@@ -1,0 +1,47 @@
+From cf43d8fd597c7bbc4e28fa43a17fe18a740595c7 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Wed, 16 Dec 2026 23:52:45 +0100
+Subject: [PATCH 32/32] Draw distance below 1: no ring without a model; turn
+ the bounding centre
+
+The distance was divided by the draw distance factor twice. With the badge's
+factor of 0.6 a model vanished at 0.36 of its distance, where its far
+stand-in is still hidden. And the off-screen test did not turn the bounding
+centre with the object, so turned objects went missing in view.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/ObjectRenderer.cpp | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index df5eb36f..4c3df5c3 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -130,7 +130,9 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
+ 
+     auto transform = worldtransform * frame->getWorldTransform();
+ 
+-    glm::vec3 boundpos = bounds.center + glm::vec3(transform[3]);
++    // The centre turns with the object: without that, a turned road or wall
++    // whose origin is far from its middle goes missing while it is in view.
++    glm::vec3 boundpos = glm::vec3(transform * glm::vec4(bounds.center, 1.f));
+     if (!m_camera.frustum.intersects(boundpos, bounds.radius)) {
+         culled++;
+         return;
+@@ -195,8 +197,10 @@ void ObjectRenderer::renderInstance(InstanceObject* instance,
+         }
+     }
+ 
+-    Atomic* distanceatomic =
+-        modelinfo->getDistanceAtomic(mindist / kDrawDistanceFactor);
++    // mindist is already scaled by the draw distance. Scaling it again, with
++    // a factor below 1, dropped the model at a distance where its far stand-in
++    // is still hidden.
++    Atomic* distanceatomic = modelinfo->getDistanceAtomic(mindist);
+     if (!distanceatomic) {
+         return;
+     }
+-- 
+2.56.1
+

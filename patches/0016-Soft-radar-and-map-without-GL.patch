@@ -1,7 +1,7 @@
 From 2733829967c7e6458d37523d25d610d5937b7384 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 00:42:51 +0100
-Subject: [PATCH 16/31] Soft radar and map without GL
+Subject: [PATCH 16/32] Soft radar and map without GL
 
 MapRenderer::drawSoft() draws the radar tiles by mapping each raster
 pixel back to the map with the inverse of the GL path's view matrix,
