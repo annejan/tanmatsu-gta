@@ -1,6 +1,7 @@
 [submodule "engine/openrw"]
 	path = engine/openrw
-	url = https://github.com/rwengine/openrw
+	url = https://github.com/annejan/tanmatsu-gta
+	branch = openrw
 [submodule "port-kit"]
 	path = port-kit
 	url = https://github.com/annejan/tanmatsu-port-kit
