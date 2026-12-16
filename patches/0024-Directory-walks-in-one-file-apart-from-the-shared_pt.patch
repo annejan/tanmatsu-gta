@@ -1,0 +1,134 @@
+From 627f2a551bd8f1eb427faea6bcdb8e9ff2d934d0 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Wed, 16 Dec 2026 09:16:37 +0100
+Subject: [PATCH 24/24] Directory walks in one file, apart from the shared_ptr
+ lock policy
+
+The standard directory iterators share a control block with libstdc++. A
+build that selects another shared_ptr lock policy can compile this one file
+with the library's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/CMakeLists.txt             |  2 ++
+ rwcore/platform/DirectoryList.cpp | 27 +++++++++++++++++++++++++++
+ rwcore/platform/DirectoryList.hpp | 12 ++++++++++++
+ rwcore/platform/FileIndex.cpp     |  7 ++-----
+ rwengine/src/engine/SaveGame.cpp  |  3 ++-
+ 5 files changed, 45 insertions(+), 6 deletions(-)
+ create mode 100644 rwcore/platform/DirectoryList.cpp
+ create mode 100644 rwcore/platform/DirectoryList.hpp
+
+diff --git a/rwcore/CMakeLists.txt b/rwcore/CMakeLists.txt
+index e5aca748..91f2699d 100644
+--- a/rwcore/CMakeLists.txt
++++ b/rwcore/CMakeLists.txt
+@@ -14,6 +14,8 @@ add_library(rwcore
+     rw/types.hpp
+     rw/debug.hpp
+ 
++    platform/DirectoryList.hpp
++    platform/DirectoryList.cpp
+     platform/FileHandle.hpp
+     platform/FileIndex.hpp
+     platform/FileIndex.cpp
+diff --git a/rwcore/platform/DirectoryList.cpp b/rwcore/platform/DirectoryList.cpp
+new file mode 100644
+index 00000000..a81c369b
+--- /dev/null
++++ b/rwcore/platform/DirectoryList.cpp
+@@ -0,0 +1,27 @@
++// The only file that uses the standard directory iterators. They hold a
++// shared_ptr made inside libstdc++, so this file must be compiled with
++// libstdc++'s own shared_ptr lock policy, also when the rest of the program
++// selects another one (the ESP32-P4 build does).
++#include "platform/DirectoryList.hpp"
++
++namespace {
++template <class Iterator>
++std::vector<std::filesystem::path> collect(
++    const std::filesystem::path& directory) {
++    std::vector<std::filesystem::path> files;
++    for (const std::filesystem::directory_entry& entry : Iterator(directory)) {
++        if (entry.is_regular_file()) {
++            files.push_back(entry.path());
++        }
++    }
++    return files;
++}
++}  // namespace
++
++std::vector<std::filesystem::path> listFiles(
++    const std::filesystem::path& directory, bool recursive) {
++    return recursive
++               ? collect<std::filesystem::recursive_directory_iterator>(
++                     directory)
++               : collect<std::filesystem::directory_iterator>(directory);
++}
+diff --git a/rwcore/platform/DirectoryList.hpp b/rwcore/platform/DirectoryList.hpp
+new file mode 100644
+index 00000000..891c56d0
+--- /dev/null
++++ b/rwcore/platform/DirectoryList.hpp
+@@ -0,0 +1,12 @@
++#ifndef _LIBRW_DIRECTORYLIST_HPP_
++#define _LIBRW_DIRECTORYLIST_HPP_
++
++#include <filesystem>
++#include <vector>
++
++/// The regular files in a directory, or in the whole tree under it.
++/// Throws std::filesystem::filesystem_error like the standard iterators.
++std::vector<std::filesystem::path> listFiles(
++    const std::filesystem::path& directory, bool recursive);
++
++#endif
+diff --git a/rwcore/platform/FileIndex.cpp b/rwcore/platform/FileIndex.cpp
+index cd4b58c6..2f366712 100644
+--- a/rwcore/platform/FileIndex.cpp
++++ b/rwcore/platform/FileIndex.cpp
+@@ -5,6 +5,7 @@
+ #include <fstream>
+ #include <sstream>
+ 
++#include "platform/DirectoryList.hpp"
+ #include "platform/FileHandle.hpp"
+ #include "rw/debug.hpp"
+ 
+@@ -24,11 +25,7 @@ void FileIndex::indexTree(const std::filesystem::path &path) {
+     std::filesystem::path basePath = (path / ".").lexically_normal();
+     basePath = basePath.parent_path();
+ 
+-    for (const std::filesystem::path &path :
+-         std::filesystem::recursive_directory_iterator(basePath)) {
+-        if (!std::filesystem::is_regular_file(path)) {
+-            continue;
+-        }
++    for (const std::filesystem::path &path : listFiles(basePath, true)) {
+         auto relPath = path.lexically_relative(basePath);
+         std::string relPathName = normalizeFilePath(relPath.string());
+         indexedData_[relPathName] = {IndexedDataType::FILE, path.string(), ""};
+diff --git a/rwengine/src/engine/SaveGame.cpp b/rwengine/src/engine/SaveGame.cpp
+index 39206e17..f5dae2a7 100644
+--- a/rwengine/src/engine/SaveGame.cpp
++++ b/rwengine/src/engine/SaveGame.cpp
+@@ -10,6 +10,7 @@
+ #include <glm/glm.hpp>
+ #include <glm/gtc/quaternion.hpp>
+ 
++#include <platform/DirectoryList.hpp>
+ #include <rw/debug.hpp>
+ 
+ #include "data/ZoneData.hpp"
+@@ -1363,7 +1364,7 @@ std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
+     if (!std::filesystem::exists(gamePath) || !std::filesystem::is_directory(gamePath)) return {};
+ 
+     std::vector<SaveGameInfo> infos;
+-    for (const std::filesystem::path& save_path : std::filesystem::directory_iterator(gamePath)) {
++    for (const std::filesystem::path& save_path : listFiles(gamePath, false)) {
+         if (save_path.extension() == ".b") {
+             infos.emplace_back(
+                 SaveGameInfo{save_path.string(), false, BasicState()});
+-- 
+2.56.1
+

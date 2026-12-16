@@ -166,6 +166,9 @@ void app_main(void) {
     // The game's own messages (stdout, stderr) to a file of their own. With
     // picolibc stderr shares one stream with stdout and freopen() on it does
     // not take: point both at a new stream (tanmatsu-shadowwarrior).
+    // The crash restart opens it again: keep the crashed run's text.
+    remove(RW_DATA_DIR "/stdout.old.txt");
+    rename(RW_DATA_DIR "/stdout.txt", RW_DATA_DIR "/stdout.old.txt");
     FILE* game_log = fopen(RW_DATA_DIR "/stdout.txt", "w");
     if (game_log != NULL) {
         setvbuf(game_log, NULL, _IOLBF, 512);

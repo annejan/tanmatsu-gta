@@ -65,6 +65,17 @@ set_property(SOURCE ${rwcore_srcs} ${rwengine_srcs} ${rwgame_srcs}
 target_compile_options(${COMPONENT_LIB} PRIVATE
     $<$<COMPILE_LANGUAGE:CXX>:-std=gnu++17> -O2)
 
+# ESP-IDF 6.0.2's libstdc++ gives every shared_ptr control block a pthread
+# mutex, made on first use in internal RAM. OpenRW has thousands: build 7 ran
+# out of internal RAM and crashed in xQueueSemaphoreTake. The atomic policy
+# uses the RISC-V atomics and no mutex.
+target_compile_options(${COMPONENT_LIB} PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:-D_GLIBCXX_HAVE_ATOMIC_LOCK_POLICY>)
+# The directory iterators share a control block with libstdc++ itself, which
+# was built with mutexes: this file keeps the library's policy.
+set_property(SOURCE ${RW}/rwcore/platform/DirectoryList.cpp
+    APPEND PROPERTY COMPILE_OPTIONS -U_GLIBCXX_HAVE_ATOMIC_LOCK_POLICY)
+
 # Small instead of fast for code that does not run every frame in a loop: an
 # app slot is a whole number of 64 KB pages. Source options come after the
 # target's -O2, so -Os wins.
