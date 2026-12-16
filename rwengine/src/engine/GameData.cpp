@@ -765,7 +765,9 @@ int GameData::getWaterIndexAt(const glm::vec3& ws) const {
     if (wX >= 0 && wX < WATER_HQ_DATA_SIZE && wY >= 0 &&
             wY < WATER_HQ_DATA_SIZE) {
         int i = (wX * WATER_HQ_DATA_SIZE) + wY;
-        return engine->data->realWater[i];
+        const int index = engine->data->realWater[i];
+        // Land is 128 in the file: callers only test for NO_WATER_INDEX.
+        return index < NO_WATER_INDEX ? index : NO_WATER_INDEX;
     }
     return 0;
 }
