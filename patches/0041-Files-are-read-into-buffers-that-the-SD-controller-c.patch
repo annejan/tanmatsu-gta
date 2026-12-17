@@ -1,7 +1,7 @@
 From 2493666dc57b130c7f85967eda1e8116f9fa5e2f Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 04:22:10 +0100
-Subject: [PATCH 41/44] Files are read into buffers that the SD controller can
+Subject: [PATCH 41/45] Files are read into buffers that the SD controller can
  use
 
 The SD driver reads a buffer that is not on a cache line one sector of 512 bytes per command, about seven times slower. Archive members are found by index, not by a search through the names for each load.

@@ -1,7 +1,7 @@
 From 4ed42bff6250acfbb255e4e8896d963d3e454aa7 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 02:03:55 +0100
-Subject: [PATCH 21/44] Chase: keep a 256-keyframe window of each path, not the
+Subject: [PATCH 21/45] Chase: keep a 256-keyframe window of each path, not the
  whole file
 
 The 14 paths of the opening chase took 3.7 MB for as long as the chase ran.

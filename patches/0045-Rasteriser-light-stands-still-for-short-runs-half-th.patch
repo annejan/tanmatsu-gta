@@ -1,0 +1,666 @@
+From 37b2fc78771b889bec58ff9369da056bc8c3986d Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 05:17:49 +0100
+Subject: [PATCH 45/45] Rasteriser: light stands still for short runs, half the
+ loads and stores
+
+One pixel took 78 instructions on the badge, 35 of them loads and stores of values that had no register, because light and fog were stepped for each pixel and the row was a function of its own. Now 41. Untextured fills, set-up, hidden tests and blended triangles without depth write are shorter too: a frame's pixels take 19.1, 13.8 and 18.3 million instructions instead of 25.4, 20.3 and 26.8. Pictures: 43 dB at worst, 52 median. tools/rvsim counts this on the PC with the badge's own compiler.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/SoftRasterizer.cpp | 455 +++++++++++++++----------
+ rwengine/src/render/SoftRasterizer.hpp |   4 +-
+ 2 files changed, 269 insertions(+), 190 deletions(-)
+
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 83540411..b79d2f83 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -6,6 +6,10 @@
+ #include <cmath>
+ #include <utility>
+ 
++/// For lambdas: as a function of its own, one reads all it captured from memory
++/// again for each row.
++#define RW_ALWAYS_INLINE __attribute__((always_inline))
++
+ namespace soft {
+ 
+ namespace {
+@@ -31,6 +35,29 @@ inline int ceilInt(float v) {
+ #endif
+ }
+ 
++/// One instruction each on the badge, where std::max() of a list goes through
++/// memory and branches.
++inline float least(float a, float b) {
++#if defined(__riscv_flen)
++    return __builtin_fminf(a, b);
++#else
++    return b < a ? b : a;
++#endif
++}
++inline float most(float a, float b) {
++#if defined(__riscv_flen)
++    return __builtin_fmaxf(a, b);
++#else
++    return a < b ? b : a;
++#endif
++}
++inline float least(float a, float b, float c) {
++    return least(least(a, b), c);
++}
++inline float most(float a, float b, float c) {
++    return most(most(a, b), c);
++}
++
+ /// The first row whose centre lies at or below y.
+ inline int firstRow(float y) {
+     return ceilInt(y - 0.5f);
+@@ -54,6 +81,21 @@ inline uint32_t mix565(uint32_t over, uint32_t under, uint32_t part) {
+     return mix | mix >> 16;
+ }
+ 
++/// Two pixels per store.
++inline void fillRow(uint16_t* p, int n, uint16_t colour) {
++    if (n > 0 && (reinterpret_cast<uintptr_t>(p) & 2)) {
++        *p++ = colour;
++        --n;
++    }
++    const uint32_t two = uint32_t(colour) << 16 | colour;
++    auto* q = reinterpret_cast<uint32_t*>(p);
++    for (; n >= 8; n -= 8, q += 4) {
++        q[0] = two, q[1] = two, q[2] = two, q[3] = two;
++    }
++    p = reinterpret_cast<uint16_t*>(q);
++    for (; n > 0; --n) *p++ = colour;
++}
++
+ int wrap(int i, int n) {
+     if ((n & (n - 1)) == 0) {
+         return i & (n - 1);
+@@ -99,7 +141,7 @@ void Batch::setState(const State& st) {
+                    (tex->height & (tex->height - 1)) == 0;
+     s.shiftW = s.powerOfTwo ? uint8_t(__builtin_ctz(unsigned(tex->width))) : 0;
+     s.plain = s.powerOfTwo && st.blend != Blend::Additive && st.depthTest &&
+-              st.depthWrite && !st.alphaOnly;
++              (st.depthWrite || st.blend != Blend::None) && !st.alphaOnly;
+     // A state that no triangle used makes room for this one, so there are
+     // never more states than triangles, plus one.
+     if (!states.empty() &&
+@@ -186,11 +228,66 @@ void Rasterizer::drawBands() {
+     pixelsDrawn += drawn;
+ }
+ 
++int Rasterizer::blockAt(float x) const {
++    return x <= 0.f ? 0 : std::min(blocksPerBand - 1, int(std::min(x, float(w))) / kBlock);
++}
++
++// The farthest depth in a block, or a value at or below `enough` as soon as
++// one is found.
++float Rasterizer::farthestOf(int block, int band, float enough) const {
++    const int x0 = block * kBlock, x1 = std::min(w, x0 + kBlock);
++    const int y0 = band * kBandRows, y1 = std::min(h, y0 + kBandRows);
++    float farthest = 1e30f;
++    for (int y = y0; y < y1; ++y) {
++        const float* z = zb.data() + size_t(y) * w + x0;
++        const float* const end = z + (x1 - x0);
++        for (; z + 4 <= end; z += 4) {
++            farthest = least(farthest, least(least(z[0], z[1]), least(z[2], z[3])));
++        }
++        for (; z < end; ++z) {
++            farthest = least(farthest, *z);
++        }
++        if (farthest <= enough) break;
++    }
++    return farthest;
++}
++
++RW_ALWAYS_INLINE inline bool Rasterizer::blockHidden(Block& block, int b, int band,
++                                                     float nearest) const {
++    if (nearest <= block.farthest) {
++        return true;
++    }
++    return block.changed >= kBlock * kBandRows / 8 && rescanHides(block, b, band, nearest);
++}
++
++bool Rasterizer::rescanHides(Block& block, int b, int band, float nearest) const {
++    block.changed = 0;
++    const float farthest = farthestOf(b, band, nearest);
++    if (farthest <= nearest) {  // the scan stops at `nearest` too
++        return false;
++    }
++    block.farthest = farthest;
++    return true;
++}
++
++RW_ALWAYS_INLINE inline bool Rasterizer::bandHidden(const Waiting& t, int band, int b0,
++                                                    int b1) const {
++    // None of the triangle is nearer than its nearest corner. A little
++    // nearer, for the rounding in the rows.
++    const float nearest = most(t.a.invW, t.b.invW, t.c.invW) * 1.001f;
++    for (int b = b0; b <= b1; ++b) {
++        if (!blockHidden(blocks[size_t(band * blocksPerBand + b)], b, band, nearest)) {
++            return false;
++        }
++    }
++    return true;
++}
++
+ uint64_t Rasterizer::drawBand(int band) const {
+     const int top = band * kBandRows, bottom = std::min(h, top + kBandRows);
+     if (clearWaiting) {
+         for (int y = top; y < bottom; ++y) {
+-            std::fill_n(fb.begin() + size_t(y) * w, w, clearColours[size_t(y)]);
++            fillRow(fb.data() + size_t(y) * w, w, clearColours[size_t(y)]);
+         }
+         std::fill_n(zb.begin() + size_t(top) * w, size_t(bottom - top) * w, 0.f);
+     }
+@@ -205,8 +302,8 @@ uint64_t Rasterizer::drawBand(int band) const {
+                 state = batch->states[t.state];
+                 state.st.texture = &state.texture;
+             }
+-            const int b0 = blockAt(std::min({t.a.x, t.b.x, t.c.x}));
+-            const int b1 = blockAt(std::max({t.a.x, t.b.x, t.c.x}));
++            const int b0 = blockAt(least(t.a.x, t.b.x, t.c.x));
++            const int b1 = blockAt(most(t.a.x, t.b.x, t.c.x));
+             if (state.st.depthTest && bandHidden(t, band, b0, b1)) {
+                 continue;
+             }
+@@ -246,57 +343,9 @@ uint64_t Rasterizer::drawBand(int band) const {
+     return drawn;
+ }
+ 
+-int Rasterizer::blockAt(float x) const {
+-    return x <= 0.f ? 0 : std::min(blocksPerBand - 1, int(std::min(x, float(w))) / kBlock);
+-}
+-
+-// The farthest depth in a block, or a value at or below `enough` as soon as
+-// one is found.
+-float Rasterizer::farthestOf(int block, int band, float enough) const {
+-    const int x0 = block * kBlock, x1 = std::min(w, x0 + kBlock);
+-    const int y0 = band * kBandRows, y1 = std::min(h, y0 + kBandRows);
+-    float farthest = 1e30f;
+-    for (int y = y0; y < y1; ++y) {
+-        const float* z = zb.data() + size_t(y) * w;
+-        for (int x = x0; x < x1; ++x) {
+-            farthest = z[x] < farthest ? z[x] : farthest;
+-        }
+-        if (farthest <= enough) break;
+-    }
+-    return farthest;
+-}
+-
+-bool Rasterizer::blockHidden(Block& block, int b, int band, float nearest) const {
+-    if (nearest <= block.farthest) {
+-        return true;
+-    }
+-    if (block.changed < kBlock * kBandRows / 8) {
+-        return false;
+-    }
+-    block.changed = 0;
+-    const float farthest = farthestOf(b, band, nearest);
+-    if (farthest <= nearest) {  // the scan stops at `nearest` too
+-        return false;
+-    }
+-    block.farthest = farthest;
+-    return true;
+-}
+-
+-bool Rasterizer::bandHidden(const Waiting& t, int band, int b0, int b1) const {
+-    // None of the triangle is nearer than its nearest corner. A little
+-    // nearer, for the rounding in the rows.
+-    const float nearest = std::max({t.a.invW, t.b.invW, t.c.invW}) * 1.001f;
+-    for (int b = b0; b <= b1; ++b) {
+-        if (!blockHidden(blocks[size_t(band * blocksPerBand + b)], b, band, nearest)) {
+-            return false;
+-        }
+-    }
+-    return true;
+-}
+-
+ bool Rasterizer::bandHidden(const Triangle& t, int band, int b0, int b1) const {
+     const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
+-    const float corners = std::max({a.invW, b.invW, c.invW});
++    const float corners = most(a.invW, b.invW, c.invW);
+     // And none is nearer than the plane at the block's nearest corner.
+     const float dzdx = t.dfdx[0], dzdy = t.dfdy[0];
+     const float top = std::max(a.y, float(band * kBandRows));
+@@ -542,15 +591,13 @@ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+     }
+     const Vertex &v0 = t.corners.a, &v1 = t.corners.b, &v2 = t.corners.c;
+     const float inv = t.inv;
+-    const Vertex* const v[3] = {&v0, &v1, &v2};
+     const float highest =
+-        std::max({v0.r, v0.g, v0.b, v1.r, v1.g, v1.b, v2.r, v2.g, v2.b});
++        most(most(v0.r, v0.g, v0.b), most(v1.r, v1.g, v1.b), most(v2.r, v2.g, v2.b));
+     const float change =
+-        std::max({std::fabs(v1.r - v0.r), std::fabs(v1.g - v0.g),
+-                  std::fabs(v1.b - v0.b), std::fabs(v2.r - v0.r),
+-                  std::fabs(v2.g - v0.g), std::fabs(v2.b - v0.b)});
+-    const float fogMost = std::max({v0.fog, v1.fog, v2.fog});
+-    const float fogChange = fogMost - std::min({v0.fog, v1.fog, v2.fog});
++        most(most(std::fabs(v1.r - v0.r), std::fabs(v1.g - v0.g), std::fabs(v1.b - v0.b)),
++             most(std::fabs(v2.r - v0.r), std::fabs(v2.g - v0.g), std::fabs(v2.b - v0.b)));
++    const float fogMost = most(v0.fog, v1.fog, v2.fog);
++    const float fogChange = fogMost - least(v0.fog, v1.fog, v2.fog);
+     t.bright = highest > 255.f;
+     // Colour times 1 - fog is off by a quarter of this between the corners,
+     // and the limit for bright light holds for one amount of fog.
+@@ -569,14 +616,13 @@ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+     t.pixelY = startPixel(v0.y, h);
+     const float toX = float(t.pixelX) + 0.5f - v0.x;
+     const float toY = float(t.pixelY) + 0.5f - v0.y;
+-    auto plane = [&](int slot, const float* c, float steepest) {
+-        const float d1 = c[1] - c[0], d2 = c[2] - c[0];
++    auto plane = [&](int slot, float c0, float c1, float c2, float steepest) RW_ALWAYS_INLINE {
++        const float d1 = c1 - c0, d2 = c2 - c0;
+         const float gx = (d1 * y2 - d2 * y1) * inv;
+         const float gy = (d2 * x1 - d1 * x2) * inv;
+-        const float first = c[0] + gx * toX + gy * toY;
++        const float first = c0 + gx * toX + gy * toY;
+         // Not for slivers: their planes are too steep for integers.
+-        if (!(std::fabs(gx) < steepest && std::fabs(gy) < steepest &&
+-              std::fabs(first) < 2e9f)) {
++        if (!(most(std::fabs(gx), std::fabs(gy)) < steepest && std::fabs(first) < 2e9f)) {
+             return false;
+         }
+         t.i0[slot] = int32_t(first);
+@@ -586,49 +632,48 @@ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+     };
+ 
+     constexpr float kOne = float(1 << 20);
+-    float light[4][3];  // the factors of r, g and b, fog
+-    for (int i = 0; i < 3; ++i) {
+-        const float clear = (1.f - v[i]->fog) * (kOne / 255.f);
+-        // A little up: rounding must not take a factor below 0.
+-        light[0][i] = v[i]->r * clear + 1024.f;
+-        light[1][i] = v[i]->g * clear + 1024.f;
+-        light[2][i] = v[i]->b * clear + 1024.f;
+-        light[3][i] = v[i]->fog * kOne;
+-    }
+-    for (int k = 0; k < 4; ++k) {
+-        if (!plane(k < 3 ? k + 3 : 7, light[k], float(1 << 26))) {
+-            return Planes::Float;
+-        }
++    const float clear0 = (1.f - v0.fog) * (kOne / 255.f);
++    const float clear1 = (1.f - v1.fog) * (kOne / 255.f);
++    const float clear2 = (1.f - v2.fog) * (kOne / 255.f);
++    constexpr float kSteep = float(1 << 26);
++    // A little up: rounding must not take a factor below 0.
++    if (!plane(3, v0.r * clear0 + 1024.f, v1.r * clear1 + 1024.f, v2.r * clear2 + 1024.f, kSteep) ||
++        !plane(4, v0.g * clear0 + 1024.f, v1.g * clear1 + 1024.f, v2.g * clear2 + 1024.f, kSteep) ||
++        !plane(5, v0.b * clear0 + 1024.f, v1.b * clear1 + 1024.f, v2.b * clear2 + 1024.f, kSteep) ||
++        !plane(7, v0.fog * kOne, v1.fog * kOne, v2.fog * kOne, kSteep)) {
++        return Planes::Float;
+     }
+     t.i0[6] = int32_t(255.f * (1.f - fogMost) * kOne);
++    // Light and fog stand still for a run of pixels, as long as that makes a
++    // step of less than half a level of RGB565's 32.
++    const int32_t steepest = std::max(
++        {std::abs(t.didx[3]), std::abs(t.didx[4]), std::abs(t.didx[5]), std::abs(t.didx[7])});
++    constexpr int32_t kStep = (1 << 20) / 64;
++    t.lightRun = steepest * 16 <= kStep ? 16 : steepest * 8 <= kStep ? 8 : 4;
+ 
+     // Texture coordinates may be linear on the screen when the triangle is
+     // small, or its corners are about as far away.
+-    const float nearest = std::max({v0.invW, v1.invW, v2.invW});
+-    const float farthest = std::min({v0.invW, v1.invW, v2.invW});
++    const float nearest = most(v0.invW, v1.invW, v2.invW);
++    const float farthest = least(v0.invW, v1.invW, v2.invW);
+     if (!(farthest > 1e-9f) || nearest > farthest * 2.f) {
+         return Planes::Light;
+     }
+-    const float depth[3] = {1.f / v0.invW, 1.f / v1.invW, 1.f / v2.invW};
+-    for (int k = 0; k < 2; ++k) {
+-        const float side = float(k ? s.texture.height : s.texture.width);
+-        float c[3];
+-        for (int i = 0; i < 3; ++i) {
+-            c[i] = (k ? v[i]->vOverW : v[i]->uOverW) * depth[i];
+-        }
+-        const float lowest = std::min({c[0], c[1], c[2]});
+-        const float extent = (std::max({c[0], c[1], c[2]}) - lowest) * side;
++    const float w0 = 1.f / v0.invW, w1 = 1.f / v1.invW, w2 = 1.f / v2.invW;
++    auto texture = [&](int slot, float c0, float c1, float c2, float side) RW_ALWAYS_INLINE {
++        const float lowest = least(c0, c1, c2);
++        const float extent = (most(c0, c1, c2) - lowest) * side;
+         // Halfway between two corners, linear is off by a quarter of this.
+         if (!(extent * (nearest - farthest) <= 3.f * farthest) || extent > 4096.f) {
+-            return Planes::Light;
++            return false;
+         }
+         const float whole = std::floor(lowest);  // whole repeats of the texture
+-        for (float& value : c) {
+-            value = (value - whole) * side * 65536.f;
+-        }
+-        if (!plane(k + 1, c, float(1 << 29))) {
+-            return Planes::Light;
+-        }
++        const float scale = side * 65536.f;
++        return plane(slot, (c0 - whole) * scale, (c1 - whole) * scale, (c2 - whole) * scale,
++                     float(1 << 29));
++    };
++    if (!texture(1, v0.uOverW * w0, v1.uOverW * w1, v2.uOverW * w2, float(s.texture.width)) ||
++        !texture(2, v0.vOverW * w0, v1.vOverW * w1, v2.vOverW * w2, float(s.texture.height))) {
++        return Planes::Light;
+     }
+     return Planes::All;
+ }
+@@ -677,15 +722,21 @@ Rasterizer::Triangle::Triangle(const Waiting& t) : corners(t) {
+ }
+ 
+ template <class Row>
+-void Rasterizer::eachRow(const Triangle& t, int yStart, int yEnd, Row&& row) const {
++RW_ALWAYS_INLINE inline void Rasterizer::eachRow(const Triangle& t, int yStart, int yEnd, Row&& row) const {
+     const Vertex &a = t.corners.a, &b = t.corners.b;
+-    for (int y = yStart; y < yEnd; ++y) {
+-        const float py = float(y) + 0.5f;
+-        const float xLong = a.x + t.longSlope * (py - a.y);
+-        const float xShort = py < b.y ? a.x + t.topSlope * (py - a.y)
++    // Corner b, and with it both short edges, is on one side of the long one.
++    const bool longLeft = a.x + t.longSlope * (b.y - a.y) < b.x;
++    const float limit = float(w);
++    float py = float(yStart) + 0.5f;
++    for (int y = yStart; y < yEnd; ++y, py += 1.f) {
++        const float down = py - a.y;
++        const float xLong = a.x + t.longSlope * down;
++        const float xShort = py < b.y ? a.x + t.topSlope * down
+                                       : b.x + t.bottomSlope * (py - b.y);
+-        const int xStart = std::max(0, ceilInt(std::min(xLong, xShort) - 0.5f));
+-        const int xEnd = std::min(w, ceilInt(std::max(xLong, xShort) - 0.5f));
++        const float left = longLeft ? xLong : xShort;
++        const float right = longLeft ? xShort : xLong;
++        const int xStart = ceilInt(most(left - 0.5f, 0.f));
++        const int xEnd = ceilInt(least(right - 0.5f, limit));
+         if (xStart < xEnd && !row(y, xStart, xEnd)) {
+             return;
+         }
+@@ -714,12 +765,15 @@ int Rasterizer::firstVisibleRow(const Triangle& t, int yStart, int yEnd) const {
+ }
+ 
+ // The world's normal case: texture * light + fog, opaque or blended, with light
+-// and fog stepped as integers from the triangle's planes:
++// and fog as integers from the triangle's planes:
+ //   min(texel * (colour * (1 - fog)), limit) + fog colour * fog
+ // The values may wrap on the way: at a pixel of the triangle they are right
+-// again. Texture coordinates are the planes' too, or else exact (u/w divided
+-// by 1/w) every kRun pixels and linear in between. Blended pixels are mixed in
+-// RGB565, with 33 steps of alpha.
++// again. A row is drawn in runs of at most kRun pixels. Light and fog stand
++// still in a run, with their value at its middle: stepping them took six more
++// registers than there are, so each pixel spent half its time on loads and
++// stores. Texture coordinates are the planes' too, or else exact (u/w divided
++// by 1/w) at the ends of a run and linear in between. Blended pixels are mixed
++// in RGB565, with 33 steps of alpha.
+ template <bool Paletted, bool Blended, bool Bright>
+ uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
+                                  int yStart, int yEnd) const {
+@@ -729,124 +783,132 @@ uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
+         1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
+         1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
+     const Texture& tex = state.texture;
+-    const uint32_t* const texels = tex.texels;
++    const uint32_t* const texels = Paletted ? tex.palette : tex.texels;
+     const uint8_t* const indices = tex.indices;
+-    const uint32_t* const palette = tex.palette;
+-    const int shiftW = state.shiftW, shiftV = 16 - shiftW;
++    const uint32_t shiftV = uint32_t(16 - state.shiftW);
+     const uint32_t maskU = uint32_t(tex.width - 1);
+-    const uint32_t maskV = uint32_t(tex.height - 1) << shiftW;
++    const uint32_t maskV = uint32_t(tex.height - 1) << state.shiftW;
+     const float scaleU = float(tex.width) * 65536.f;
+     const float scaleV = float(tex.height) * 65536.f;
+     const bool exact = t.planes != Planes::All;
+     uint32_t alpha = uint32_t(t.corners.alpha);
+     alpha += alpha >> 7;  // 0..256
+     const float originX = t.corners.a.x, originY = t.corners.a.y;
+-    const int pixelX = t.pixelX, pixelY = t.pixelY;
++    const int pixelX = t.pixelX;
+     const float dz = t.dfdx[0];
+-    const uint32_t dmr = uint32_t(t.didx[3]), dmg = uint32_t(t.didx[4]),
+-                   dmb = uint32_t(t.didx[5]);
++    const int run = t.lightRun;
++    const bool depthWrite = state.st.depthWrite;
+     const uint32_t limit = uint32_t(t.i0[6]);
+     const uint32_t fogR = uint32_t(clampByte(state.st.fogR)),
+                    fogG = uint32_t(clampByte(state.st.fogG)),
+                    fogB = uint32_t(clampByte(state.st.fogB));
+-    const uint32_t dfog = uint32_t(t.didx[7]);
+-    const uint32_t dkr = fogR * dfog, dkg = fogG * dfog, dkb = fogB * dfog;
+-    auto lit = [limit](uint32_t value, uint32_t factor) {
+-        const uint32_t l = value * factor;
+-        return Bright && l > limit ? limit : l;
+-    };
+-    uint64_t drawn = 0;
++    const uint32_t dmr = uint32_t(t.didx[3]), dmg = uint32_t(t.didx[4]),
++                   dmb = uint32_t(t.didx[5]), dfog = uint32_t(t.didx[7]);
++    uint32_t drawn = 0;
+ 
+-    eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) {
+-        uint16_t* const crow = fb.data() + size_t(y) * w;
+-        float* const zrow = zb.data() + size_t(y) * w;
++    eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) RW_ALWAYS_INLINE {
+         const float dy = float(y) + 0.5f - originY;
+-        const uint32_t down = uint32_t(y - pixelY);
+-        float zStart = t.f0[0] + dz * (float(xStart) + 0.5f - originX) + t.dfdy[0] * dy;
+-        for (int x = xStart; x < xEnd;) {
+-            const int n = exact ? std::min(kRun, xEnd - x) : xEnd - x;
+-            const float zNext = zStart + dz * float(n);
+-            float* d = zrow + x;
+-            float* const dEnd = d + n;
+-            float z = zStart;
+-            while (d < dEnd && !(z > *d)) {
+-                z += dz;
+-                ++d;
+-            }
+-            if (d == dEnd) {  // all hidden
+-                x += n;
+-                zStart = zNext;
+-                continue;
++        float z = t.f0[0] + dz * (float(xStart) + 0.5f - originX) + t.dfdy[0] * dy;
++        float* d = zb.data() + size_t(y) * w + xStart;
++        float* const rowEnd = d + (xEnd - xStart);
++        while (!(z > *d)) {
++            z += dz;
++            if (++d == rowEnd) {
++                return true;  // all hidden
+             }
+-            const uint32_t skip = uint32_t(d - (zrow + x));
+-            const uint32_t right = uint32_t(x - pixelX) + skip;
+-            auto at = [&](int i) {
+-                return uint32_t(t.i0[i]) + uint32_t(t.didx[i]) * right +
+-                       uint32_t(t.didy[i]) * down;
+-            };
+-            uint32_t u, v, du, dv;
++        }
++        int left = int(rowEnd - d);
++        const int x = xEnd - left;
++        uint16_t* c = fb.data() + size_t(y) * w + x;
++
++        // The values at the first visible pixel.
++        const uint32_t right = uint32_t(x - pixelX), down = uint32_t(y - t.pixelY);
++        auto at = [&](int i) RW_ALWAYS_INLINE {
++            return uint32_t(t.i0[i]) + uint32_t(t.didx[i]) * right +
++                   uint32_t(t.didy[i]) * down;
++        };
++        uint32_t lightR = at(3), lightG = at(4), lightB = at(5), fog = at(7);
++        uint32_t u = 0, v = 0, du = 0, dv = 0;
++        float uw = 0.f, vw = 0.f;
++        if (exact) {
++            const float dx = float(x) + 0.5f - originX;
++            uw = t.f0[1] + t.dfdx[1] * dx + t.dfdy[1] * dy;
++            vw = t.f0[2] + t.dfdx[2] * dx + t.dfdy[2] * dy;
++        } else {
++            u = at(1), v = at(2);
++            du = uint32_t(t.didx[1]), dv = uint32_t(t.didx[2]);
++        }
++        do {
++            const int n = left < run ? left : run;
+             if (exact) {
+                 // One division for both ends of the run.
+-                const float dx = float(x) + 0.5f - originX;
+-                const float zEnd = zNext > 1e-9f ? zNext : zStart;
+-                const float both = 1.f / (zStart * zEnd);
+-                const float wStart = both * zEnd, wEnd = both * zStart;
+-                const float uw = t.f0[1] + t.dfdx[1] * dx + t.dfdy[1] * dy;
+-                const float vw = t.f0[2] + t.dfdx[2] * dx + t.dfdy[2] * dy;
++                const float zNext = z + dz * float(n);
++                const float zEnd = zNext > 1e-9f ? zNext : z;
++                const float both = 1.f / (z * zEnd);
++                const float wStart = both * zEnd, wEnd = both * z;
+                 float u0 = uw * wStart, v0 = vw * wStart;
+-                const float u1 = (uw + t.dfdx[1] * float(n)) * wEnd;
+-                const float v1 = (vw + t.dfdx[2] * float(n)) * wEnd;
+-                du = uint32_t(int32_t((u1 - u0) * kPart[n] * scaleU));
+-                dv = uint32_t(int32_t((v1 - v0) * kPart[n] * scaleV));
++                uw += t.dfdx[1] * float(n);
++                vw += t.dfdx[2] * float(n);
++                du = uint32_t(int32_t((uw * wEnd - u0) * kPart[n] * scaleU));
++                dv = uint32_t(int32_t((vw * wEnd - v0) * kPart[n] * scaleV));
+                 // Keep the 16.16 values small: drop whole texture repeats.
+                 u0 -= float(int(u0));
+                 v0 -= float(int(v0));
+-                u = uint32_t(int32_t(u0 * scaleU)) + du * skip;
+-                v = uint32_t(int32_t(v0 * scaleV)) + dv * skip;
+-            } else {
+-                u = at(1), v = at(2);
+-                du = uint32_t(t.didx[1]), dv = uint32_t(t.didx[2]);
++                u = uint32_t(int32_t(u0 * scaleU));
++                v = uint32_t(int32_t(v0 * scaleV));
+             }
+-            uint32_t mr = at(3), mg = at(4), mb = at(5);
+-            const uint32_t fog = at(7);
++            // Half a run on, rounded down, for the light in the middle.
++            const uint32_t middle = uint32_t(n - 1) >> 1;
++            const uint32_t mr = lightR + dmr * middle, mg = lightG + dmg * middle,
++                           mb = lightB + dmb * middle;
+             // A quarter of a step up: rounding must not take a channel below 0.
+             constexpr uint32_t kUp = 1u << 18;
+-            uint32_t kr = fogR * fog + kUp, kg = fogG * fog + kUp,
+-                     kb = fogB * fog + kUp;
+-            uint16_t* c = crow + x + skip;
+-            for (;;) {
++            const uint32_t f = fog + dfog * middle;
++            const uint32_t kr = fogR * f + kUp, kg = fogG * f + kUp, kb = fogB * f + kUp;
++            float* const dEnd = d + n;
++            uint32_t missed = 0;
++            do {
+                 if (z > *d) {
+                     const uint32_t i = ((v >> shiftV) & maskV) | ((u >> 16) & maskU);
+-                    const uint32_t p = Paletted ? palette[indices[i]] : texels[i];
+-                    const uint32_t a = Blended ? ((p >> 24) * alpha) >> 8 : p >> 24;
+-                    if (a >= 2) {  // the shader drops alpha <= 1/255
+-                        uint32_t colour =
+-                            (((lit(p & 0xFF, mr) + kr) >> 12) & 0xF800u) |
+-                            (((lit((p >> 8) & 0xFF, mg) + kg) >> 17) & 0x07E0u) |
+-                            ((lit((p >> 16) & 0xFF, mb) + kb) >> 23);
++                    const uint32_t p = texels[Paletted ? indices[i] : i];
++                    const uint32_t a = Blended ? ((p >> 24) * alpha) >> 8 : 0;
++                    // The shader drops alpha <= 1/255.
++                    if (Blended ? a >= 2 : p >= 2u << 24) {
++                        uint32_t r = (p & 0xFF) * mr, g = ((p >> 8) & 0xFF) * mg,
++                                 b = ((p >> 16) & 0xFF) * mb;
++                        if (Bright) {
++                            r = r > limit ? limit : r;
++                            g = g > limit ? limit : g;
++                            b = b > limit ? limit : b;
++                        }
++                        uint32_t colour = (((r + kr) >> 23) << 11) |
++                                          (((g + kg) >> 22) << 5) |
++                                          ((b + kb) >> 23);
+                         if (Blended && a < 252) {
+                             colour = mix565(colour, *c, (a + 4) >> 3);
+                         }
+                         *c = uint16_t(colour);
+-                        *d = z;
+-                        ++drawn;
++                        if (!Blended || depthWrite) {
++                            *d = z;
++                        }
++                    } else {
++                        ++missed;
+                     }
++                } else {
++                    ++missed;
+                 }
+-                if (++d == dEnd) break;
+-                ++c;
+                 z += dz;
+                 u += du;
+                 v += dv;
+-                mr += dmr;
+-                mg += dmg;
+-                mb += dmb;
+-                kr += dkr;
+-                kg += dkg;
+-                kb += dkb;
+-            }
+-            x += n;
+-            zStart = zNext;
+-        }
++                ++c;
++            } while (++d != dEnd);
++            drawn += uint32_t(n) - missed;
++            left -= n;
++            lightR += dmr * uint32_t(n);
++            lightG += dmg * uint32_t(n);
++            lightB += dmb * uint32_t(n);
++            fog += dfog * uint32_t(n);
++        } while (left);
+         return true;
+     });
+     return drawn;
+@@ -883,6 +945,21 @@ uint64_t Rasterizer::rows(const WaitingState& state, const Triangle& t,
+     const float originX = t.corners.a.x, originY = t.corners.a.y;
+     uint64_t drawn = 0;
+ 
++    // One colour, nothing under it counts: the bars of a cutscene, menus.
++    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
++    auto same = [&](float Vertex::*m) { return a.*m == b.*m && a.*m == c.*m; };
++    if (!textured && st.blend == Blend::None && !st.depthTest && !st.depthWrite &&
++        t.corners.alpha > 1 && a.fog <= 0.f && same(&Vertex::fog) && same(&Vertex::r) &&
++        same(&Vertex::g) && same(&Vertex::b)) {
++        const uint16_t colour = pack565(clampByte(a.r), clampByte(a.g), clampByte(a.b));
++        eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) RW_ALWAYS_INLINE {
++            fillRow(fb.data() + size_t(y) * w + xStart, xEnd - xStart, colour);
++            drawn += uint64_t(xEnd - xStart);
++            return true;
++        });
++        return drawn;
++    }
++
+     eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) {
+         const float py = float(y) + 0.5f;
+         uint16_t* crow = fb.data() + size_t(y) * w;
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index 74ab663c..6b0e19e7 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -100,7 +100,7 @@ private:
+         bool textured;
+         bool powerOfTwo;
+         uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
+-        /// Texture, colour and fog, opaque or blended by alpha, depth on.
++        /// Texture, colour and fog, opaque or blended by alpha, depth tested.
+         bool plain;
+     };
+ 
+@@ -203,6 +203,7 @@ private:
+             struct { int32_t i0[kAttributes], didx[kAttributes], didy[kAttributes]; };
+         };
+         int pixelX, pixelY;
++        int lightRun;  ///< pixels for which light and fog may stand still
+         Planes planes;
+         bool bright;  ///< the light is above 255 somewhere
+     };
+@@ -214,6 +215,7 @@ private:
+     bool bandHidden(const Waiting& t, int band, int b0, int b1) const;
+     bool bandHidden(const Triangle& t, int band, int b0, int b1) const;
+     bool blockHidden(Block& block, int b, int band, float nearest) const;
++    bool rescanHides(Block& block, int b, int band, float nearest) const;
+     /// The first row with a pixel that passes the depth test, or yEnd.
+     int firstVisibleRow(const Triangle& t, int yStart, int yEnd) const;
+     void setUp(Triangle& t, const WaitingState& state) const;
+-- 
+2.56.1
+
