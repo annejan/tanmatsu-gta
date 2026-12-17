@@ -1,7 +1,7 @@
 From 3bbea7236f380522f8e12f7dc847e184f0b69a7e Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 02:17:43 +0100
-Subject: [PATCH 37/37] Cutscenes follow their sound; game logic once a frame;
+Subject: [PATCH 37/38] Cutscenes follow their sound; game logic once a frame;
  AutoPlay
 
 At 5 frames a second a cutscene took twice as long as its sound, so the second half was silent. Now its time follows the music, and its scenery loads before the music starts. Physics keeps its steps of 1/30 s; scripts, characters and the rest take one step per frame. RW_AUTOPLAY=1 (on the badge: a file named autoplay next to the game data) plays the first minutes by itself, to measure builds. The badge draws 320x192.
