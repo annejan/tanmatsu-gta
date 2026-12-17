@@ -1,7 +1,7 @@
 From 752ab4c6628c7b64a52f53db9c88efad8f0b8a00 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 15:46:02 +0100
-Subject: [PATCH 28/46] RW_TICK_HZ: the number of world ticks a second as a
+Subject: [PATCH 28/47] RW_TICK_HZ: the number of world ticks a second as a
  build setting
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
