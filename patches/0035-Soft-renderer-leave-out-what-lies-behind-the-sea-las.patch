@@ -1,0 +1,506 @@
+From ccd0c18245c40a5ec79ca45f00a0df1d48a68682 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 01:29:17 +0100
+Subject: [PATCH 35/35] Soft renderer: leave out what lies behind; the sea
+ last; RW_SOFTSIZE
+
+Each block of 16x16 pixels knows its farthest depth. Triangles (per band) and whole objects (by bounding sphere) behind it are skipped. The picture is the same. Bounding spheres now hold every vertex of their model.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/loaders/LoaderDFF.cpp           |  16 ++++
+ rwengine/src/render/GameRenderer.cpp   |  22 ++++-
+ rwengine/src/render/ObjectRenderer.cpp |  14 +++-
+ rwengine/src/render/ObjectRenderer.hpp |   3 +
+ rwengine/src/render/OpenGLRenderer.hpp |   3 +
+ rwengine/src/render/SoftRasterizer.cpp | 106 ++++++++++++++++++++++++-
+ rwengine/src/render/SoftRasterizer.hpp |  19 +++++
+ rwengine/src/render/SoftRenderer.cpp   |  60 ++++++++++++--
+ rwengine/src/render/SoftRenderer.hpp   |  12 ++-
+ 9 files changed, 237 insertions(+), 18 deletions(-)
+
+diff --git a/rwcore/loaders/LoaderDFF.cpp b/rwcore/loaders/LoaderDFF.cpp
+index 39293884..1ceedee8 100644
+--- a/rwcore/loaders/LoaderDFF.cpp
++++ b/rwcore/loaders/LoaderDFF.cpp
+@@ -281,6 +281,22 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
+         const glm::vec3 origin = (lo + hi) * 0.5f;
+         const glm::vec3 half = (hi - lo) * 0.5f;
+         const float extent = std::max({half.x, half.y, half.z, 1e-6f});
++        // The file's bounding sphere is too small for some models (cutscene
++        // actors). Make it hold every vertex, or take the one around the
++        // box when that is smaller.
++        auto& bounds = geom->geometryBounds;
++        const glm::vec3 centre = bounds.center;
++        float fromCentre = 0.f, fromOrigin = 0.f;
++        for (const auto& v : verts) {
++            fromCentre = std::max(fromCentre, glm::distance(v.position, centre));
++            fromOrigin = std::max(fromOrigin, glm::distance(v.position, origin));
++        }
++        if (fromOrigin < fromCentre) {
++            bounds.center = origin;
++            bounds.radius = fromOrigin * 1.001f;
++        } else {
++            bounds.radius = fromCentre * 1.001f;
++        }
+         soft.posScale = extent / 32767.f;
+         soft.uvScale = std::max(uvMax, 1e-6f) / 32767.f;
+         soft.origin[0] = origin.x;
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index f731cde1..75a07e6d 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -269,10 +269,17 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+         softRenderer->stats.listUs = static_cast<uint64_t>(
+             std::chrono::duration_cast<std::chrono::microseconds>(
+                 std::chrono::steady_clock::now() - t0).count());
++        const auto* first = renderList.data();
++        const auto* last = first + renderList.size();
++        const auto* blended = std::find_if(
++            first, last, [](const Renderer::RenderInstruction& ri) {
++                return ri.drawInfo.blendMode != BlendMode::BLEND_NONE;
++            });
++        softRenderer->drawList(first, blended);
+         softRenderer->drawWater(
+             world->data->waterHeights, world->data->realWater,
+             world->data->findSlotTexture("particle", "water_old"));
+-        softRenderer->drawList(renderList);
++        softRenderer->drawList(blended, last);
+         // The textures of this list stay loaded until the next world tick,
+         // but draw now: the time below is then the whole scene's.
+         softRenderer->raster().flush();
+@@ -282,8 +289,8 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+             static int frame = 0;
+             if (++frame % 60 == 0) {
+                 const auto& st = softRenderer->stats;
+-                std::fprintf(stderr, "SOFT us %lld list %zu draws %llu tris in %llu drawn %llu pixels %llu\n",
+-                             static_cast<long long>(us), renderList.size(), static_cast<unsigned long long>(st.draws),
++                std::fprintf(stderr, "SOFT us %lld list %zu hidden %llu draws %llu tris in %llu drawn %llu pixels %llu\n",
++                             static_cast<long long>(us), renderList.size(), static_cast<unsigned long long>(st.hidden), static_cast<unsigned long long>(st.draws),
+                              (unsigned long long)st.trianglesIn,
+                              (unsigned long long)st.trianglesDrawn,
+                              (unsigned long long)softRenderer->raster().stats.pixels);
+@@ -631,7 +638,14 @@ void GameRenderer::ensureSoftRenderer() {
+         if (s[0] == '2') {
+             softRenderer = std::make_unique<SoftRenderer>(800, 480);
+         } else if (s[0] != '0') {
+-            softRenderer = std::make_unique<SoftRenderer>(400, 240);
++            // RW_SOFTSIZE=WxH: the size of the picture.
++            int w = 400, h = 240;
++            const char* size = std::getenv("RW_SOFTSIZE");
++            if (size && (std::sscanf(size, "%dx%d", &w, &h) != 2 || w < 64 ||
++                         h < 64 || w > 800 || h > 480)) {
++                w = 400, h = 240;
++            }
++            softRenderer = std::make_unique<SoftRenderer>(w, h);
+         }
+     }
+ #ifdef RW_NO_GL
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index 4c3df5c3..db0a048d 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -36,6 +36,7 @@ float ObjectRenderer::drawDistanceFactor() {
+     }();
+     return factor;
+ }
++float ObjectRenderer::minApparentSize = 0.f;
+ #define kDrawDistanceFactor (ObjectRenderer::drawDistanceFactor())
+ #define kVehicleDrawDistanceFactor kDrawDistanceFactor
+ constexpr float kMagicLODDistance = 330.f;
+@@ -133,12 +134,23 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
+     // The centre turns with the object: without that, a turned road or wall
+     // whose origin is far from its middle goes missing while it is in view.
+     glm::vec3 boundpos = glm::vec3(transform * glm::vec4(bounds.center, 1.f));
+-    if (!m_camera.frustum.intersects(boundpos, bounds.radius)) {
++    // Wheels are scaled; map objects are not.
++    const float radius =
++        bounds.radius * std::max(1.f, glm::length(glm::vec3(transform[0])));
++    if (!m_camera.frustum.intersects(boundpos, radius)) {
++        culled++;
++        return;
++    }
++    if (radius < glm::length(boundpos - m_camera.position) * minApparentSize) {
+         culled++;
+         return;
+     }
+ 
++    const std::size_t first = render.size();
+     renderGeometry(geometry.get(), transform, object, render);
++    for (std::size_t i = first; i < render.size(); ++i) {
++        render[i].bounds = glm::vec4(boundpos, radius);
++    }
+ }
+ 
+ void ObjectRenderer::renderClump(Clump* model, const glm::mat4& worldtransform,
+diff --git a/rwengine/src/render/ObjectRenderer.hpp b/rwengine/src/render/ObjectRenderer.hpp
+index dd1b91d8..e7b8e6a7 100644
+--- a/rwengine/src/render/ObjectRenderer.hpp
++++ b/rwengine/src/render/ObjectRenderer.hpp
+@@ -28,6 +28,9 @@ class ObjectRenderer {
+ public:
+     /// Multiplier on IDE draw distances (1.5, times RW_DRAWSCALE).
+     static float drawDistanceFactor();
++    /// Objects whose radius is below this part of their distance are not
++    /// drawn (0: everything is).
++    static float minApparentSize;
+ 
+     ObjectRenderer(GameWorld* world, const ViewCamera& camera,
+                    float renderAlpha)
+diff --git a/rwengine/src/render/OpenGLRenderer.hpp b/rwengine/src/render/OpenGLRenderer.hpp
+index 8d7df50e..c5960abd 100644
+--- a/rwengine/src/render/OpenGLRenderer.hpp
++++ b/rwengine/src/render/OpenGLRenderer.hpp
+@@ -124,6 +124,9 @@ public:
+         glm::mat4 model;
+         DrawBuffer* dbuff;
+         Renderer::DrawParameters drawInfo;
++        /// Bounding sphere in the world, for the software renderer's test
++        /// for hidden objects. A radius below 0: not known.
++        glm::vec4 bounds{0.f, 0.f, 0.f, -1.f};
+ 
+         RenderInstruction(RenderKey key, const glm::mat4& model,
+                           DrawBuffer* dbuff, const Renderer::DrawParameters& dp)
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 406f3340..ef315c68 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -97,6 +97,8 @@ Rasterizer::Rasterizer(int width, int height)
+     , h(height)
+     , fb(size_t(width) * height)
+     , zb(size_t(width) * height)
++    , blocksPerBand((width + kBlock - 1) / kBlock)
++    , blocks(size_t(blocksPerBand) * size_t((height + kBandRows - 1) / kBandRows))
+     , own(width, height)
+     , clearColours(size_t(height)) {
+ }
+@@ -104,6 +106,8 @@ Rasterizer::Rasterizer(int width, int height)
+ void Rasterizer::clearRows(const uint16_t* rowColours) {
+     std::copy(rowColours, rowColours + h, clearColours.begin());
+     clearWaiting = true;
++    // At once, not with the bands: maybeVisible() may come first.
++    std::fill(blocks.begin(), blocks.end(), Block{});
+     own.clear();
+ }
+ 
+@@ -181,13 +185,111 @@ uint64_t Rasterizer::drawBand(int band) const {
+                 state = batch->states[t.state];
+                 state.st.texture = &state.texture;
+             }
+-            drawn += rows(state, t, std::max(top, firstRow(t.ay)),
+-                          std::min(bottom, firstRow(t.cy)));
++            if (state.st.depthTest && bandHidden(t, band)) {
++                continue;
++            }
++            const uint64_t n = rows(state, t, std::max(top, firstRow(t.ay)),
++                                    std::min(bottom, firstRow(t.cy)));
++            drawn += n;
++            if (n && state.st.depthWrite) {
++                // Which blocks got how many is not known: share them out.
++                const int b0 = blockAt(std::min({t.ax, t.bx, t.cx}));
++                const int b1 = blockAt(std::max({t.ax, t.bx, t.cx}));
++                const uint32_t each = uint32_t(n) / uint32_t(b1 - b0 + 1) + 1;
++                for (int b = b0; b <= b1; ++b) {
++                    blocks[size_t(band * blocksPerBand + b)].changed += each;
++                }
++            }
++        }
++    }
++    // For maybeVisible(), which must not change anything.
++    for (int b = 0; b < blocksPerBand; ++b) {
++        Block& block = blocks[size_t(band * blocksPerBand + b)];
++        if (block.changed) {
++            block.farthest = farthestOf(b, band, 0.f);
++            block.changed = 0;
+         }
+     }
+     return drawn;
+ }
+ 
++int Rasterizer::blockAt(float x) const {
++    return x <= 0.f ? 0 : std::min(blocksPerBand - 1, int(std::min(x, float(w))) / kBlock);
++}
++
++// The farthest depth in a block, or a value at or below `enough` as soon as
++// one is found.
++float Rasterizer::farthestOf(int block, int band, float enough) const {
++    const int x0 = block * kBlock, x1 = std::min(w, x0 + kBlock);
++    const int y0 = band * kBandRows, y1 = std::min(h, y0 + kBandRows);
++    float farthest = 1e30f;
++    for (int y = y0; y < y1; ++y) {
++        const float* z = zb.data() + size_t(y) * w;
++        for (int x = x0; x < x1; ++x) {
++            farthest = z[x] < farthest ? z[x] : farthest;
++        }
++        if (farthest <= enough) break;
++    }
++    return farthest;
++}
++
++// True when no pixel of the triangle in this band can pass the depth test.
++bool Rasterizer::bandHidden(const Waiting& t, int band) const {
++    // 1/w at the three corners, from its plane: none of the triangle is
++    // nearer than the nearest corner.
++    const float originX = t.origin == 0 ? t.ax : (t.origin == 1 ? t.bx : t.cx);
++    const float originY = t.origin == 0 ? t.ay : (t.origin == 1 ? t.by : t.cy);
++    const float dzdx = t.dfdx[0], dzdy = t.dfdy[0];
++    auto at = [&](float x, float y) {
++        return t.f0[0] + dzdx * (x - originX) + dzdy * (y - originY);
++    };
++    const float corners =
++        std::max({at(t.ax, t.ay), at(t.bx, t.by), at(t.cx, t.cy)});
++    // And none is nearer than the plane at the block's nearest corner.
++    const float top = std::max(t.ay, float(band * kBandRows));
++    const float bottom = std::min(t.cy, float((band + 1) * kBandRows));
++    const float nearY = dzdy > 0.f ? bottom : top;
++    const int b0 = blockAt(std::min({t.ax, t.bx, t.cx}));
++    const int b1 = blockAt(std::max({t.ax, t.bx, t.cx}));
++    for (int b = b0; b <= b1; ++b) {
++        const float nearX = float(dzdx > 0.f ? (b + 1) * kBlock : b * kBlock);
++        // A little nearer, for the rounding in the spans.
++        const float nearest = std::min(corners, at(nearX, nearY)) * 1.001f;
++        Block& block = blocks[size_t(band * blocksPerBand + b)];
++        if (nearest <= block.farthest) {
++            continue;
++        }
++        if (block.changed < kBlock * kBandRows / 8) {
++            return false;
++        }
++        block.changed = 0;
++        const float farthest = farthestOf(b, band, nearest);
++        if (farthest <= nearest) {  // the scan stops at `nearest` too
++            return false;
++        }
++        block.farthest = farthest;
++    }
++    return true;
++}
++
++bool Rasterizer::maybeVisible(int x0, int y0, int x1, int y1,
++                              float nearest) const {
++    x0 = std::max(x0, 0), y0 = std::max(y0, 0);
++    x1 = std::min(x1, w), y1 = std::min(y1, h);
++    if (x0 >= x1 || y0 >= y1) {
++        return false;
++    }
++    nearest *= 1.001f;
++    for (int band = y0 / kBandRows; band <= (y1 - 1) / kBandRows; ++band) {
++        for (int b = x0 / kBlock; b <= (x1 - 1) / kBlock; ++b) {
++            if (nearest > blocks[size_t(band * blocksPerBand + b)].farthest) {
++                return true;
++            }
++        }
++    }
++    return false;
++}
++
+ // One row of a textured triangle with power-of-two texture sides. The
+ // texture coordinates are exact (u/w divided by 1/w) every kSpan pixels and
+ // linear in between; colour, alpha and fog step in 16.16 fixed point. The
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index cebce118..bae647a5 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -141,6 +141,11 @@ public:
+     /// Draw the own batch, then these in their order, and empty them.
+     void draw(Batch* const* batches, std::size_t n);
+ 
++    /// False when everything in this rectangle of pixels (x1 and y1 not
++    /// included) is already nearer than 1/w = nearest. Call it between two
++    /// draw()s, from any core.
++    bool maybeVisible(int x0, int y0, int x1, int y1, float nearest) const;
++
+     struct Stats {
+         uint64_t triangles = 0;  ///< with at least one row on the screen
+         uint64_t pixels = 0;
+@@ -166,6 +171,7 @@ private:
+ 
+     void drawBands();
+     uint64_t drawBand(int band) const;
++    bool bandHidden(const Waiting& t, int band) const;
+     uint64_t rows(const WaitingState& state, const Waiting& t, int yStart,
+                   int yEnd) const;
+     /// One row with any State. f: the attributes at pixel x.
+@@ -185,6 +191,19 @@ private:
+     // own rows.
+     mutable std::vector<uint16_t> fb;
+     mutable std::vector<float> zb;
++    /// For each block of kBlock x kBandRows pixels a depth that none of its
++    /// pixels lies behind. Depth only comes nearer within a frame, so an old
++    /// value is still right, only less useful; `changed` counts (roughly)
++    /// the pixels drawn since.
++    static constexpr int kBlock = 16;
++    struct Block {
++        float farthest = 0.f;
++        uint32_t changed = 0;
++    };
++    int blockAt(float x) const;
++    float farthestOf(int block, int band, float enough) const;
++    int blocksPerBand;
++    mutable std::vector<Block> blocks;
+     Batch own;
+     std::vector<Batch*> drawing;         ///< what drawBands() draws
+     std::vector<uint16_t> clearColours;  ///< per row
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 1f3dfa68..e0b0c2dd 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -64,9 +64,8 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
+     rasterizer.clearRows(skyRows.data());
+ }
+ 
+-void SoftRenderer::drawList(const Renderer::RenderList& list) {
+-    const Renderer::RenderInstruction* next = list.data();
+-    const Renderer::RenderInstruction* const end = next + list.size();
++void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
++                            const Renderer::RenderInstruction* end) {
+     while (next != end) {
+         partCount = 0;
+         while (next != end && partCount < kParts) {
+@@ -103,6 +102,7 @@ void SoftRenderer::drawList(const Renderer::RenderList& list) {
+         stats.draws += worker.stats.draws;
+         stats.trianglesIn += worker.stats.trianglesIn;
+         stats.trianglesDrawn += worker.stats.trianglesDrawn;
++        stats.hidden += worker.stats.hidden;
+         worker.stats = {};
+     }
+ }
+@@ -118,11 +118,44 @@ void SoftRenderer::drawParts() {
+         if (i >= partCount) break;
+         worker.out = parts[i].batch.get();
+         for (auto ri = parts[i].first; ri != parts[i].last; ++ri) {
++            if (hidden(*ri)) {
++                worker.stats.hidden++;
++                continue;
++            }
+             draw(worker, ri->model, ri->dbuff, ri->drawInfo);
+         }
+     }
+ }
+ 
++// True when the object's bounding sphere lies behind what the earlier parts
++// of the list drew. The list is sorted near to far.
++bool SoftRenderer::hidden(const Renderer::RenderInstruction& ri) const {
++    const float radius = ri.bounds.w;
++    if (radius < 0.f || ri.drawInfo.depthMode == DepthMode::OFF) {
++        return false;
++    }
++    const glm::vec4 c = scene.view * glm::vec4(glm::vec3(ri.bounds), 1.f);
++    const float nearW = -c.z - radius, farW = -c.z + radius;
++    if (nearW < 0.1f) {
++        return false;
++    }
++    // The box around the sphere, along the view's axes.
++    const float px = scene.projection[0][0], py = scene.projection[1][1];
++    auto low = [&](float v) { return v / (v < 0.f ? nearW : farW); };
++    auto high = [&](float v) { return v / (v > 0.f ? nearW : farW); };
++    const float w = float(rasterizer.width()), h = float(rasterizer.height());
++    const float x0 = (low(c.x - radius) * px * 0.5f + 0.5f) * w;
++    const float x1 = (high(c.x + radius) * px * 0.5f + 0.5f) * w;
++    const float y0 = (0.5f - high(c.y + radius) * py * 0.5f) * h;
++    const float y1 = (0.5f - low(c.y - radius) * py * 0.5f) * h;
++    auto pixel = [](float v, float most) {
++        return int(v < 0.f ? 0.f : (v > most ? most : v));
++    };
++    return !rasterizer.maybeVisible(pixel(x0, w), pixel(y0, h),
++                                    pixel(x1 + 1.f, w), pixel(y1 + 1.f, h),
++                                    1.f / nearW);
++}
++
+ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+                         DrawBuffer* dbuff,
+                         const Renderer::DrawParameters& p) const {
+@@ -301,8 +334,6 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
+     }
+     soft::State st;
+     st.texture = &texture;
+-    st.depthTest = false;
+-    st.depthWrite = false;
+     st.fogR = scene.fogColour.r * 255.f;
+     st.fogG = scene.fogColour.g * 255.f;
+     st.fogB = scene.fogColour.b * 255.f;
+@@ -332,6 +363,21 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
+         return v;
+     };
+ 
++    // 1/w, u/w and v/w times the same small number: the texture stays in
++    // place, and the depth is farther than any object's.
++    struct Behind {
++        soft::Rasterizer& raster;
++        static soft::Vertex back(soft::Vertex v) {
++            constexpr float k = 1e-5f;
++            v.invW *= k, v.uOverW *= k, v.vOverW *= k;
++            return v;
++        }
++        void triangle(const soft::Vertex& a, const soft::Vertex& b,
++                      const soft::Vertex& c) {
++            raster.triangle(back(a), back(b), back(c));
++        }
++    } behind{rasterizer};
++
+     for (int x = x0; x <= x1; ++x) {
+         for (int y = y0; y <= y1; ++y) {
+             const uint8_t i = tiles[x * WATER_HQ_DATA_SIZE + y];
+@@ -349,8 +395,8 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
+             const ClipVertex c11 = corner(ax + tile, ay + tile, h);
+             const ClipVertex c01 = corner(ax, ay + tile, h);
+             stats.trianglesIn += 2;
+-            triangle(rasterizer, stats, c00, c10, c11);
+-            triangle(rasterizer, stats, c00, c11, c01);
++            triangle(behind, stats, c00, c10, c11);
++            triangle(behind, stats, c00, c11, c01);
+         }
+     }
+ }
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index bca78e14..c1624b3a 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -30,14 +30,16 @@ public:
+                     const glm::vec3& skyTop, const glm::vec3& skyBottom);
+ 
+     /// The sea and the canals, from OpenRW's 128x128 water table: one flat
+-    /// quad per tile within fog range, drawn first without depth, as the GL
+-    /// water pass does.
++    /// quad per tile within fog range. The GL water pass comes first and has
++    /// no depth. Here it comes after the opaque objects, behind everything,
++    /// so it only fills the pixels that are still empty: the same picture.
+     void drawWater(const float* heights, const uint8_t* tiles,
+                    const TextureData* texture);
+ 
+     /// The list in its order. The vertices of different parts of it are
+     /// worked out on all cores, then the pixels.
+-    void drawList(const Renderer::RenderList& list);
++    void drawList(const Renderer::RenderInstruction* first,
++                  const Renderer::RenderInstruction* end);
+ 
+     /// 2D on top of the frame, in window pixels (x right, y down), scaled
+     /// to the raster. Colour 0..1, times the texture (or its alpha only).
+@@ -72,6 +74,7 @@ public:
+         uint64_t draws = 0;
+         uint64_t trianglesIn = 0;    ///< before culling and clipping
+         uint64_t trianglesDrawn = 0; ///< handed to the rasterizer
++        uint64_t hidden = 0;         ///< draws left out: behind others
+         uint64_t listUs = 0;         ///< building and sorting the list
+     };
+     /// Counts for the last frame (reset by beginFrame).
+@@ -99,6 +102,7 @@ private:
+     void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,
+               const Renderer::DrawParameters& p) const;
+     void drawParts();
++    bool hidden(const Renderer::RenderInstruction& ri) const;
+     template <class Out>
+     void triangle(Out& out, Stats& stats, const ClipVertex& a,
+                   const ClipVertex& b, const ClipVertex& c) const;
+@@ -113,7 +117,7 @@ private:
+     /// drawList() cuts the list into parts of about this many triangles and
+     /// draws the pixels after every kParts of them.
+     static constexpr std::size_t kPartTriangles = 1024;
+-    static constexpr std::size_t kParts = 8;
++    static constexpr std::size_t kParts = 4;
+     struct Part {
+         std::unique_ptr<soft::Batch> batch;
+         const Renderer::RenderInstruction* first = nullptr;
+-- 
+2.56.1
+
