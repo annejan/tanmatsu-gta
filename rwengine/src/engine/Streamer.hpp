@@ -6,6 +6,7 @@
 #include <unordered_map>
 #include <vector>
 
+#include <glm/geometric.hpp>
 #include <glm/vec3.hpp>
 
 class GameWorld;
@@ -47,6 +48,12 @@ public:
      * @param force rescan even if the focus moved less than kRescanDistance.
      */
     void update(const glm::vec3& focus, bool force = false);
+
+    /// Within 300 m of the focus: farther than any small object is drawn.
+    bool isNear(const glm::vec3& position) const {
+        const glm::vec3 d = position - lastFocus;
+        return glm::dot(d, d) < 300.f * 300.f;
+    }
 
     struct Stats {
         std::size_t registered = 0;

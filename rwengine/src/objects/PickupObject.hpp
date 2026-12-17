@@ -114,8 +114,18 @@ public:
         behaviourFlags = flags;
     }
 
+    /// False when the place is too far away to see or touch: then the pickup
+    /// is out of the physics world and does not turn.
+    bool isNear() const {
+        return m_near;
+    }
+
 private:
+    void updateGhost();
+
     std::unique_ptr<btPairCachingGhostObject> m_ghost;
+    bool m_near = true;
+    bool m_ghostInWorld = false;
     std::unique_ptr<btSphereShape> m_shape;
     bool m_enabled = false;
     float m_enableTimer = 0.f;

@@ -298,6 +298,8 @@ public:
     std::vector<GameObject*> dynamicObjects;
     /// The instances with an atomic or a body; they keep this list themselves.
     std::vector<InstanceObject*> activeInstances;
+    /// Those of them that have work in every physics step.
+    std::vector<InstanceObject*> tickedInstances;
 
     /// Adds an object that is already in its pool.
     void addObject(GameObject* object);

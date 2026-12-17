@@ -73,7 +73,29 @@ InstanceObject::~InstanceObject() {
     }
 }
 
+bool InstanceObject::needsTick() const {
+    return body && dynamics &&
+           (floating || changeAtomic != -1 ||
+            (usePhysics && body->getBulletBody()->getInvMass() == 0.f));
+}
+
+void InstanceObject::updateTicked() {
+    const bool ticked = needsTick();
+    if (ticked == ticked_) {
+        return;
+    }
+    ticked_ = ticked;
+    auto& list = engine->tickedInstances;
+    if (ticked) {
+        list.push_back(this);
+    } else {
+        *std::find(list.begin(), list.end(), this) = list.back();
+        list.pop_back();
+    }
+}
+
 void InstanceObject::updateActive() {
+    updateTicked();
     const bool active = atomic_ || body;
     if (active == active_) {
         return;
@@ -102,13 +124,18 @@ void InstanceObject::tickPhysics(float dt) {
     if (changeAtomic != -1) {
         RW_ASSERT(getModelInfo<SimpleModelInfo>()->getNumAtomics() >
                   changeAtomic);
-        changeModel(getModelInfo<SimpleModelInfo>(), changeAtomic);
+        const int atomic = changeAtomic;
         changeAtomic = -1;
+        changeModel(getModelInfo<SimpleModelInfo>(), atomic);
     }
 
     if (usePhysics) {
-        body->changeMass(dynamics->mass);
+        // Once per body: it leaves the world and comes back.
+        if (body->getBulletBody()->getInvMass() == 0.f) {
+            body->changeMass(dynamics->mass);
+        }
     }
+    updateTicked();
 
     // Only certain objects should float on water
     if (floating) {
@@ -296,6 +323,7 @@ bool InstanceObject::takeDamage(const GameObject::DamageInfo& dmg) {
             default:
                 break;
         }
+        updateTicked();
     }
 
     return true;

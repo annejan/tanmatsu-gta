@@ -814,10 +814,13 @@ void GameWorld::PhysicsTickCallback(btDynamicsWorld* physWorld,
         object->tickPhysics(timeStep);
     }
 
-    RW_PROFILE_COUNTER_SET("physicsTick/activeInstances", world->activeInstances.size());
-    // Only instances with a body have physics.
-    for (std::size_t i = 0; i < world->activeInstances.size(); ++i) {
-        world->activeInstances[i]->tickPhysics(timeStep);
+    RW_PROFILE_COUNTER_SET("physicsTick/tickedInstances", world->tickedInstances.size());
+    // From the back: a tick can take its instance off the list, which moves
+    // the last one, already done, to its place.
+    for (std::size_t i = world->tickedInstances.size(); i-- > 0;) {
+        if (i < world->tickedInstances.size()) {
+            world->tickedInstances[i]->tickPhysics(timeStep);
+        }
     }
 }
 

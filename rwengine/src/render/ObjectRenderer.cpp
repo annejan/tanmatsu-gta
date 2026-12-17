@@ -329,7 +329,7 @@ void ObjectRenderer::renderVehicle(VehicleObject* vehicle,
 }
 
 void ObjectRenderer::renderPickup(PickupObject* pickup, RenderList& outList) {
-    if (!pickup->isEnabled()) return;
+    if (!pickup->isEnabled() || !pickup->isNear()) return;
     const auto& atomic = pickup->getAtomic();
     renderAtomic(atomic.get(), glm::mat4(1.f), nullptr, outList);
 }

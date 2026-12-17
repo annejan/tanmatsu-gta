@@ -16,6 +16,7 @@
 #include "engine/GameData.hpp"
 #include "engine/GameState.hpp"
 #include "engine/GameWorld.hpp"
+#include "engine/Streamer.hpp"
 #include "engine/ScreenText.hpp"
 #include "objects/CharacterObject.hpp"
 #include "objects/PickupObject.hpp"
@@ -220,6 +221,8 @@ PickupObject::PickupObject(GameWorld* world, const glm::vec3& position,
     m_ghost->setCollisionShape(m_shape.get());
     m_ghost->setCollisionFlags(btCollisionObject::CF_KINEMATIC_OBJECT |
                                btCollisionObject::CF_NO_CONTACT_RESPONSE);
+    // It never moves: no new bounding box in every step.
+    m_ghost->forceActivationState(DISABLE_SIMULATION);
 
     m_colourId = 0;
     if (modelinfo->name == "colt45")
@@ -307,6 +310,15 @@ void PickupObject::tick(float dt) {
         }
     }
 
+    const bool near = !engine->streamer || engine->streamer->isNear(getPosition());
+    if (near != m_near) {
+        m_near = near;
+        updateGhost();
+    }
+    if (!m_near) {
+        return;
+    }
+
     float time = engine->getGameTime();
     float colourValue = 0.5f * (std::sin(time * 3.0664064f) * 0.3f + 0.3f);
     uint32_t* colour = &colours[m_colourId];
@@ -378,15 +390,24 @@ void PickupObject::tick(float dt) {
 
 void PickupObject::setEnabled(bool enabled) {
     if (!m_enabled && enabled) {
-        engine->dynamicsWorld->addCollisionObject(
-            m_ghost.get(), btBroadphaseProxy::SensorTrigger);
         m_corona.size = glm::vec2(1.5f, 1.5f);
     } else if (m_enabled && !enabled) {
-        engine->dynamicsWorld->removeCollisionObject(m_ghost.get());
         m_corona.size = glm::vec2(0.f, 0.f);
     }
 
     m_enabled = enabled;
+    updateGhost();
+}
+
+void PickupObject::updateGhost() {
+    const bool wanted = m_enabled && m_near;
+    if (wanted && !m_ghostInWorld) {
+        engine->dynamicsWorld->addCollisionObject(
+            m_ghost.get(), btBroadphaseProxy::SensorTrigger);
+    } else if (!wanted && m_ghostInWorld) {
+        engine->dynamicsWorld->removeCollisionObject(m_ghost.get());
+    }
+    m_ghostInWorld = wanted;
 }
 
 ItemPickup::ItemPickup(GameWorld* world, const glm::vec3& position,

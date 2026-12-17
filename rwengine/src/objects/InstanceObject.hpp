@@ -22,6 +22,7 @@ class InstanceObject final : public GameObject {
     bool static_ = false;
     bool usePhysics = false;
     bool active_ = false;  // in GameWorld::activeInstances
+    bool ticked_ = false;  // in GameWorld::tickedInstances
     int changeAtomic = -1;
 
     /**
@@ -31,6 +32,11 @@ class InstanceObject final : public GameObject {
 
     /// Keep GameWorld::activeInstances right after atomic_ or body changed.
     void updateActive();
+
+    /// True while tickPhysics() has something to do.
+    bool needsTick() const;
+    /// Keep GameWorld::tickedInstances right after that changed.
+    void updateTicked();
 
 public:
     glm::vec3 scale;
@@ -94,6 +100,7 @@ public:
 
     void setFloating(bool f) {
         floating = f;
+        updateTicked();
     }
 
     bool isFloating() const {
