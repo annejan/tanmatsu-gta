@@ -32,6 +32,8 @@
 #include "render/VisualFX.hpp"
 
 constexpr size_t skydomeSegments = 8, skydomeRows = 10;
+/// The part of the height that each black bar of a cutscene covers.
+constexpr float cinematicExperienceSize = 0.15f;
 
 /// @todo collapse all of these into "VertPNC" etc.
 struct ParticleVert {
@@ -268,13 +270,16 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
         const auto t0 = std::chrono::steady_clock::now();
         RenderList renderList = createObjectRenderList(world);
         // GL draws opaque far to near. Near to far lets the depth test
-        // reject hidden pixels before their texel is read.
+        // reject hidden pixels before their texel is read. Things with holes
+        // come after the solid ones, so where both lie in one plane (a fence
+        // on a wall) the solid one stays first.
         std::sort(renderList.begin(), renderList.end(),
                   [](const Renderer::RenderInstruction& a,
                      const Renderer::RenderInstruction& b) {
                       const bool ao = a.drawInfo.blendMode == BlendMode::BLEND_NONE;
                       const bool bo = b.drawInfo.blendMode == BlendMode::BLEND_NONE;
                       if (ao != bo) return ao;
+                      if (ao && a.drawInfo.holes != b.drawInfo.holes) return b.drawInfo.holes;
                       return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
                   });
         SoftRenderer::World queued;
@@ -292,6 +297,10 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
             });
         queued.opaque = std::size_t(blended - first);
         queued.list = std::move(renderList);
+        if ((world->state->isCinematic || world->state->currentCutscene) &&
+            !world->isPaused()) {
+            queued.bars = cinematicExperienceSize;
+        }
         queued.waterHeights = world->data->waterHeights;
         queued.waterTiles = world->data->realWater;
         queued.waterTexture = world->data->findSlotTexture("particle", "water_old");
@@ -700,7 +709,6 @@ void GameRenderer::drawRect(const glm::vec4& colour, TextureData* texture, glm::
 }
 
 void GameRenderer::renderLetterbox() {
-    constexpr float cinematicExperienceSize = 0.15f;
     if (auto* soft = soft2D()) {
         const auto vp = glm::vec2(renderer->getViewport());
         const float bar = vp.y * cinematicExperienceSize;

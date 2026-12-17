@@ -40,6 +40,9 @@ public:
         const uint8_t* waterTiles = nullptr;
         const TextureData* waterTexture = nullptr;
         uint64_t listUs = 0;  ///< building and sorting the list
+        /// The part of the height, at the top and at the bottom, that black
+        /// bars will cover.
+        float bars = 0.f;
     };
     /// The world to draw next. The one before may still be drawn.
     void queue(World&& world);
@@ -131,10 +134,6 @@ private:
         /// outside of, and from bit 22 on the number of the draw.
         uint32_t key;
     };
-    struct Shaded {
-        soft::Vertex vertex;
-        uint32_t key;  ///< as Placed, without the planes
-    };
     /// What one core needs to turn meshes into triangles.
     enum : uint32_t { kIn = 0, kRight = 1, kLeft = 2, kTop = 4, kBottom = 8, kFar = 16, kNear = 32 };
     struct Worker {
@@ -153,10 +152,11 @@ private:
     /// The last vertices, by the low bits of their number. Triangles that share
     /// one mostly follow each other.
     struct VertexCache {
-        static constexpr uint32_t kPlaced = 512, kShaded = 128;
-        Placed placed[kPlaced];
-        Shaded shaded[kShaded];
+        static constexpr uint32_t kSize = 512;
+        Placed placed[kSize];
+        uint16_t inBatch[kSize];  ///< where the batch has it, or kNotYet
     };
+    static constexpr uint16_t kNotYet = 0xFFFF;
     static VertexCache vertexCache[2];
 
     void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,

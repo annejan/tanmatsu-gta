@@ -94,6 +94,8 @@ public:
         Textures textures{};
         /// Blending mode
         BlendMode blendMode = BlendMode::BLEND_NONE;
+        /// Solid but for the holes in its texture (software renderer).
+        bool holes = false;
         /// Depth
         DepthMode depthMode = DepthMode::LESS;
         /// Depth writing state

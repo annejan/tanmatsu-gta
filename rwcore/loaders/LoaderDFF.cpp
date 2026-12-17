@@ -372,6 +372,7 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
             s.g = v.colour.g;
             s.b = v.colour.b;
             s.a = v.colour.a;
+            soft.faded |= v.colour.a != 255;
         }
         soft.indices.assign(icount, 0u);
         for (auto &sg : geom->subgeom) {

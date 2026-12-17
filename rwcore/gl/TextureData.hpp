@@ -61,6 +61,11 @@ public:
         return hasAlpha;
     }
 
+    /// What the alpha of the CPU texels comes to. Many textures that have room
+    /// for alpha are solid; others only have holes.
+    enum class Alpha : uint8_t { Solid, Holes, Graded };
+    Alpha alpha = Alpha::Graded;
+
     static auto create(GLuint name, const glm::ivec2& size,
                          bool transparent) {
         return std::make_unique<TextureData>(name, size, transparent);

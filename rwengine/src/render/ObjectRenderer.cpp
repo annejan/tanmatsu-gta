@@ -75,7 +75,16 @@ void ObjectRenderer::renderGeometry(Geometry* geom,
                 auto tex = mat.textures[0].texture;
                 if (tex) {
                     if (tex->isTransparent()) {
+#ifdef RW_NO_GL
+                        // Solid things need no mixing, and what lies behind
+                        // them is left out. Pixels in holes are, too.
+                        using Alpha = TextureData::Alpha;
+                        isTransparent = tex->alpha == Alpha::Graded ||
+                                        geom->dbuff.soft.faded || !dp.depthWrite;
+                        dp.holes = !isTransparent && tex->alpha == Alpha::Holes;
+#else
                         isTransparent = true;
+#endif
                     }
                     dp.textures = {{tex->getName()}};
                 }

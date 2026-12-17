@@ -53,12 +53,15 @@ struct Point {
     float invW;          ///< 1/w
 };
 
-/// A vertex after projection to the screen.
-struct Vertex : Point {
+/// How a vertex looks.
+struct Shade {
     float uOverW, vOverW;
     float r, g, b, a;    ///< 0..255, before the texture
     float fog;           ///< 0 (none) .. 1 (fog colour only)
 };
+
+/// A vertex after projection to the screen.
+struct Vertex : Point, Shade {};
 
 /// Triangles that wait to be drawn. Different batches can be filled on
 /// different cores at the same time.
@@ -71,13 +74,35 @@ public:
     void setState(const State& state);
 
     void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
-        if (mayCover(v0, v1, v2)) add(v0, v1, v2);
+        if (mayCover(v0, v1, v2) && hasRoom()) {
+            const uint16_t a = vertex(v0), b = vertex(v1), c = vertex(v2);
+            add(a, b, c);
+        }
     }
 
     /// False when the triangle has no pixel on the screen; many are far away
-    /// and tiny. The rest of the vertices can wait until it says true. Then add() the triangle.
+    /// and tiny. The rest of the vertices can wait until it says true.
     bool mayCover(const Point& v0, const Point& v1, const Point& v2) const;
-    void add(const Vertex& v0, const Vertex& v1, const Vertex& v2);
+    /// Adds such a triangle in two steps, so that triangles can share a vertex:
+    /// its vertices, then it. Ask hasRoom() first.
+    uint16_t vertex(const Vertex& v) {
+        Shade* shade;
+        const uint16_t i = vertex(v, shade);
+        *shade = v;
+        return i;
+    }
+    /// The caller writes the shade, before it adds anything else.
+    uint16_t vertex(const Point& p, Shade*& shade) {
+        if (vertexCount == vertexCapacity) growVertices();
+        points[vertexCount] = p;
+        shade = &shades[vertexCount];
+        return uint16_t(vertexCount++);
+    }
+    void add(uint16_t v0, uint16_t v1, uint16_t v2);
+    /// For one more triangle. Callers keep batches far below this.
+    bool hasRoom() const {
+        return count < kMaxTriangles && vertexCount + 3 <= kMaxVertices;
+    }
 
     std::size_t size() const {
         return count;
@@ -85,16 +110,16 @@ public:
     void clear();
 
     static constexpr int kBandRows = 16;
-    static constexpr std::size_t kMaxTriangles = 0xFFFF;
+    static constexpr std::size_t kMaxTriangles = 0xFFFF, kMaxVertices = 0xFFFF;
 
 private:
     friend class Rasterizer;
 
-    /// A triangle that waits: its corners from top to bottom. One cache line
-    /// of the ESP32-P4. Most triangles turn out to be hidden, so nothing
-    /// more is worked out before a pixel of it shows.
-    struct alignas(128) Waiting {
-        Vertex a, b, c;
+    /// A triangle that waits: its corners from top to bottom. Most triangles
+    /// turn out to be hidden. To see that takes this and three Points; the
+    /// Shades stay in slow memory until a pixel of it shows.
+    struct Waiting {
+        uint16_t a, b, c;
         uint16_t state;
         int16_t alpha;  ///< 0..255 when all corners have the same, else -1
     };
@@ -109,9 +134,13 @@ private:
     };
 
     void grow();
+    void growVertices();
     int w, h;
     std::unique_ptr<Waiting[]> waiting;  ///< not cleared
     std::size_t count = 0, capacity = 0;
+    std::unique_ptr<Point[]> points;  ///< of the vertices; not cleared
+    std::unique_ptr<Shade[]> shades;
+    std::size_t vertexCount = 0, vertexCapacity = 0;
     std::vector<WaitingState> states;
     std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
 };
@@ -137,8 +166,10 @@ public:
     }
 
     /// Fill each row with its own colour (565) and reset depth. Triangles
-    /// that still wait are dropped: they would be painted over.
-    void clearRows(const uint16_t* rowColours);
+    /// that still wait are dropped: they would be painted over. So many rows
+    /// at the top and at the bottom take nothing that is depth tested: there
+    /// something else will cover them.
+    void clearRows(const uint16_t* rowColours, int coveredRows = 0);
 
     /// As Batch, in a batch of the rasteriser's own.
     void setState(const State& state);
@@ -188,6 +219,24 @@ private:
         uint32_t changed = 0;
     };
 
+    struct Corners {
+        const Point &a, &b, &c;
+        const Waiting& waiting;
+        const Shade* shades;
+        const Shade& shadeA() const {
+            return shades[waiting.a];
+        }
+        const Shade& shadeB() const {
+            return shades[waiting.b];
+        }
+        const Shade& shadeC() const {
+            return shades[waiting.c];
+        }
+        int alpha() const {
+            return waiting.alpha;
+        }
+    };
+
     /// What drawBand() works out for a triangle: its edges and the plane of
     /// its depth, and, from setUp() on, the planes of the other attributes.
     /// Their first value is at corner a. From Planes::Light on, the last five
@@ -197,9 +246,9 @@ private:
     /// factor may have. With Planes::All u and v too, in texels (16.16).
     enum class Planes : uint8_t { Float, Light, All };
     struct Triangle {
-        explicit Triangle(const Waiting& t);
+        explicit Triangle(const Corners& t);
 
-        const Waiting& corners;
+        const Corners& corners;
         float longSlope, topSlope, bottomSlope;
         float inv;  ///< 1 / (twice the area)
         union {
@@ -219,7 +268,8 @@ private:
     uint64_t drawBand(int band, LitPalettes& palettes) const;
     /// True when no pixel of the triangle in this band can pass the depth
     /// test. b0 and b1: the blocks it touches.
-    bool bandHidden(const Waiting& t, int band, int b0, int b1) const;
+    bool bandHidden(const Point& a, const Point& b, const Point& c, int band, int b0,
+                    int b1) const;
     bool bandHidden(const Triangle& t, int band, int b0, int b1) const;
     bool blockHidden(Block& block, int b, int band, float nearest) const;
     bool rescanHides(Block& block, int b, int band, float nearest) const;
@@ -265,6 +315,7 @@ private:
     std::vector<Batch*> drawing;         ///< what drawBands() draws
     std::vector<uint16_t> clearColours;  ///< per row
     bool clearWaiting = false;
+    int covered = 0;  ///< rows at the top and at the bottom, see clearRows()
 };
 
 }  // namespace soft

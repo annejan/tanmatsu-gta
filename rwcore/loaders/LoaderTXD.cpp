@@ -1,6 +1,7 @@
 #include "loaders/LoaderTXD.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cstddef>
 #include <cstdint>
@@ -76,6 +77,27 @@ void processPalette(uint32_t* fullColor, RW::BinaryStreamSection& rootSection) {
     }
 }
 #endif
+
+static TextureData::Alpha alphaOf(const TextureData::CpuTexels& cpu) {
+    bool holes = false, graded = false;
+    auto look = [&](uint32_t colour) {
+        // Less than 2 is not drawn, and 252 is all there for the renderer.
+        const uint32_t alpha = colour >> 24;
+        holes |= alpha < 2;
+        graded |= alpha >= 2 && alpha < 252;
+    };
+    if (!cpu.indices.empty()) {
+        std::array<bool, 256> used{};
+        for (const uint8_t i : cpu.indices) used[i] = true;
+        for (size_t i = 0; i < cpu.palette.size(); ++i) {
+            if (used[i]) look(cpu.palette[i]);
+        }
+    } else {
+        for (const uint32_t colour : cpu.pixels) look(colour);
+    }
+    return graded ? TextureData::Alpha::Graded
+                  : holes ? TextureData::Alpha::Holes : TextureData::Alpha::Solid;
+}
 
 static std::unique_ptr<TextureData> createTexture(
     RW::BSTextureNative& texNative, RW::BinaryStreamSection& rootSection) {
@@ -249,6 +271,7 @@ static std::unique_ptr<TextureData> createTexture(
     auto texture = TextureData::create(
         textureName, {texNative.width, texNative.height}, transparent);
     texture->cpu = std::move(cpu);
+    texture->alpha = alphaOf(texture->cpu);
     return texture;
 }
 

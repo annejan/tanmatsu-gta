@@ -72,6 +72,7 @@ public:
         float origin[3] = {0.f, 0.f, 0.f};
         float posScale = 1.f;  ///< position = origin + q * posScale
         float uvScale = 1.f;   ///< uv = q * uvScale
+        bool faded = false;    ///< a vertex has an alpha below 255
 
         std::size_t bytes() const {
             return vertices.size() * sizeof(SoftVertex) +
