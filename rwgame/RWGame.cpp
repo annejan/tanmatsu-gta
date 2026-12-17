@@ -57,9 +57,9 @@ constexpr float kMaxPhysicsSubSteps = 2;
 /// Where the time goes: a log line every 5 seconds, for the badge's SD log.
 struct FrameSplit {
     using Clock = std::chrono::steady_clock;
-    enum Part { Stream, Physics, State, Objects, Render, Present, Count };
+    enum Part { Stream, Physics, State, Objects, Render, Wait, Present, Count };
     float ms[Count]{};
-    float listMs = 0.f, pixelMs = 0.f;  ///< parts of Render
+    float listMs = 0.f, pixelMs = 0.f;  ///< parts of drawing, maybe in other parts' time
     float worst = 0.f;
     int frames = 0;
     int ticks = 0;
@@ -87,17 +87,44 @@ struct FrameSplit {
         std::snprintf(line, sizeof(line),
                       "%.1f fps, worst %.0f ms, %.1f physics steps a frame of "
                       "%.1f ms; a frame: stream %.1f state %.1f objects %.1f "
-                      "render %.1f (list %.1f pixels %.1f) "
+                      "render %.1f wait %.1f (list %.1f pixels %.1f) "
                       "present %.1f ms, %u triangles",
                       n * 1000.f / total, worst, ticks / n, ms[Physics] / t,
                       ms[Stream] / n, ms[State] / n, ms[Objects] / n,
-                      ms[Render] / n, listMs / n, pixelMs / n, ms[Present] / n,
+                      ms[Render] / n, ms[Wait] / n, listMs / n, pixelMs / n, ms[Present] / n,
                       triangles);
         log.info("Frame", line);
         *this = FrameSplit{};
     }
 };
 FrameSplit gSplit;
+
+// Two ways to do something, by turns of 16 frames in one run, so both see
+// the same scene. The first frames of a turn still have the other way in
+// them and do not count.
+struct CompareFrames {
+    float seconds[2]{};
+    int frames[2]{};
+    int frame = 0;
+
+    /// Which way this frame goes; lastFrame: how long the one before took.
+    bool next(Logger& log, float lastFrame) {
+        const int way = (frame / 16) & 1;
+        if (frame % 16 > 2 && lastFrame < 1.f) {
+            seconds[way] += lastFrame;
+            ++frames[way];
+        }
+        if (++frame % 256 == 0) {
+            char line[96];
+            std::snprintf(line, sizeof(line), "way 0: %.1f ms a frame, way 1: %.1f ms",
+                          seconds[0] * 1000.f / frames[0], seconds[1] * 1000.f / frames[1]);
+            log.info("Compare", line);
+            *this = CompareFrames{};
+        }
+        return (frame / 16) & 1;
+    }
+};
+CompareFrames gCompare;
 #define RW_SPLIT_START() gSplit.start()
 #define RW_SPLIT(part) gSplit.stop(FrameSplit::part)
 #else
@@ -488,7 +515,7 @@ int RWGame::run() {
         auto frameTime =
             chrono::duration<float>(currentFrame - lastFrame).count();
         lastFrame = currentFrame;
-#ifndef RW_TANMATSU
+        const float frameTime0 = frameTime;
         // RW_FRAMETIME=seconds: every frame lasts this long for the world,
         // to run the game like a slow machine does, but at full speed.
         static const char* fixedTime = std::getenv("RW_FRAMETIME");
@@ -497,7 +524,6 @@ int RWGame::run() {
         static const char* frames = std::getenv("RW_FRAMES");
         static long frameCount = 0;
         if (frames && ++frameCount > std::strtol(frames, nullptr, 10)) break;
-#endif
 
         if (!world->isPaused()) {
             // Clamp frameTime, so we won't freeze completely. Before the sum:
@@ -513,7 +539,26 @@ int RWGame::run() {
         }
 
         RW_SPLIT_START();
-        render(1, frameTime);
+#ifdef RW_NO_GL
+        // The second core draws the world while this one ticks: the picture
+        // is the world of one tick ago, with the HUD of now. RW_AHEAD=0: tick,
+        // then draw on both cores. RW_AHEAD=ab: by turns, to compare them.
+        static const char* ahead = std::getenv("RW_AHEAD");
+        static const bool compare = ahead && ahead[0] == 'a';
+        const bool drawAhead =
+            compare ? gCompare.next(log, frameTime0) : !(ahead && ahead[0] == '0');
+        auto& queued = getRenderer().softRenderer;
+        if (drawAhead) {
+            queueWorld(1);  // while the second core still draws the last one
+            RW_SPLIT(Render);
+            queued->finish();
+            RW_SPLIT(Wait);
+            renderOverlay();
+        } else
+#endif
+        {
+            render(1, frameTime);
+        }
 #ifdef RW_NO_GL
         if (auto& soft = getRenderer().softRenderer) {
             // What is left of Render is mostly the vertices.
@@ -572,7 +617,20 @@ int RWGame::run() {
 
         // Make sure the topmost state is the correct state
         stateManager.updateStack();
+
+#ifdef RW_NO_GL
+        if (drawAhead && stateManager.currentState()) {
+            RW_SPLIT_START();
+            // At the first frame, or when something it needs has gone.
+            if (!queued->queued()) queueWorld(1);
+            queued->start();
+            RW_SPLIT(Render);
+        }
+#endif
     }
+#ifdef RW_NO_GL
+    if (auto& soft = getRenderer().softRenderer) soft->finish();
+#endif
 
     stateManager.clear();
 
@@ -855,10 +913,21 @@ void RWGame::render(float alpha, float time) {
     RW_PROFILE_SCOPEC(__func__, MP_CORNFLOWERBLUE);
     RW_UNUSED(time);
 
+    queueWorld(alpha);
+    if (auto& soft = renderer.softRenderer) {
+        soft->finish();
+        if (soft->queued()) soft->finish();  // that was the one before
+#ifndef RW_NO_GL
+        renderer.presentSoft();
+#endif
+    }
+    renderOverlay();
+}
+
+void RWGame::queueWorld(float alpha) {
     lastDraws = getRenderer().getRenderer().getDrawCount();
 
     getRenderer().getRenderer().swap();
-    imgui.startFrame();
 
     // Update the camera
     if (!stateManager.states.empty()) {
@@ -868,7 +937,7 @@ void RWGame::render(float alpha, float time) {
     glm::ivec2 windowSize = getWindow().getSize();
     renderer.setViewport(windowSize.x, windowSize.y);
 
-    ViewCamera viewCam = currentCam;
+    viewCam = currentCam;
 
     viewCam.frustum.aspectRatio =
         windowSize.x / static_cast<float>(windowSize.y);
@@ -884,9 +953,15 @@ void RWGame::render(float alpha, float time) {
 
     renderer.getRenderer().pushDebugGroup("World");
 
-    renderer.renderWorld(world.get(), viewCam, alpha);
+    renderer.queueWorld(world.get(), viewCam, alpha);
 
     renderer.getRenderer().popDebugGroup();
+}
+
+void RWGame::renderOverlay() {
+    imgui.startFrame();
+
+    renderer.renderOverlay(world.get());
 
     renderDebugView();
 

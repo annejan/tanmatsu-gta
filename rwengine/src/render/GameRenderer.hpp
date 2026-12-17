@@ -97,6 +97,13 @@ public:
      */
     void renderWorld(GameWorld* world, const ViewCamera& camera, float alpha);
 
+    /// renderWorld() in two halves, for drawing on a second core in between:
+    /// with the software renderer the first only queues the world
+    /// (SoftRenderer::start() and finish()). The second draws the fade, the
+    /// splash and the bars of a cutscene over the finished world.
+    void queueWorld(GameWorld* world, const ViewCamera& camera, float alpha);
+    void renderOverlay(GameWorld* world);
+
     /**
      * Renders the effects (Particles, Lighttrails etc)
      */

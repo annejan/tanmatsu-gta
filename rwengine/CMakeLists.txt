@@ -119,6 +119,8 @@ set(RWENGINE_SOURCES
     src/render/MapRenderer.hpp
     src/render/ObjectRenderer.cpp
     src/render/ObjectRenderer.hpp
+    src/render/SoftCrew.cpp
+    src/render/SoftCrew.hpp
     src/render/SoftRasterizer.cpp
     src/render/SoftRasterizer.hpp
     src/render/SoftRenderer.cpp

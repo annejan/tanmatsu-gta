@@ -27,6 +27,7 @@
 #include "objects/InstanceObject.hpp"
 #include "objects/GameObject.hpp"
 #include "render/ObjectRenderer.hpp"
+#include "render/SoftCrew.hpp"
 #include "render/GameShaders.hpp"
 #include "render/VisualFX.hpp"
 
@@ -184,6 +185,18 @@ void GameRenderer::setupRender() {
 
 void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
                                float alpha) {
+    queueWorld(world, camera, alpha);
+    if (softRenderer) {
+        softRenderer->finish();
+#ifndef RW_NO_GL
+        presentSoft();  // without GL the window presents the frame
+#endif
+    }
+    renderOverlay(world);
+}
+
+void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
+                              float alpha) {
     const auto& state = world->state;
 
     _renderAlpha = alpha;
@@ -252,8 +265,6 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
     ensureSoftRenderer();
 
     if (softRenderer) {
-        softRenderer->beginFrame(sceneParams, weather.skyTopColor,
-                                 weather.skyBottomColor);
         const auto t0 = std::chrono::steady_clock::now();
         RenderList renderList = createObjectRenderList(world);
         // GL draws opaque far to near. Near to far lets the depth test
@@ -266,7 +277,11 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
                       if (ao != bo) return ao;
                       return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
                   });
-        softRenderer->stats.listUs = static_cast<uint64_t>(
+        SoftRenderer::World queued;
+        queued.scene = sceneParams;
+        queued.skyTop = weather.skyTopColor;
+        queued.skyBottom = weather.skyBottomColor;
+        queued.listUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
         const auto* first = renderList.data();
@@ -275,30 +290,12 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
             first, last, [](const Renderer::RenderInstruction& ri) {
                 return ri.drawInfo.blendMode != BlendMode::BLEND_NONE;
             });
-        softRenderer->drawList(first, blended);
-        softRenderer->drawWater(
-            world->data->waterHeights, world->data->realWater,
-            world->data->findSlotTexture("particle", "water_old"));
-        softRenderer->drawList(blended, last);
-        // The textures of this list stay loaded until the next world tick,
-        // but draw now: the time below is then the whole scene's.
-        softRenderer->raster().flush();
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
-                            std::chrono::steady_clock::now() - t0).count();
-        if (std::getenv("RW_SOFTSTATS")) {
-            static int frame = 0;
-            if (++frame % 60 == 0) {
-                const auto& st = softRenderer->stats;
-                std::fprintf(stderr, "SOFT us %lld list %zu hidden %llu draws %llu tris in %llu drawn %llu pixels %llu\n",
-                             static_cast<long long>(us), renderList.size(), static_cast<unsigned long long>(st.hidden), static_cast<unsigned long long>(st.draws),
-                             (unsigned long long)st.trianglesIn,
-                             (unsigned long long)st.trianglesDrawn,
-                             (unsigned long long)softRenderer->raster().stats.pixels);
-            }
-        }
-#ifndef RW_NO_GL
-        presentSoft();  // without GL the window presents the frame
-#endif
+        queued.opaque = std::size_t(blended - first);
+        queued.list = std::move(renderList);
+        queued.waterHeights = world->data->waterHeights;
+        queued.waterTiles = world->data->realWater;
+        queued.waterTexture = world->data->findSlotTexture("particle", "water_old");
+        softRenderer->queue(std::move(queued));
     } else {
     renderer->pushDebugGroup("Water");
 
@@ -330,7 +327,9 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
     renderEffects(world);
     profEffects = renderer->popDebugGroup();
     }  // !softRenderer
+}
 
+void GameRenderer::renderOverlay(GameWorld* world) {
     glDisable(GL_DEPTH_TEST);
 
     GLuint splashTexName = 0;
@@ -623,11 +622,10 @@ void GameRenderer::ensureSoftRenderer() {
     // the badge does on its two cores (its platform layer sets this itself).
     const char* threads = std::getenv("RW_SOFTTHREADS");
     if (threads && threads[0] == '2') {
-        soft::Rasterizer::parallel = [](void (*job)(void*), void* arg) {
-            std::thread second(job, arg);
-            job(arg);
-            second.join();
-        };
+        static std::thread second;
+        soft::Crew::install(
+            [](soft::Crew::Job job, void* arg) { second = std::thread(job, arg); },
+            [] { second.join(); });
     }
 #endif
     const char* s = std::getenv("RW_SOFT");

@@ -1,6 +1,7 @@
 #ifndef _LIBRW_TEXTUREDATA_HPP_
 #define _LIBRW_TEXTUREDATA_HPP_
 
+#include <gl/SoftInUse.hpp>
 #include <gl/gl_core_3_3.h>
 #include <glm/vec2.hpp>
 
@@ -18,11 +19,13 @@ public:
     TextureData(GLuint name, const glm::ivec2& dims, bool alpha)
         : texName(name), size(dims), hasAlpha(alpha) {
         if (texName != 0) {
+            SoftInUse::wait();
             registry()[texName] = this;
         }
     }
 
     ~TextureData() {
+        SoftInUse::wait();
         if (texName != 0) {
             auto& r = registry();
             auto it = r.find(texName);

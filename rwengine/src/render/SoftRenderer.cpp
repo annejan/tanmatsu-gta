@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <data/Clump.hpp>
@@ -12,7 +14,86 @@
 #include <gl/TextureData.hpp>
 #include <rw/types.hpp>
 
+#include "render/SoftCrew.hpp"
+
 SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
+}
+
+SoftRenderer::~SoftRenderer() {
+    release();
+}
+
+namespace {
+SoftRenderer* inUse = nullptr;
+}
+
+void SoftRenderer::queue(World&& newWorld) {
+    next = std::move(newWorld);
+    hasNext = true;
+    inUse = this;
+    SoftInUse::finish() = [] { inUse->release(); };
+    SoftInUse::busy().store(true, std::memory_order_release);
+}
+
+void SoftRenderer::start() {
+    if (!hasNext || isStarted) {
+        return;
+    }
+    std::swap(world, next);
+    hasNext = false;
+    if (!soft::Crew::hasSecond()) {
+        drawWorld();
+        isDrawn = true;
+        return;
+    }
+    isStarted = true;
+    soft::Crew::lead([](void* self) { static_cast<SoftRenderer*>(self)->drawWorld(); }, this);
+}
+
+void SoftRenderer::join() {
+    if (isStarted) {
+        soft::Crew::join();
+        isStarted = false;
+        isDrawn = true;
+    }
+}
+
+void SoftRenderer::release() {
+    join();
+    hasNext = false;
+    SoftInUse::busy().store(false, std::memory_order_release);
+}
+
+void SoftRenderer::finish() {
+    join();
+    if (!isDrawn) {
+        if (!hasNext) {
+            return;
+        }
+        std::swap(world, next);
+        hasNext = false;
+        drawWorld();
+    }
+    isDrawn = false;
+    static const bool print = std::getenv("RW_SOFTSTATS") != nullptr;
+    static int frame = 0;
+    if (print && ++frame % 60 == 0) {
+        std::fprintf(stderr, "SOFT list %zu hidden %llu draws %llu tris in %llu drawn %llu pixels %llu\n",
+                     world.list.size(), (unsigned long long)stats.hidden,
+                     (unsigned long long)stats.draws, (unsigned long long)stats.trianglesIn,
+                     (unsigned long long)stats.trianglesDrawn,
+                     (unsigned long long)rasterizer.stats.pixels);
+    }
+}
+
+void SoftRenderer::drawWorld() {
+    beginFrame(world.scene, world.skyTop, world.skyBottom);
+    stats.listUs = world.listUs;
+    const auto* const first = world.list.data();
+    drawList(first, first + world.opaque);
+    drawWater(world.waterHeights, world.waterTiles, world.waterTexture);
+    drawList(first + world.opaque, first + world.list.size());
+    rasterizer.flush();
 }
 
 namespace {

@@ -49,6 +49,7 @@ private:
 
     bool inFocus = true;
     ViewCamera currentCam;
+    ViewCamera viewCam;  ///< as queueWorld() used it
 
     DebugViewMode debugview_ = DebugViewMode::Disabled;
     int lastDraws{0};  /// Number of draws issued for the last frame.
@@ -117,6 +118,10 @@ public:
 private:
     void tick(float dt);
     void render(float alpha, float dt);
+    /// The two halves of render(): the world (with the software renderer it
+    /// only waits to be drawn), and what comes on top of it.
+    void queueWorld(float alpha);
+    void renderOverlay();
 
     void renderDebugPaths();
 

@@ -25,6 +25,35 @@ class TextureData;
 class SoftRenderer {
 public:
     SoftRenderer(int width, int height);
+    ~SoftRenderer();
+    SoftRenderer(const SoftRenderer&) = delete;
+    SoftRenderer& operator=(const SoftRenderer&) = delete;
+
+    /// All that a picture of the world is drawn from: the opaque objects, the
+    /// water, the blended objects. Meshes and textures stay where they are.
+    struct World {
+        Renderer::SceneUniformData scene{};
+        glm::vec3 skyTop{0.f}, skyBottom{0.f};
+        std::vector<Renderer::RenderInstruction> list;
+        std::size_t opaque = 0;  ///< the first so many of the list
+        const float* waterHeights = nullptr;
+        const uint8_t* waterTiles = nullptr;
+        const TextureData* waterTexture = nullptr;
+        uint64_t listUs = 0;  ///< building and sorting the list
+    };
+    /// The world to draw next. The one before may still be drawn.
+    void queue(World&& world);
+    /// False too when a mesh or texture has gone since queue(): queue again.
+    bool queued() const {
+        return hasNext;
+    }
+    /// Draw the queued world on the second core, or with one core at once.
+    /// Until finish() nothing else may be drawn. Meshes and textures wait
+    /// for it by themselves before they go (SoftInUse).
+    void start();
+    /// Returns when the started world is drawn. Without one it draws the
+    /// queued world, on all cores.
+    void finish();
 
     void beginFrame(const Renderer::SceneUniformData& scene,
                     const glm::vec3& skyTop, const glm::vec3& skyBottom);
@@ -81,6 +110,15 @@ public:
     Stats stats;
 
 private:
+    void drawWorld();
+    void join();
+    /// Before something that a world may use goes away.
+    void release();
+    World world, next;
+    bool hasNext = false;    ///< next is to be drawn
+    bool isStarted = false;  ///< the second core draws world
+    bool isDrawn = false;    ///< world was started and is done, before finish()
+
     int windowW = 0, windowH = 0;
     /// What one core needs to turn meshes into triangles.
     /// A vertex of the mesh that is being drawn. Its place on the screen
