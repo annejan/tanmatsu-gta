@@ -1,7 +1,7 @@
 From 6c989643c442d2a8c87553b328c79474561d4d46 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 15:46:02 +0100
-Subject: [PATCH 29/36] Visit only the objects that need work in each tick and
+Subject: [PATCH 29/37] Visit only the objects that need work in each tick and
  frame
 
 The tick and the physics callback each went through all 8689 map

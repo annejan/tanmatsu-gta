@@ -1,7 +1,7 @@
 From d05cd04ad62c788cac4183babd22e041b69f11d6 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 23:09:17 +0100
-Subject: [PATCH 30/36] Soft renderer: collect triangles, draw them in bands on
+Subject: [PATCH 30/37] Soft renderer: collect triangles, draw them in bands on
  two cores
 
 Each band of 16 rows keeps its colour and depth in the cache while its

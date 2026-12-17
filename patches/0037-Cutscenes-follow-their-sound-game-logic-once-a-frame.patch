@@ -1,0 +1,457 @@
+From 3bbea7236f380522f8e12f7dc847e184f0b69a7e Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 02:17:43 +0100
+Subject: [PATCH 37/37] Cutscenes follow their sound; game logic once a frame;
+ AutoPlay
+
+At 5 frames a second a cutscene took twice as long as its sound, so the second half was silent. Now its time follows the music, and its scenery loads before the music starts. Physics keeps its steps of 1/30 s; scripts, characters and the rest take one step per frame. RW_AUTOPLAY=1 (on the badge: a file named autoplay next to the game data) plays the first minutes by itself, to measure builds. The badge draws 320x192.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/audio/SoftAudio.cpp    |  8 +++
+ rwengine/src/audio/SoftAudio.hpp    |  1 +
+ rwengine/src/audio/SoundBuffer.hpp  |  2 +
+ rwengine/src/audio/SoundManager.cpp | 12 ++++
+ rwengine/src/audio/SoundManager.hpp |  3 +
+ rwengine/src/engine/GameWorld.cpp   |  6 ++
+ rwgame/AutoPlay.cpp                 | 87 +++++++++++++++++++++++++++++
+ rwgame/AutoPlay.hpp                 | 34 +++++++++++
+ rwgame/CMakeLists.txt               |  2 +
+ rwgame/RWGame.cpp                   | 73 +++++++++++++++++-------
+ rwgame/RWGame.hpp                   |  7 ++-
+ 11 files changed, 213 insertions(+), 22 deletions(-)
+ create mode 100644 rwgame/AutoPlay.cpp
+ create mode 100644 rwgame/AutoPlay.hpp
+
+diff --git a/rwengine/src/audio/SoftAudio.cpp b/rwengine/src/audio/SoftAudio.cpp
+index acd537ba..97016f79 100644
+--- a/rwengine/src/audio/SoftAudio.cpp
++++ b/rwengine/src/audio/SoftAudio.cpp
+@@ -318,6 +318,7 @@ glm::vec3 gRight{0.f, -1.f, 0.f};
+ void restart(Voice* v) {
+     v->bufFrames = 0;
+     v->pos = 0;
++    v->played = 0;
+     if (v->decoder) v->decoder->rewind();
+ }
+ 
+@@ -457,6 +458,7 @@ void mix(int16_t* out, size_t frames) {
+     for (Voice* v : gVoices) {
+         if (v->state == VoiceState::Playing && v->decoder) {
+             mixVoice(v, acc.data(), frames);
++            v->played += frames;
+         }
+     }
+     for (size_t i = 0; i < frames * 2; ++i) {
+@@ -528,6 +530,12 @@ bool SoundBuffer::isPlaying() const {
+     return voice.state == softaudio::VoiceState::Playing;
+ }
+ 
++float SoundBuffer::playedTime() const {
++    std::lock_guard<std::mutex> l(softaudio::lock());
++    if (voice.state != softaudio::VoiceState::Playing) return -1.f;
++    return float(double(voice.played) / softaudio::outputRate());
++}
++
+ bool SoundBuffer::isPaused() const {
+     std::lock_guard<std::mutex> l(softaudio::lock());
+     return voice.state == softaudio::VoiceState::Paused;
+diff --git a/rwengine/src/audio/SoftAudio.hpp b/rwengine/src/audio/SoftAudio.hpp
+index bdcfc172..795aa584 100644
+--- a/rwengine/src/audio/SoftAudio.hpp
++++ b/rwengine/src/audio/SoftAudio.hpp
+@@ -53,6 +53,7 @@ struct Voice {
+     int16_t buf[kBufFrames * 2];
+     size_t bufFrames = 0;
+     uint32_t pos = 0;  ///< 16.16 frame position in buf
++    uint64_t played = 0;  ///< frames at the output rate since the start
+ };
+ 
+ /// Every call below and every change to a Voice that is attached takes this.
+diff --git a/rwengine/src/audio/SoundBuffer.hpp b/rwengine/src/audio/SoundBuffer.hpp
+index 594a94dd..0f5a9b84 100644
+--- a/rwengine/src/audio/SoundBuffer.hpp
++++ b/rwengine/src/audio/SoundBuffer.hpp
+@@ -39,6 +39,8 @@ struct SoundBuffer {
+ 
+     State state = State::Created;
+ #ifdef RW_SOFT_AUDIO
++    /// Seconds since the start, or below 0 when it does not play.
++    float playedTime() const;
+ protected:
+     softaudio::Voice voice;
+ #else
+diff --git a/rwengine/src/audio/SoundManager.cpp b/rwengine/src/audio/SoundManager.cpp
+index b57bfead..9db2e53c 100644
+--- a/rwengine/src/audio/SoundManager.cpp
++++ b/rwengine/src/audio/SoundManager.cpp
+@@ -320,6 +320,18 @@ void SoundManager::playMusic(const std::string& name) {
+     }
+ }
+ 
++float SoundManager::musicTime(const std::string& name) {
++#ifdef RW_SOFT_AUDIO
++    auto sound = sounds.find(name);
++    if (sound != sounds.end() && sound->second.buffer) {
++        return sound->second.buffer->playedTime();
++    }
++#else
++    RW_UNUSED(name);
++#endif
++    return -1.f;
++}
++
+ void SoundManager::stopMusic(const std::string& name) {
+     auto sound = sounds.find(name);
+     if (sound != sounds.end()) {
+diff --git a/rwengine/src/audio/SoundManager.hpp b/rwengine/src/audio/SoundManager.hpp
+index 7573eb5c..01b2387b 100644
+--- a/rwengine/src/audio/SoundManager.hpp
++++ b/rwengine/src/audio/SoundManager.hpp
+@@ -76,6 +76,9 @@ public:
+     bool loadMusic(const std::string& name, const std::string& fileName);
+     void playMusic(const std::string& name);
+     void stopMusic(const std::string& name);
++    /// How far the music has played, in seconds; below 0 when it does not
++    /// play or that is not known.
++    float musicTime(const std::string& name);
+ 
+     /// Updating listener tranform, called by main loop of game.
+     void updateListenerTransform(const ViewCamera& cam);
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index d3958907..51f7011b 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -845,6 +845,12 @@ void GameWorld::loadCutscene(const std::string& name) {
+ }
+ 
+ void GameWorld::startCutscene() {
++    if (streamer && state->currentCutscene) {
++        // The scenery first, then the music: loading it can take seconds.
++        streamer->update(state->currentCutscene->tracks.getPositionAt(0.f) +
++                             state->currentCutscene->meta.sceneOffset,
++                         true);
++    }
+     state->cutsceneStartTime = getGameTime();
+     state->skipCutscene = false;
+ 
+diff --git a/rwgame/AutoPlay.cpp b/rwgame/AutoPlay.cpp
+new file mode 100644
+index 00000000..7a907d13
+--- /dev/null
++++ b/rwgame/AutoPlay.cpp
+@@ -0,0 +1,87 @@
++#include "AutoPlay.hpp"
++
++#include <cstdio>
++#include <cstdlib>
++
++#include <ai/PlayerController.hpp>
++#include <core/Logger.hpp>
++#include <engine/GameState.hpp>
++#include <engine/GameWorld.hpp>
++#include <objects/CharacterObject.hpp>
++#include <objects/VehicleObject.hpp>
++
++namespace {
++/// Seconds after the player got control.
++struct Key {
++    float time;
++    SDL_Keycode key;
++    bool down;
++};
++constexpr Key kKeys[] = {
++    {3.f, SDLK_f, true},     // into the car
++    {3.4f, SDLK_f, false},
++    {10.f, SDLK_w, true},    // off the bridge
++    {16.f, SDLK_a, true},
++    {17.f, SDLK_a, false},
++    {60.f, SDLK_a, true},
++    {61.f, SDLK_a, false},
++    {100.f, SDLK_d, true},
++    {102.f, SDLK_d, false},
++};
++constexpr unsigned kKeyCount = sizeof(kKeys) / sizeof(kKeys[0]);
++}  // namespace
++
++AutoPlay* AutoPlay::get() {
++    static AutoPlay* instance =
++        std::getenv("RW_AUTOPLAY") ? new AutoPlay : nullptr;
++    return instance;
++}
++
++bool AutoPlay::poll(SDL_Event& event) {
++    if (sent == due) return false;
++    const Key& k = kKeys[sent++];
++    event = {};
++    event.type = k.down ? SDL_KEYDOWN : SDL_KEYUP;
++    event.key.keysym.sym = k.key;
++    event.key.state = k.down ? SDL_PRESSED : SDL_RELEASED;
++    return true;
++}
++
++void AutoPlay::tick(GameWorld& world) {
++    auto& state = *world.state;
++    const float now = world.getGameTime();
++    if (state.currentCutscene) {
++        if (due == 0) start = -1.f;  // the intro goes on
++        if (!inCutscene && state.cutsceneStartTime >= 0.f &&
++            now - state.cutsceneStartTime > 2.f) {
++            inCutscene = true;
++            cutsceneSeen = true;
++            state.skipCutscene = true;
++        }
++        return;
++    }
++    inCutscene = false;
++    auto player = world.getPlayer();
++    if (!cutsceneSeen || !player || !player->getCharacter() ||
++        !player->isInputEnabled()) {
++        if (due == 0) start = -1.f;
++        return;
++    }
++    if (start < 0.f) start = now;
++    const float t = now - start;
++    while (due < kKeyCount && t >= kKeys[due].time) {
++        ++due;
++    }
++    if (now >= nextLog) {
++        nextLog = now + 5.f;
++        auto character = player->getCharacter();
++        const auto p = character->getPosition();
++        const auto vehicle = character->getCurrentVehicle();
++        char line[96];
++        std::snprintf(line, sizeof(line), "%.0f s: at %.0f %.0f %.0f, %s %.1f m/s",
++                      double(t), double(p.x), double(p.y), double(p.z),
++                      vehicle ? "driving" : "on foot",
++                      vehicle ? double(vehicle->getVelocity()) : 0.0);
++        world.logger->info("AutoPlay", line);
++    }
++}
+diff --git a/rwgame/AutoPlay.hpp b/rwgame/AutoPlay.hpp
+new file mode 100644
+index 00000000..1c37c1f7
+--- /dev/null
++++ b/rwgame/AutoPlay.hpp
+@@ -0,0 +1,34 @@
++#ifndef RWGAME_AUTOPLAY_HPP
++#define RWGAME_AUTOPLAY_HPP
++
++#include <SDL_events.h>
++
++class GameWorld;
++
++/**
++ * Plays the start of a new game without a person, to measure and compare
++ * builds (RW_AUTOPLAY=1): skips the cutscenes, gets into the car of the
++ * first mission and drives off, always with the same keys at the same time.
++ * Logs the player's position every five seconds.
++ */
++class AutoPlay {
++public:
++    /// The world's AutoPlay when RW_AUTOPLAY is set, else null.
++    static AutoPlay* get();
++
++    /// After each step of the game's logic.
++    void tick(GameWorld& world);
++
++    /// The next key that it presses or releases; false when there is none.
++    bool poll(SDL_Event& event);
++
++private:
++    bool cutsceneSeen = false;
++    bool inCutscene = false;
++    float start = -1.f;
++    float nextLog = 0.f;
++    unsigned due = 0;   ///< keys whose time has come
++    unsigned sent = 0;  ///< keys that poll() gave
++};
++
++#endif
+diff --git a/rwgame/CMakeLists.txt b/rwgame/CMakeLists.txt
+index ec767c32..ed675e73 100644
+--- a/rwgame/CMakeLists.txt
++++ b/rwgame/CMakeLists.txt
+@@ -12,6 +12,8 @@ add_library(librwgame STATIC
+     GameBase.cpp
+     RWGame.hpp
+     RWGame.cpp
++    AutoPlay.hpp
++    AutoPlay.cpp
+     GameWindow.hpp
+     GameWindow.cpp
+ 
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index c8c4e377..1234e88d 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -1,5 +1,7 @@
+ ﻿#include "RWGame.hpp"
+ 
++#include "AutoPlay.hpp"
++
+ #include <gl/DrawBuffer.hpp>
+ #include <gl/TextureData.hpp>
+ 
+@@ -83,12 +85,12 @@ struct FrameSplit {
+         const float t = static_cast<float>(std::max(ticks, 1));
+         char line[320];
+         std::snprintf(line, sizeof(line),
+-                      "%.1f fps, worst %.0f ms, %.1f ticks a frame; a tick: "
+-                      "stream %.1f physics %.1f state %.1f objects %.1f ms; "
+-                      "a frame: render %.1f (list %.1f pixels %.1f) "
++                      "%.1f fps, worst %.0f ms, %.1f physics steps a frame of "
++                      "%.1f ms; a frame: stream %.1f state %.1f objects %.1f "
++                      "render %.1f (list %.1f pixels %.1f) "
+                       "present %.1f ms, %u triangles",
+-                      n * 1000.f / total, worst, ticks / n, ms[Stream] / t,
+-                      ms[Physics] / t, ms[State] / t, ms[Objects] / t,
++                      n * 1000.f / total, worst, ticks / n, ms[Physics] / t,
++                      ms[Stream] / n, ms[State] / n, ms[Objects] / n,
+                       ms[Render] / n, listMs / n, pixelMs / n, ms[Present] / n,
+                       triangles);
+         log.info("Frame", line);
+@@ -472,6 +474,7 @@ int RWGame::run() {
+     auto lastFrame = chrono::steady_clock::now();
+     const float deltaTime = GAME_TIMESTEP;
+     float accumulatedTime = 0.0f;
++    float realTime = 0.0f;
+ 
+     // Loop until we run out of states.
+     bool running = true;
+@@ -496,12 +499,13 @@ int RWGame::run() {
+             // Clamp frameTime, so we won't freeze completely. Before the sum:
+             // else the world catches up on every second of a long load, with
+             // no picture until it is done, and never on a slow machine.
++            realTime += std::min(frameTime, 1.f);
+             if (frameTime > 0.1f) {
+                 frameTime = 0.1f;
+             }
+             accumulatedTime += frameTime;
+ 
+-            accumulatedTime = tickWorld(deltaTime, accumulatedTime);
++            accumulatedTime = tickWorld(deltaTime, accumulatedTime, realTime);
+         }
+ 
+         RW_SPLIT_START();
+@@ -567,16 +571,38 @@ int RWGame::run() {
+     return 0;
+ }
+ 
+-float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
++float RWGame::tickWorld(const float deltaTime, float accumulatedTime,
++                        float& realTime) {
+     RW_PROFILE_SCOPEC(__func__, MP_GREEN);
+-    auto deltaTimeWithTimeScale =
+-            deltaTime * world->state->basic.timeScale;
+-
++    int steps = 0;
+     while (accumulatedTime >= deltaTime) {
+-        if (!stateManager.currentState()) {
+-            break;
++        accumulatedTime -= deltaTime;
++        ++steps;
++    }
++    if (steps == 0) {
++        return accumulatedTime;
++    }
++
++    float logicTime = static_cast<float>(steps) * deltaTime;
++    if (state.currentCutscene && state.cutsceneStartTime >= 0.f) {
++        // At a few frames a second a scene in steps of at most 0.1 s would
++        // take twice as long as its sound.
++        steps = 1;
++        logicTime = realTime;
++        static const bool fixedTime = std::getenv("RW_FRAMETIME") != nullptr;
++        const float music =
++            fixedTime ? -1.f : world->sound.musicTime(world->cutsceneAudio);
++        if (music >= 0.f) {
++            const float scene = world->getGameTime() - state.cutsceneStartTime;
++            const float off = music - (scene + logicTime);
++            logicTime += std::abs(off) > 0.25f ? off : off * 0.1f;
+         }
++        logicTime = std::clamp(logicTime, 0.f, 1.f);
++    }
++    realTime = 0.f;
++    logicTime *= world->state->basic.timeScale;
+ 
++    if (stateManager.currentState()) {
+         RW_SPLIT_START();
+         if (world->streamer) {
+             RW_PROFILE_SCOPEC("streamer", MP_DARKORANGE1);
+@@ -594,7 +620,7 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
+             world->streamer->update(focus);
+ 
+             static float statsTime = 0.f;
+-            statsTime += deltaTime;
++            statsTime += logicTime;
+             if (statsTime >= 5.f) {
+                 statsTime = 0.f;
+                 const auto& s = world->streamer->getStats();
+@@ -633,24 +659,28 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
+         RW_SPLIT(Stream);
+         {
+             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
+-            world->dynamicsWorld->stepSimulation(
+-                    deltaTimeWithTimeScale, kMaxPhysicsSubSteps, deltaTime);
++            for (int i = 0; i < steps; ++i) {
++                world->dynamicsWorld->stepSimulation(
++                        deltaTime * world->state->basic.timeScale,
++                        kMaxPhysicsSubSteps, deltaTime);
++            }
+         }
+ 
+         RW_SPLIT(Physics);
+ 
+-        stateManager.tick(deltaTimeWithTimeScale);
++        stateManager.tick(logicTime);
+         RW_SPLIT(State);
+ 
+-        tick(deltaTimeWithTimeScale);
++        tick(logicTime);
+         RW_SPLIT(Objects);
+ #ifdef RW_NO_GL
+-        ++gSplit.ticks;
++        gSplit.ticks += steps;
+ #endif
+ 
+         getState()->swapInputState();
+-
+-        accumulatedTime -= deltaTime;
++        if (auto autoPlay = AutoPlay::get()) {
++            autoPlay->tick(*world);
++        }
+     }
+     return accumulatedTime;
+ }
+@@ -658,7 +688,8 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
+ bool RWGame::updateInput() {
+     RW_PROFILE_SCOPE(__func__);
+     SDL_Event event;
+-    while (SDL_PollEvent(&event)) {
++    auto autoPlay = AutoPlay::get();
++    while (SDL_PollEvent(&event) || (autoPlay && autoPlay->poll(event))) {
+         if (imgui.processEvent(event)) {
+             continue;
+         }
+diff --git a/rwgame/RWGame.hpp b/rwgame/RWGame.hpp
+index ffd11aba..26717451 100644
+--- a/rwgame/RWGame.hpp
++++ b/rwgame/RWGame.hpp
+@@ -126,7 +126,12 @@ private:
+ 
+     bool updateInput();
+ 
+-    float tickWorld(const float deltaTime, float accumulatedTime);
++    /// Physics in steps of deltaTime, as many as fit in accumulatedTime
++    /// (what is left is returned), then everything else in one step of the
++    /// same length. A cutscene follows its sound: one physics step, and the
++    /// rest takes realTime, the time since the last call that did anything.
++    float tickWorld(const float deltaTime, float accumulatedTime,
++                    float& realTime);
+ 
+     void renderDebugView();
+ 
+-- 
+2.56.1
+
