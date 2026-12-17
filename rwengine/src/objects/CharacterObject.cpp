@@ -39,27 +39,67 @@
 const float CharacterObject::DefaultJumpSpeed = 2.f;
 
 namespace {
-/// A character that stands still on the ground looks for that ground only on
-/// every fourth step: the full step sweeps the capsule up and down each time.
-class StandingCharacter final : public btKinematicCharacterController {
+/// A step of a character sweeps its capsule up, forward and down. So one that
+/// is not the player takes a single step a frame, for all the physics steps of
+/// that frame: nobody sees the others. And when it stands still on the ground
+/// it looks for that ground only on every fourth frame.
+class SparingCharacter final : public btKinematicCharacterController {
 public:
-    using btKinematicCharacterController::btKinematicCharacterController;
-
-    void updateAction(btCollisionWorld* world, btScalar step) override {
-        if (mayRest && m_walkDirection.fuzzyZero() && onGround()) {
-            if (++rested % 4 != 0) return;
-        } else {
-            rested = 0;
-        }
-        btKinematicCharacterController::updateAction(world, step);
+    SparingCharacter(btPairCachingGhostObject* ghost, btConvexShape* shape,
+                     btScalar stepHeight, const btVector3& up,
+                     const GameWorld& world)
+        : btKinematicCharacterController(ghost, shape, stepHeight, up)
+        , world(world) {
     }
 
-    bool mayRest = false;
+    void updateAction(btCollisionWorld* collisionWorld, btScalar step) override {
+        if (isHeld) return;
+        if (isPlayer) {
+            owed = 0.f;
+            take(collisionWorld, step);
+            return;
+        }
+        if (m_walkDirection.fuzzyZero() && onGround()) {
+            owed = 0.f;
+            if (!world.lastStepOfFrame || ++rested % 4 != 0) return;
+            take(collisionWorld, step);
+            return;
+        }
+        rested = 0;
+        owed += step;
+        if (!world.lastStepOfFrame) return;
+        // The walk direction is the way to go in one physics step.
+        const btVector3 oneStep = m_walkDirection;
+        m_walkDirection *= owed / step;
+        take(collisionWorld, owed);
+        m_walkDirection = oneStep;
+        owed = 0.f;
+    }
+
+    void hold(bool on) {
+        isHeld = on;
+        m_verticalVelocity = 0.f;
+        m_verticalOffset = 0.f;
+        owed = 0.f;
+    }
+
+    bool isPlayer = false;
 
 private:
-    unsigned rested = 0;
+    bool isHeld = false;
+    void take(btCollisionWorld* collisionWorld, btScalar time) {
+        CharacterObject::isStepping = true;
+        btKinematicCharacterController::updateAction(collisionWorld, time);
+        CharacterObject::isStepping = false;
+    }
+
+    const GameWorld& world;
+    unsigned rested = 0;  ///< frames
+    btScalar owed = 0.f;  ///< seconds of steps not taken yet
 };
 }  // namespace
+
+bool CharacterObject::isStepping = false;
 
 CharacterObject::CharacterObject(GameWorld* engine, const glm::vec3& pos,
                                  const glm::quat& rot, BaseModelInfo* modelinfo,
@@ -103,13 +143,9 @@ void CharacterObject::createActor(const glm::vec2& size) {
         physShape = std::make_unique<btCapsuleShapeZ>(size.x, size.y);
         physObject->setCollisionShape(physShape.get());
         physObject->setCollisionFlags(btCollisionObject::CF_KINEMATIC_OBJECT);
-#if BT_BULLET_VERSION < 285
-        physCharacter = std::make_unique<StandingCharacter>(
-            physObject.get(), physShape.get(), 0.30f, 2);
-#else
-        physCharacter = std::make_unique<StandingCharacter>(
-            physObject.get(), physShape.get(), 0.30f, btVector3(0.f, 0.f, 1.f));
-#endif
+        physCharacter = std::make_unique<SparingCharacter>(
+            physObject.get(), physShape.get(), 0.30f, btVector3(0.f, 0.f, 1.f),
+            *engine);
         physCharacter->setFallSpeed(20.f);
         physCharacter->setUseGhostSweepTest(true);
         physCharacter->setVelocityForTimeInterval(btVector3(1.f, 1.f, 1.f),
@@ -320,15 +356,42 @@ void CharacterObject::tick(float dt) {
     animator->tick(dt);
     updateCharacter(dt);
 
+    holdWithoutGround(dt);
+
     // Ensure the character doesn't need to be reset
     if (getPosition().z < -100.f) {
         resetToAINode();
     }
 }
 
+void CharacterObject::holdWithoutGround(float dt) {
+    if (!physCharacter || isPlayer()) return;
+    auto body = static_cast<SparingCharacter*>(physCharacter.get());
+    if (held) {
+        if (++heldTicks % 8 == 0 && engine->hasGroundBelow(position)) {
+            held = false;
+            airTime = 0.f;
+            body->hold(false);
+        }
+        return;
+    }
+    if (isOnGround() || inWater || !lastGroundKnown) {
+        lastGround = position;
+        lastGroundKnown = true;
+        airTime = 0.f;
+        return;
+    }
+    airTime += dt;
+    if (airTime < 0.3f || engine->hasGroundBelow(position)) return;
+    setPosition(lastGround);
+    held = true;
+    heldTicks = 0;
+    body->hold(true);
+}
+
 void CharacterObject::tickPhysics(float dt) {
     if (physCharacter) {
-        static_cast<StandingCharacter*>(physCharacter.get())->mayRest = !isPlayer();
+        static_cast<SparingCharacter*>(physCharacter.get())->isPlayer = isPlayer();
         auto s = currenteMovementStep * dt;
         physCharacter->setWalkDirection(btVector3(s.x, s.y, s.z));
     }
@@ -461,6 +524,7 @@ void CharacterObject::setPosition(const glm::vec3& pos) {
         physCharacter->warp(bpos);
     }
     position = realPos;
+    lastGroundKnown = false;
     getClump()->getFrame()->setTranslation(pos);
 }
 

@@ -24,22 +24,27 @@ ModelFrame::ModelFrame(unsigned int index, glm::mat3 dR, glm::vec3 dT)
     reset();
 }
 
+ModelFrame::~ModelFrame() {
+    // A child that something else still holds keeps its last place.
+    for (const auto& child : children_) {
+        if (child.use_count() > 1) child->getWorldTransform();
+        child->parent_ = nullptr;
+    }
+}
+
 void ModelFrame::reset() {
     matrix = glm::translate(glm::mat4(1.0f), defaultTranslation) *
              glm::mat4(defaultRotation);
-    updateHierarchyTransform();
+    makeStale();
 }
 
-void ModelFrame::updateHierarchyTransform() {
-    // Update our own transformation
+void ModelFrame::updateWorldTransform() const {
     if (parent_) {
         worldtransform_ = parent_->getWorldTransform() * matrix;
     } else {
         worldtransform_ = matrix;
     }
-    for (const auto& child : children_) {
-        child->updateHierarchyTransform();
-    }
+    stale_ = false;
 }
 
 void ModelFrame::addChild(const ModelFramePtr& child) {
@@ -52,7 +57,7 @@ void ModelFrame::addChild(const ModelFramePtr& child) {
     }
     child->parent_ = this;
     children_.push_back(child);
-    child->updateHierarchyTransform();
+    child->makeStale();
 }
 
 ModelFrame* ModelFrame::findDescendant(const std::string& name) const {

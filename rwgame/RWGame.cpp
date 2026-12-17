@@ -726,6 +726,7 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime,
         {
             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
             for (int i = 0; i < steps; ++i) {
+                world->lastStepOfFrame = i + 1 == steps;
                 world->dynamicsWorld->stepSimulation(
                         deltaTime * world->state->basic.timeScale,
                         kMaxPhysicsSubSteps, deltaTime);

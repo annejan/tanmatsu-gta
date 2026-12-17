@@ -73,12 +73,25 @@ private:
 
     bool motionBlockedByActivity = false;
 
+    /// A character whose ground is not there (the streamer holds only what
+    /// is near the player) would fall, be put back and fall again. It waits
+    /// where it last stood until there is ground.
+    void holdWithoutGround(float dt);
+    bool held = false;
+    unsigned heldTicks = 0;
+    float airTime = 0.f;
+    bool lastGroundKnown = false;
+    glm::vec3 lastGround{};  ///< where it last stood, or was put
+
     glm::vec3 updateMovementAnimation(float dt);
     glm::vec3 currenteMovementStep{};
 
     AnimCycle cycle_ = AnimCycle::Idle;
 
 public:
+    /// A character takes its step now, and asks for its own contacts.
+    static bool isStepping;
+
     static const float DefaultJumpSpeed;
 
     std::unique_ptr<btKinematicCharacterController> physCharacter;

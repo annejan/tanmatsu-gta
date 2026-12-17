@@ -21,20 +21,34 @@ class ModelFrame {
     glm::mat3 defaultRotation;
     glm::vec3 defaultTranslation;
     glm::mat4 matrix{1.0f};
-    glm::mat4 worldtransform_{1.0f};
+    mutable glm::mat4 worldtransform_{1.0f};
     ModelFrame* parent_;
-    std::string name;
     std::vector<ModelFramePtr> children_;
+    /// worldtransform_ is out of date. Then it is for all frames below too.
+    mutable bool stale_ = false;
+    std::string name;
+
+    void makeStale() {
+        if (stale_) return;
+        stale_ = true;
+        for (const auto& child : children_) {
+            child->makeStale();
+        }
+    }
+    void updateWorldTransform() const;
 
 public:
     ModelFrame(unsigned int index = 0, glm::mat3 dR = glm::mat3{1.0f},
                glm::vec3 dT = glm::vec3());
+    ~ModelFrame();
+    ModelFrame(const ModelFrame&) = delete;
+    ModelFrame& operator=(const ModelFrame&) = delete;
 
     void reset();
 
     void setTransform(const glm::mat4& m) {
         matrix = m;
-        updateHierarchyTransform();
+        makeStale();
     }
 
     const glm::mat4& getTransform() const {
@@ -59,25 +73,22 @@ public:
 
     void setTranslation(const glm::vec3& t) {
         matrix[3] = glm::vec4(t, matrix[3][3]);
-        updateHierarchyTransform();
+        makeStale();
     }
 
     void setRotation(const glm::mat3& r) {
         for (unsigned int i = 0; i < 3; i++) {
             matrix[i] = glm::vec4(r[i], matrix[i][3]);
         }
-        updateHierarchyTransform();
+        makeStale();
     }
 
     /**
-     * Updates the cached matrix
-     */
-    void updateHierarchyTransform();
-
-    /**
-     * @return the cached world transformation for this Frame
+     * @return the world transformation of this frame. Worked out when it is
+     * asked for: physics and animation move frames far more often.
      */
     const glm::mat4& getWorldTransform() const {
+        if (stale_) updateWorldTransform();
         return worldtransform_;
     }
 

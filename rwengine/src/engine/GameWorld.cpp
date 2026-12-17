@@ -77,6 +77,29 @@ public:
                        const btCollisionObject* obB) override {
         return btCollisionDispatcher::needsResponse(obA, obB);
     }
+
+    /// A character works out its contacts with the ground in its own step. No
+    /// use to do that here too: neither of the two moves by a contact.
+    bool needsCollision(const btCollisionObject* obA,
+                        const btCollisionObject* obB) override {
+        if (!CharacterObject::isStepping &&
+            (isCharacterOn(obA, obB) || isCharacterOn(obB, obA))) {
+            return false;
+        }
+        return btCollisionDispatcher::needsCollision(obA, obB);
+    }
+
+private:
+    static bool isCharacterOn(const btCollisionObject* character,
+                              const btCollisionObject* ground) {
+        if (character->getInternalType() != btCollisionObject::CO_GHOST_OBJECT ||
+            ground->getInternalType() != btCollisionObject::CO_RIGID_BODY ||
+            !ground->isStaticOrKinematicObject()) {
+            return false;
+        }
+        auto object = static_cast<const GameObject*>(character->getUserPointer());
+        return object && object->type() == GameObject::Character;
+    }
 };
 
 GameWorld::GameWorld(Logger* log, GameData* dat)

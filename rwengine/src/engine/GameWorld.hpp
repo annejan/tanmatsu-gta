@@ -350,6 +350,8 @@ public:
     std::unique_ptr<btDbvtBroadphase> broadphase;
     std::unique_ptr<btSequentialImpulseConstraintSolver> solver;
     std::unique_ptr<btDiscreteDynamicsWorld> dynamicsWorld;
+    /// The next physics step is the last one before a picture.
+    bool lastStepOfFrame = true;
 
     /// Streams IPL map instances around the player (null with RW_STREAM=0).
     std::unique_ptr<Streamer> streamer;
