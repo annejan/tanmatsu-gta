@@ -7,6 +7,8 @@
 
 #include <rw/debug.hpp>
 
+#include "platform/FileHandle.hpp"
+
 namespace {
 
 constexpr size_t kAssetRecordSize{2048};
@@ -89,9 +91,16 @@ std::unique_ptr<char[]> LoaderIMG::loadToMemory(const std::string& assetname) {
         RW_ERROR("Asset '" << assetname << "' not found!");
         return nullptr;
     }
+    return loadToMemory(assetInfo);
+}
+
+std::unique_ptr<char[]> LoaderIMG::loadToMemory(const LoaderIMGFile& assetInfo) {
+    if (!m_archive_stream.is_open()) {
+        return nullptr;
+    }
 
     std::streamsize asset_size = assetInfo.size * kAssetRecordSize;
-    auto raw_data = std::make_unique<char[]>(asset_size);
+    auto raw_data = makeFileBuffer(asset_size);
     m_archive_stream.seekg(assetInfo.offset * kAssetRecordSize);
     m_archive_stream.read(raw_data.get(), asset_size);
 

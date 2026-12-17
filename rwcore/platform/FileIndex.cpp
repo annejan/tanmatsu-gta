@@ -3,21 +3,20 @@
 #include <algorithm>
 #include <cctype>
 #include <fstream>
-#include <sstream>
 
 #include "platform/DirectoryList.hpp"
 #include "platform/FileHandle.hpp"
 #include "rw/debug.hpp"
 
 std::string FileIndex::normalizeFilePath(const std::string &filePath) {
-    std::ostringstream oss;
-    std::transform(filePath.cbegin(), filePath.cend(), std::ostreambuf_iterator<char>(oss), [](char c) {
+    std::string path(filePath);
+    std::transform(path.begin(), path.end(), path.begin(), [](char c) {
         if (c == '\\') {
             return '/';
         }
-        return static_cast<char>(std::tolower(c));
+        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
     });
-    return oss.str();
+    return path;
 }
 
 void FileIndex::indexTree(const std::filesystem::path &path) {
@@ -28,10 +27,10 @@ void FileIndex::indexTree(const std::filesystem::path &path) {
     for (const std::filesystem::path &path : listFiles(basePath, true)) {
         auto relPath = path.lexically_relative(basePath);
         std::string relPathName = normalizeFilePath(relPath.string());
-        indexedData_[relPathName] = {IndexedDataType::FILE, path.string(), ""};
+        indexedData_[relPathName] = {IndexedDataType::FILE, path.string(), "", 0};
 
         auto filename = normalizeFilePath(path.filename().string());
-        indexedData_[filename] = {IndexedDataType::FILE, path.string(), ""};
+        indexedData_[filename] = {IndexedDataType::FILE, path.string(), "", 0};
     }
 }
 
@@ -60,7 +59,7 @@ FileContentsInfo FileIndex::openFileRaw(const std::string &filePath) const {
     dfile.seekg(0, std::ios::end);
     auto length = dfile.tellg();
     dfile.seekg(0);
-    auto data = std::make_unique<char[]>(length);
+    auto data = makeFileBuffer(length);
     dfile.read(data.get(), length);
 
     return {std::move(data), static_cast<size_t>(length)};
@@ -81,7 +80,11 @@ void FileIndex::indexArchive(const std::string &archive) {
 
         std::string assetName = normalizeFilePath(asset.name);
 
-        indexedData_[assetName] = {IndexedDataType::ARCHIVE, path.string(), asset.name};
+        auto& indexed = indexedData_[assetName];
+        if (indexed.type == IndexedDataType::ARCHIVE && indexed.path == path.string()) {
+            continue;  // of two with one name, the first counts
+        }
+        indexed = {IndexedDataType::ARCHIVE, path.string(), asset.name, i};
     }
 }
 
@@ -105,12 +108,9 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
         }
 
         auto& loader = loaderPos->second;
-        LoaderIMGFile file;
-        auto filename = std::filesystem::path(indexedData.assetData).filename().string();
-        if (loader.findAssetInfo(filename, file)) {
-            length = file.size * 2048;
-            data = loader.loadToMemory(filename);
-        }
+        const auto& file = loader.getAssetInfoByIndex(indexedData.assetIndex);
+        length = file.size * 2048;
+        data = loader.loadToMemory(file);
     } else {
         std::ifstream dfile(indexedData.path, std::ios::binary);
         if (!dfile.is_open()) {
@@ -120,7 +120,7 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
         dfile.seekg(0, std::ios::end);
         length = dfile.tellg();
         dfile.seekg(0);
-        data = std::make_unique<char[]>(length);
+        data = makeFileBuffer(length);
         dfile.read(data.get(), length);
     }
 

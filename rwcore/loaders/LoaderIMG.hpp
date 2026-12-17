@@ -49,6 +49,9 @@ public:
     //           be aware of that.
     std::unique_ptr<char[]> loadToMemory(const std::string& assetname);
 
+    /// The same, for a file that getAssetInfoByIndex() gave: no search by name.
+    std::unique_ptr<char[]> loadToMemory(const LoaderIMGFile& assetInfo);
+
     /// Writes the contents of assetname to filename
     bool saveAsset(const std::string& assetname, const std::string& filename);
 

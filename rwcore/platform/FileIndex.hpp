@@ -75,11 +75,13 @@ private:
      */
     struct IndexedData {
         /// Type of indexed data.
-        IndexedDataType type;
+        IndexedDataType type = FILE;
         /// Path of indexed data.
         std::string path;
         /// Extra data of assets (FIXME: use c++17 std::variant or std::option)
         std::string assetData;
+        /// Place of an asset in its archive.
+        size_t assetIndex = 0;
     };
 
     /**
