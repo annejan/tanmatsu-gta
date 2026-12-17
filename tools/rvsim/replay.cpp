@@ -78,7 +78,7 @@ extern "C" void replay(const uint32_t* in, uint32_t) {
             t.width = int(*in++), t.height = int(*in++);
             const uint32_t n = uint32_t(t.width * t.height), colours = *in++;
             if (colours) {
-                t.palette = in, in += colours;
+                t.palette = in, in += colours, t.colours = int(colours);
                 t.indices = reinterpret_cast<const uint8_t*>(in), in += (n + 3) / 4;
             } else {
                 t.texels = in, in += n;

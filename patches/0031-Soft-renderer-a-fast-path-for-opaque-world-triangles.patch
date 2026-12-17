@@ -1,7 +1,7 @@
 From 854f90b71db9838d92a4be4719531f16a2103c63 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 23:38:14 +0100
-Subject: [PATCH 31/48] Soft renderer: a fast path for opaque world triangles
+Subject: [PATCH 31/49] Soft renderer: a fast path for opaque world triangles
 
 Colour and fog are joined at both ends of each 16-pixel run and linear in
 between, so a pixel needs no clamping; rows with no visible pixel work out

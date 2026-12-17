@@ -1,7 +1,7 @@
 From 0f18fcc2fd9f5fb7dadee39060749916afe81be4 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 00:30:58 +0100
-Subject: [PATCH 34/48] Soft renderer: the vertices on all cores too
+Subject: [PATCH 34/49] Soft renderer: the vertices on all cores too
 
 The render list is cut into parts of about 1024 triangles. Each part fills
 its own batch, so two cores can work on different parts; the bands then draw

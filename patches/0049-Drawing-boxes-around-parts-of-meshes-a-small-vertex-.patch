@@ -1,0 +1,916 @@
+From ddc3d88c4b3f4195af1088193688d3381e052d70 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 13:50:19 +0100
+Subject: [PATCH 49/49] Drawing: boxes around parts of meshes, a small vertex
+ cache, palettes lit once
+
+Parts of a mesh that are off the screen or hidden are left out before their
+vertices are placed. Placed vertices stay in internal RAM. Triangles with even
+light look their colours up in a palette that is lit once.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/gl/DrawBuffer.hpp               |  24 ++-
+ rwcore/loaders/LoaderDFF.cpp           |  48 +++++
+ rwengine/src/render/SoftRasterizer.cpp | 244 ++++++++++++++++++++++++-
+ rwengine/src/render/SoftRasterizer.hpp |  30 ++-
+ rwengine/src/render/SoftRenderer.cpp   | 230 ++++++++++++++++-------
+ rwengine/src/render/SoftRenderer.hpp   |  37 ++--
+ 6 files changed, 514 insertions(+), 99 deletions(-)
+
+diff --git a/rwcore/gl/DrawBuffer.hpp b/rwcore/gl/DrawBuffer.hpp
+index 004a0ffa..52cbe353 100644
+--- a/rwcore/gl/DrawBuffer.hpp
++++ b/rwcore/gl/DrawBuffer.hpp
+@@ -52,16 +52,38 @@ public:
+         int16_t u, v;
+         uint8_t r, g, b, a;
+     };
++    /// The box around kPartTriangles triangles that follow each other, in the
++    /// vertices' units: half a map piece is often off the screen.
++    struct SoftPart {
++        int16_t centre[3];
++        int16_t half[3];
++    };
++    static constexpr std::size_t kPartTriangles = 16;  // even, for strips
+     struct SoftMesh {
+         std::vector<SoftVertex> vertices;
+         std::vector<uint16_t> indices;
++        std::vector<SoftPart> parts;
++        /// For each range of indices that is drawn: where it starts, and its
++        /// first part. Ranges that are too short to bother have none.
++        struct Range {
++            uint32_t start, firstPart;
++        };
++        std::vector<Range> ranges;
+         float origin[3] = {0.f, 0.f, 0.f};
+         float posScale = 1.f;  ///< position = origin + q * posScale
+         float uvScale = 1.f;   ///< uv = q * uvScale
+ 
+         std::size_t bytes() const {
+             return vertices.size() * sizeof(SoftVertex) +
+-                   indices.size() * sizeof(uint16_t);
++                   indices.size() * sizeof(uint16_t) +
++                   parts.size() * sizeof(SoftPart) + ranges.size() * sizeof(Range);
++        }
++        /// The parts of the range that starts here, or null.
++        const SoftPart* partsOf(std::size_t start) const {
++            for (const Range& range : ranges) {
++                if (range.start == start) return parts.data() + range.firstPart;
++            }
++            return nullptr;
+         }
+         /// Bytes held by all live soft meshes (for the memory log).
+         static std::size_t& total() {
+diff --git a/rwcore/loaders/LoaderDFF.cpp b/rwcore/loaders/LoaderDFF.cpp
+index 89aae326..e0df5513 100644
+--- a/rwcore/loaders/LoaderDFF.cpp
++++ b/rwcore/loaders/LoaderDFF.cpp
+@@ -145,6 +145,53 @@ LoaderDFF::GeometryList LoaderDFF::readGeometryList(const RWBStream &stream) {
+     return geometrylist;
+ }
+ 
++// The boxes around the parts of a mesh's copy for the software renderer.
++static void addParts(Geometry &geom) {
++    constexpr size_t kTriangles = DrawBuffer::kPartTriangles;
++    auto &soft = geom.dbuff.soft;
++    const bool lists = geom.facetype == Geometry::Triangles;
++    const size_t step = lists ? kTriangles * 3 : kTriangles;
++    auto partsIn = [&](const SubGeometry &sg) {
++        const size_t n = sg.indices.size();
++        const size_t triangles = lists ? n / 3 : n - std::min<size_t>(n, 2);
++        return triangles > kTriangles ? (triangles + kTriangles - 1) / kTriangles : 0;
++    };
++    size_t parts = 0, ranges = 0;
++    for (const auto &sg : geom.subgeom) {
++        const size_t n = partsIn(sg);
++        parts += n;
++        ranges += n != 0;
++    }
++    soft.parts.reserve(parts);
++    soft.ranges.reserve(ranges);
++    for (const auto &sg : geom.subgeom) {
++        const size_t n = partsIn(sg);
++        if (!n) continue;
++        soft.ranges.push_back({uint32_t(sg.start), uint32_t(soft.parts.size())});
++        for (size_t part = 0; part < n; ++part) {
++            const size_t first = part * step;
++            const size_t last = std::min(sg.indices.size(), first + step + (lists ? 0 : 2));
++            int lo[3] = {32767, 32767, 32767}, hi[3] = {-32767, -32767, -32767};
++            for (size_t i = first; i < last; ++i) {
++                if (sg.indices[i] >= soft.vertices.size()) continue;
++                const auto &v = soft.vertices[sg.indices[i]];
++                const int at[3] = {v.x, v.y, v.z};
++                for (int k = 0; k < 3; ++k) {
++                    lo[k] = std::min(lo[k], at[k]);
++                    hi[k] = std::max(hi[k], at[k]);
++                }
++            }
++            DrawBuffer::SoftPart box{};
++            for (int k = 0; k < 3 && lo[k] <= hi[k]; ++k) {
++                const int centre = (lo[k] + hi[k]) / 2;
++                box.centre[k] = int16_t(centre);
++                box.half[k] = int16_t(std::min(32767, std::max(hi[k] - centre, centre - lo[k])));
++            }
++            soft.parts.push_back(box);
++        }
++    }
++}
++
+ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
+     auto geomStream = stream.getInnerStream();
+ 
+@@ -332,6 +379,7 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
+                 soft.indices[sg.start + i] = uint16_t(sg.indices[i]);
+             }
+         }
++        addParts(*geom);
+         DrawBuffer::SoftMesh::total() += soft.bytes();
+     }
+     for (auto &sg : geom->subgeom) {
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index b79d2f83..b7c47361 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -63,10 +63,19 @@ inline int firstRow(float y) {
+     return ceilInt(y - 0.5f);
+ }
+ 
++/// Parts of 1 (1 << 20) in which flatRows() counts light and fog: a quarter of
++/// a level of RGB565's 32 at most beside the real value.
++constexpr int kLightStep = 14;
++/// Light and fog, in the same parts, that vary by this much count as the same:
++/// from their middle that is half a level of the 32 at most.
++constexpr float kFlat = float(1 << 20) / 32.f;
++constexpr uint32_t kLightOne = 1u << (20 - kLightStep);
++
+ // What drawBands() hands out. Static, so it sits in internal RAM on the
+ // badge; only one flush() runs at a time.
+ std::atomic<int> nextBand;
+ std::atomic<uint32_t> pixelsDrawn;
++std::atomic<int> nextPalettes;
+ 
+ int clampByte(float v) {
+     return v <= 0.f ? 0 : (v >= 255.f ? 255 : int(v));
+@@ -96,6 +105,12 @@ inline void fillRow(uint16_t* p, int n, uint16_t colour) {
+     for (; n > 0; --n) *p++ = colour;
+ }
+ 
++/// 1 / i, for runs of pixels.
++constexpr float kPart[17] = {
++    0.f,      1.f,      1.f / 2,  1.f / 3,  1.f / 4,  1.f / 5,
++    1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
++    1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
++
+ int wrap(int i, int n) {
+     if ((n & (n - 1)) == 0) {
+         return i & (n - 1);
+@@ -154,6 +169,33 @@ void Batch::setState(const State& st) {
+ 
+ Rasterizer::Parallel Rasterizer::parallel = nullptr;
+ 
++struct Rasterizer::LitPalettes {
++    static constexpr unsigned kEntries = 4;
++    static constexpr uint32_t kOpaque = 256;
++    struct Key {
++        const uint32_t* palette;
++        uint32_t light;  ///< r, g and b, 10 bits each
++        uint32_t fog;    ///< how much, then its r, g and b, 8 bits each
++        uint32_t alpha;  ///< 0 to 255, or kOpaque
++        bool operator==(const Key& o) const {
++            return light == o.light && palette == o.palette && fog == o.fog &&
++                   alpha == o.alpha;
++        }
++    };
++    Key keys[kEntries];
++    /// For each colour of the palette the RGB565 colour on the screen, and
++    /// above it how much of it, 1 to 32. 0: not drawn.
++    uint32_t lit[kEntries][256];
++    unsigned next;
++
++    void light(unsigned entry, int colours);
++
++    void clear() {
++        for (Key& key : keys) key = {};
++        next = 0;
++    }
++};
++
+ Rasterizer::Rasterizer(int width, int height)
+     : w(width)
+     , h(height)
+@@ -219,11 +261,15 @@ void Rasterizer::draw(Batch* const* batches, std::size_t n) {
+ }
+ 
+ void Rasterizer::drawBands() {
++    // Static for the same reason as nextBand. No more than two cores draw.
++    static LitPalettes palettes[2];
++    LitPalettes& own = palettes[nextPalettes.fetch_add(1) & 1];
++    own.clear();  // a palette may have changed since the last picture
+     uint32_t drawn = 0;
+     for (;;) {
+         const int band = nextBand.fetch_add(1);
+         if (band * kBandRows >= h) break;
+-        drawn += uint32_t(drawBand(band));
++        drawn += uint32_t(drawBand(band, own));
+     }
+     pixelsDrawn += drawn;
+ }
+@@ -283,7 +329,7 @@ RW_ALWAYS_INLINE inline bool Rasterizer::bandHidden(const Waiting& t, int band,
+     return true;
+ }
+ 
+-uint64_t Rasterizer::drawBand(int band) const {
++uint64_t Rasterizer::drawBand(int band, LitPalettes& palettes) const {
+     const int top = band * kBandRows, bottom = std::min(h, top + kBandRows);
+     if (clearWaiting) {
+         for (int y = top; y < bottom; ++y) {
+@@ -321,7 +367,7 @@ uint64_t Rasterizer::drawBand(int band) const {
+                 }
+             }
+             setUp(triangle, state);
+-            const uint64_t n = rows(state, triangle, yStart, yEnd);
++            const uint64_t n = rows(state, triangle, yStart, yEnd, palettes);
+             drawn += n;
+             if (n && state.st.depthWrite) {
+                 // Which blocks got how many is not known: share them out.
+@@ -535,7 +581,7 @@ uint64_t Rasterizer::span(const WaitingState& state, const float* f,
+     return drawn;
+ }
+ 
+-bool Batch::mayCover(const Vertex& v0, const Vertex& v1, const Vertex& v2) const {
++bool Batch::mayCover(const Point& v0, const Point& v1, const Point& v2) const {
+     const float top = std::min({v0.y, v1.y, v2.y});
+     const float bottom = std::max({v0.y, v1.y, v2.y});
+     if (firstRow(top) >= firstRow(bottom) || bottom <= 0.5f || top > float(h) - 0.5f) {
+@@ -778,10 +824,6 @@ template <bool Paletted, bool Blended, bool Bright>
+ uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
+                                  int yStart, int yEnd) const {
+     constexpr int kRun = 16;
+-    static constexpr float kPart[kRun + 1] = {
+-        0.f,      1.f,      1.f / 2,  1.f / 3,  1.f / 4,  1.f / 5,
+-        1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
+-        1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
+     const Texture& tex = state.texture;
+     const uint32_t* const texels = Paletted ? tex.palette : tex.texels;
+     const uint8_t* const indices = tex.indices;
+@@ -914,10 +956,194 @@ uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
+     return drawn;
+ }
+ 
++void Rasterizer::LitPalettes::light(unsigned entry, int colours) {
++    const Key key = keys[entry];
++    const uint32_t mr = key.light >> 20, mg = key.light >> 10 & 1023, mb = key.light & 1023;
++    const uint32_t fog = key.fog >> 24;
++    // 255 is kLightOne * 255 here, and a little more than that still fits.
++    const uint32_t limit = 255 * (kLightOne - fog);
++    const uint32_t kr = (key.fog >> 16 & 255) * fog, kg = (key.fog >> 8 & 255) * fog,
++                   kb = (key.fog & 255) * fog;
++    constexpr int kTo8 = 20 - kLightStep;
++    const uint32_t alpha = key.alpha + (key.alpha >> 7);  // 0..256
++    uint32_t* const out = lit[entry];
++    for (int i = 0; i < colours; ++i) {
++        const uint32_t p = key.palette[i];
++        // The shader drops alpha <= 1/255.
++        uint32_t part = p >= 2u << 24 ? 32 : 0;
++        if (key.alpha != kOpaque) {
++            const uint32_t a = ((p >> 24) * alpha) >> 8;
++            part = a < 2 ? 0 : (a + 4) >> 3;
++        }
++        if (part == 0) {
++            out[i] = 0;
++            continue;
++        }
++        uint32_t r = (p & 0xFF) * mr, g = (p >> 8 & 0xFF) * mg, b = (p >> 16 & 0xFF) * mb;
++        r = r > limit ? limit : r;
++        g = g > limit ? limit : g;
++        b = b > limit ? limit : b;
++        out[i] = part << 16 | (r + kr) >> (kTo8 + 3) << 11 | (g + kg) >> (kTo8 + 2) << 5 |
++                 (b + kb) >> (kTo8 + 3);
++    }
++}
++
++// lit: from LitPalettes.
++template <bool Exact, bool Blended>
++uint64_t Rasterizer::litRows(const WaitingState& state, const Triangle& t,
++                             const uint32_t* lit, int yStart, int yEnd) const {
++    constexpr int kRun = 16;
++    const Texture& tex = state.texture;
++    const uint8_t* const indices = tex.indices;
++    const uint32_t shiftV = uint32_t(16 - state.shiftW);
++    const uint32_t maskU = uint32_t(tex.width - 1);
++    const uint32_t maskV = uint32_t(tex.height - 1) << state.shiftW;
++    const float scaleU = float(tex.width) * 65536.f;
++    const float scaleV = float(tex.height) * 65536.f;
++    const float originX = t.corners.a.x, originY = t.corners.a.y;
++    const float dz = t.dfdx[0];
++    const bool depthWrite = state.st.depthWrite;
++    uint32_t drawn = 0;
++
++    eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) RW_ALWAYS_INLINE {
++        const float dy = float(y) + 0.5f - originY;
++        float z = t.f0[0] + dz * (float(xStart) + 0.5f - originX) + t.dfdy[0] * dy;
++        float* d = zb.data() + size_t(y) * w + xStart;
++        float* const rowEnd = d + (xEnd - xStart);
++        while (!(z > *d)) {
++            z += dz;
++            if (++d == rowEnd) {
++                return true;  // all hidden
++            }
++        }
++        int left = int(rowEnd - d);
++        const int x = xEnd - left;
++        uint16_t* c = fb.data() + size_t(y) * w + x;
++
++        uint32_t u, v, du, dv;
++        float uw, vw;
++        if (Exact) {
++            const float dx = float(x) + 0.5f - originX;
++            uw = t.f0[1] + t.dfdx[1] * dx + t.dfdy[1] * dy;
++            vw = t.f0[2] + t.dfdx[2] * dx + t.dfdy[2] * dy;
++        } else {
++            const uint32_t right = uint32_t(x - t.pixelX), down = uint32_t(y - t.pixelY);
++            du = uint32_t(t.didx[1]), dv = uint32_t(t.didx[2]);
++            u = uint32_t(t.i0[1]) + du * right + uint32_t(t.didy[1]) * down;
++            v = uint32_t(t.i0[2]) + dv * right + uint32_t(t.didy[2]) * down;
++        }
++        do {
++            const int n = Exact && left > kRun ? kRun : left;
++            if (Exact) {
++                // As in integerRows().
++                const float zNext = z + dz * float(n);
++                const float zEnd = zNext > 1e-9f ? zNext : z;
++                const float both = 1.f / (z * zEnd);
++                const float wStart = both * zEnd, wEnd = both * z;
++                float u0 = uw * wStart, v0 = vw * wStart;
++                uw += t.dfdx[1] * float(n);
++                vw += t.dfdx[2] * float(n);
++                du = uint32_t(int32_t((uw * wEnd - u0) * kPart[n] * scaleU));
++                dv = uint32_t(int32_t((vw * wEnd - v0) * kPart[n] * scaleV));
++                u0 -= float(int(u0));
++                v0 -= float(int(v0));
++                u = uint32_t(int32_t(u0 * scaleU));
++                v = uint32_t(int32_t(v0 * scaleV));
++            }
++            float* const dEnd = d + n;
++            uint32_t missed = 0;
++            do {
++                if (z > *d) {
++                    const uint32_t e = lit[indices[((v >> shiftV) & maskV) | ((u >> 16) & maskU)]];
++                    if (e) {
++                        uint32_t colour = e;
++                        if (Blended && e < (32u << 16)) {
++                            colour = mix565(e & 0xFFFF, *c, e >> 16);
++                        }
++                        *c = uint16_t(colour);
++                        if (!Blended || depthWrite) {
++                            *d = z;
++                        }
++                    } else {
++                        ++missed;
++                    }
++                } else {
++                    ++missed;
++                }
++                z += dz;
++                u += du;
++                v += dv;
++                ++c;
++            } while (++d != dEnd);
++            drawn += uint32_t(n) - missed;
++            left -= n;
++        } while (Exact && left);
++        return true;
++    });
++    return drawn;
++}
++
++bool Rasterizer::flatRows(const WaitingState& state, const Triangle& t, int yStart,
++                          int yEnd, LitPalettes& palettes, uint64_t& drawn) const {
++    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
++    const float x0 = most(least(a.x, b.x, c.x), 0.f);
++    const float x1 = least(most(a.x, b.x, c.x), float(w));
++    const float wide = x1 - x0, high = float(yEnd - yStart);
++    const int colours = state.texture.colours;
++    // A triangle fills half of the box around it. Small ones cannot make up for
++    // the colours that are lit for them. Whether they are lit already must not
++    // count: that depends on which core draws what.
++    if (!state.texture.indices || colours > 256 || wide * high < float(colours) * 0.5f) {
++        return false;
++    }
++    // From the middle of the box to its sides.
++    for (const int i : {3, 4, 5, 7}) {
++        if (std::fabs(float(t.didx[i])) * wide + std::fabs(float(t.didy[i])) * high > kFlat) {
++            return false;
++        }
++    }
++    const int right = int((x0 + x1) * 0.5f) - t.pixelX;
++    const int down = (yStart + yEnd) / 2 - t.pixelY;
++    auto at = [&](int i) {
++        const uint32_t value = uint32_t(t.i0[i]) + uint32_t(t.didx[i]) * uint32_t(right) +
++                               uint32_t(t.didy[i]) * uint32_t(down);
++        // The middle may lie outside of the triangle, a little below 0.
++        const int32_t steps = (int32_t(value) + (1 << (kLightStep - 1))) >> kLightStep;
++        return uint32_t(std::clamp<int32_t>(steps, 0, 1023));
++    };
++    const uint32_t mr = at(3), mg = at(4), mb = at(5), fog = std::min(at(7), kLightOne);
++    const bool blended = state.st.blend != Blend::None;
++    const uint32_t fogR = uint32_t(clampByte(state.st.fogR)),
++                   fogG = uint32_t(clampByte(state.st.fogG)),
++                   fogB = uint32_t(clampByte(state.st.fogB));
++    const LitPalettes::Key key = {state.texture.palette, mr << 20 | mg << 10 | mb,
++                                  fog << 24 | fogR << 16 | fogG << 8 | fogB,
++                                  blended ? uint32_t(t.corners.alpha) : LitPalettes::kOpaque};
++    unsigned entry = 0;
++    while (entry < LitPalettes::kEntries && !(palettes.keys[entry] == key)) ++entry;
++    if (entry == LitPalettes::kEntries) {
++        entry = palettes.next;
++        palettes.next = (entry + 1) % LitPalettes::kEntries;
++        palettes.keys[entry] = key;
++        palettes.light(entry, colours);
++    }
++    const uint32_t* const lit = palettes.lit[entry];
++    const bool exact = t.planes != Planes::All;
++    drawn = blended ? (exact ? litRows<true, true>(state, t, lit, yStart, yEnd)
++                             : litRows<false, true>(state, t, lit, yStart, yEnd))
++                    : (exact ? litRows<true, false>(state, t, lit, yStart, yEnd)
++                             : litRows<false, false>(state, t, lit, yStart, yEnd));
++    return true;
++}
++
+ // The rows yStart to yEnd (not included) of one triangle.
+ uint64_t Rasterizer::rows(const WaitingState& state, const Triangle& t,
+-                          int yStart, int yEnd) const {
++                          int yStart, int yEnd, LitPalettes& palettes) const {
+     if (t.planes != Planes::Float) {
++        uint64_t n = 0;
++        if (flatRows(state, t, yStart, yEnd, palettes, n)) {
++            return n;
++        }
+         using Rows = uint64_t (Rasterizer::*)(const WaitingState&, const Triangle&,
+                                               int, int) const;
+         static constexpr Rows kRows[8] = {
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index 6b0e19e7..3db4e2ac 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -30,6 +30,7 @@ struct Texture {
+     const uint32_t* palette = nullptr;  ///< R G B A bytes, for indices
+     int width = 0;
+     int height = 0;
++    int colours = 256;  ///< in the palette; no index is higher
+     uint32_t at(size_t i) const {
+         return indices ? palette[indices[i]] : texels[i];
+     }
+@@ -46,10 +47,14 @@ struct State {
+     float fogR = 0.f, fogG = 0.f, fogB = 0.f;  ///< 0..255
+ };
+ 
+-/// A vertex after projection to the screen.
+-struct Vertex {
++/// A place on the screen.
++struct Point {
+     float x, y;          ///< pixels; pixel centres are at +0.5
+     float invW;          ///< 1/w
++};
++
++/// A vertex after projection to the screen.
++struct Vertex : Point {
+     float uOverW, vOverW;
+     float r, g, b, a;    ///< 0..255, before the texture
+     float fog;           ///< 0 (none) .. 1 (fog colour only)
+@@ -70,9 +75,8 @@ public:
+     }
+ 
+     /// False when the triangle has no pixel on the screen; many are far away
+-    /// and tiny. It looks at x and y only, so the rest of the vertices can
+-    /// wait until it says true. Then add() the triangle.
+-    bool mayCover(const Vertex& v0, const Vertex& v1, const Vertex& v2) const;
++    /// and tiny. The rest of the vertices can wait until it says true. Then add() the triangle.
++    bool mayCover(const Point& v0, const Point& v1, const Point& v2) const;
+     void add(const Vertex& v0, const Vertex& v1, const Vertex& v2);
+ 
+     std::size_t size() const {
+@@ -208,8 +212,11 @@ private:
+         bool bright;  ///< the light is above 255 somewhere
+     };
+ 
++    /// Palettes as they look under some light. Each core that draws has its own.
++    struct LitPalettes;
++
+     void drawBands();
+-    uint64_t drawBand(int band) const;
++    uint64_t drawBand(int band, LitPalettes& palettes) const;
+     /// True when no pixel of the triangle in this band can pass the depth
+     /// test. b0 and b1: the blocks it touches.
+     bool bandHidden(const Waiting& t, int band, int b0, int b1) const;
+@@ -221,7 +228,7 @@ private:
+     void setUp(Triangle& t, const WaitingState& state) const;
+     Planes integerPlanes(Triangle& t, const WaitingState& state) const;
+     uint64_t rows(const WaitingState& state, const Triangle& t, int yStart,
+-                  int yEnd) const;
++                  int yEnd, LitPalettes& palettes) const;
+     /// Calls row(y, xStart, xEnd) for the rows yStart to yEnd (not included)
+     /// that have pixels, until it returns false.
+     template <class Row>
+@@ -230,6 +237,15 @@ private:
+     template <bool Paletted, bool Blended, bool Bright>
+     uint64_t integerRows(const WaitingState& state, const Triangle& t,
+                          int yStart, int yEnd) const;
++    /// The same when light and fog are as good as the same all over the
++    /// triangle. Then each colour of the palette is lit once, before the rows.
++    /// Returns false, with nothing drawn, when they are not, or when there are
++    /// too few pixels for it.
++    bool flatRows(const WaitingState& state, const Triangle& t, int yStart,
++                  int yEnd, LitPalettes& palettes, uint64_t& drawn) const;
++    template <bool Exact, bool Blended>
++    uint64_t litRows(const WaitingState& state, const Triangle& t,
++                     const uint32_t* lit, int yStart, int yEnd) const;
+     /// One row with any State. f: the attributes at pixel x.
+     template <bool Paletted>
+     static uint64_t span(const WaitingState& state, const float* f,
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 912db647..5459933d 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -16,6 +16,9 @@
+ 
+ #include "render/SoftCrew.hpp"
+ 
++// Static, so it sits in internal RAM on the badge.
++SoftRenderer::VertexCache SoftRenderer::vertexCache[2];
++
+ SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
+ }
+ 
+@@ -118,6 +121,7 @@ bool softTexture(const TextureData* td, soft::Texture& out) {
+     if (!c.indices.empty()) {
+         out.indices = c.indices.data();
+         out.palette = c.palette.data();
++        out.colours = int(c.palette.size());
+     } else {
+         out.texels = c.pixels.data();
+     }
+@@ -190,6 +194,8 @@ void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
+         stats.trianglesIn += worker.stats.trianglesIn;
+         stats.trianglesDrawn += worker.stats.trianglesDrawn;
+         stats.hidden += worker.stats.hidden;
++        stats.parts += worker.stats.parts;
++        stats.partsLeftOut += worker.stats.partsLeftOut;
+         worker.stats = {};
+     }
+ }
+@@ -256,19 +262,16 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+         return;
+     }
+     Stats& stats = worker.stats;
+-    auto& cache = worker.cache;
+-    auto& cacheStamp = worker.cacheStamp;
+-    uint32_t& stamp = worker.stamp;
++    VertexCache& cache = vertexCache[&worker - workers];
+     stats.draws++;
+ 
+-    if (cache.size() < vertexCount) {
+-        cache.resize(vertexCount);
+-        cacheStamp.resize(vertexCount, 0);
+-    }
+-    if (++stamp == 0) {
+-        std::fill(cacheStamp.begin(), cacheStamp.end(), 0);
+-        stamp = 1;
++    if (++worker.drawNumber == 1u << 10) {
++        for (Placed& m : cache.placed) m.key = 0;
++        for (Shaded& m : cache.shaded) m.key = 0;
++        worker.drawNumber = 1;
+     }
++    const uint32_t drawKey = worker.drawNumber << 22;
++    constexpr uint32_t kOutside = 63u << 16;
+ 
+     soft::Texture texture;
+     soft::State st;
+@@ -310,24 +313,26 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+     const float halfW = float(rasterizer.width()) * 0.5f;
+     const float halfH = float(rasterizer.height()) * 0.5f;
+ 
+-    auto place = [&](uint32_t i) -> MeshVertex& {
+-        MeshVertex& m = cache[i];
+-        if (cacheStamp[i] == stamp) {
+-            return m;
+-        }
+-        cacheStamp[i] = stamp;
++    auto toScreen = [&](uint32_t i) {
+         const DrawBuffer::SoftVertex& v = vertices[i];
+         const float vx = v.x, vy = v.y, vz = v.z;
+         auto row = [&](int r) {
+             return toClip[0][r] * vx + toClip[1][r] * vy + toClip[2][r] * vz + toClip[3][r];
+         };
+-        const float x = row(0), y = row(1), z = row(2), w = row(3);
+-        m.clip = {x, y, z, w};
+-        m.lit = false;
+-        m.outside = uint8_t((x > w ? kRight : 0) | (-x > w ? kLeft : 0) |
+-                            (y > w ? kTop : 0) | (-y > w ? kBottom : 0) |
+-                            (z > w ? kFar : 0) | (z + w >= 0.f ? 0 : kNear));
+-        if (!(m.outside & kNear)) {
++        return glm::vec4(row(0), row(1), row(2), row(3));
++    };
++    auto place = [&](uint32_t i) -> const Placed& {
++        Placed& m = cache.placed[i % VertexCache::kPlaced];
++        if ((m.key & ~kOutside) == (drawKey | i)) {
++            return m;
++        }
++        const glm::vec4 clip = toScreen(i);
++        const float x = clip.x, y = clip.y, z = clip.z, w = clip.w;
++        const uint32_t outside = (x > w ? kRight : kIn) | (-x > w ? kLeft : kIn) |
++                                 (y > w ? kTop : kIn) | (-y > w ? kBottom : kIn) |
++                                 (z > w ? kFar : kIn) | (z + w >= 0.f ? kIn : kNear);
++        m.key = drawKey | outside << 16 | i;
++        if (!(outside & kNear)) {
+             const float invW = 1.f / w;
+             m.screen.x = x * invW * halfW + halfW;
+             m.screen.y = halfH - y * invW * halfH;
+@@ -335,18 +340,14 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+         }
+         return m;
+     };
+-    auto shade = [&](MeshVertex& m) {
+-        if (m.lit) {
+-            return;
+-        }
+-        m.lit = true;
+-        const DrawBuffer::SoftVertex& v = vertices[&m - cache.data()];
+-        m.screen.uOverW = float(v.u) * mesh.uvScale * m.screen.invW;
+-        m.screen.vOverW = float(v.v) * mesh.uvScale * m.screen.invW;
+-        m.screen.r = (float(v.r) + light.x) * material.x;
+-        m.screen.g = (float(v.g) + light.y) * material.y;
+-        m.screen.b = (float(v.b) + light.z) * material.z;
+-        m.screen.a = float(v.a) * material.w;
++    auto shade = [&](soft::Vertex& out, uint32_t i) {
++        const DrawBuffer::SoftVertex& v = vertices[i];
++        out.uOverW = float(v.u) * mesh.uvScale * out.invW;
++        out.vOverW = float(v.v) * mesh.uvScale * out.invW;
++        out.r = (float(v.r) + light.x) * material.x;
++        out.g = (float(v.g) + light.y) * material.y;
++        out.b = (float(v.b) + light.z) * material.z;
++        out.a = float(v.a) * material.w;
+         const float vx = v.x, vy = v.y, vz = v.z;
+         float square = 0.f;
+         for (int r = 0; r < 3; ++r) {
+@@ -355,66 +356,155 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+             square += d * d;
+         }
+         const float fog = 1.f - (scene.fogEnd - std::sqrt(square)) * perFog;
+-        m.screen.fog = fog < 0.f ? 0.f : (fog > 1.f ? 1.f : fog);
++        out.fog = fog < 0.f ? 0.f : (fog > 1.f ? 1.f : fog);
++    };
++    auto shaded = [&](const Placed& m) -> const soft::Vertex& {
++        const uint32_t i = m.key & 0xFFFF;
++        Shaded& s = cache.shaded[i % VertexCache::kShaded];
++        if (s.key != (drawKey | i)) {
++            s.key = drawKey | i;
++            static_cast<soft::Point&>(s.vertex) = m.screen;
++            shade(s.vertex, i);
++        }
++        return s.vertex;
+     };
+     // For a triangle that the near plane cuts.
+-    auto clipVertex = [&](MeshVertex& m) {
+-        m.screen.invW = 1.f;  // for u and v that are not divided
+-        m.lit = false;
+-        shade(m);
+-        m.lit = false;
++    auto clipVertex = [&](uint32_t i) {
++        soft::Vertex v{};
++        v.invW = 1.f;  // for u and v that are not divided
++        shade(v, i);
+         ClipVertex c;
+-        c.clip = m.clip;
+-        c.uv = {m.screen.uOverW, m.screen.vOverW};
+-        c.colour = {m.screen.r, m.screen.g, m.screen.b, m.screen.a};
+-        c.fog = m.screen.fog;
+-        if (!(m.outside & kNear)) {
+-            m.screen.invW = 1.f / m.clip.w;
+-        }
++        c.clip = toScreen(i);
++        c.uv = {v.uOverW, v.vOverW};
++        c.colour = {v.r, v.g, v.b, v.a};
++        c.fog = v.fog;
+         return c;
+     };
+     // Behind what the earlier parts of the list drew.
+-    auto behind = [&](const soft::Vertex& a, const soft::Vertex& b,
+-                      const soft::Vertex& c) {
++    auto behind = [&](const soft::Point& a, const soft::Point& b, const soft::Point& c) {
+         return !rasterizer.maybeVisible(
+             int(std::min({a.x, b.x, c.x})), int(std::min({a.y, b.y, c.y})),
+             int(std::max({a.x, b.x, c.x})) + 1, int(std::max({a.y, b.y, c.y})) + 1,
+             std::max({a.invW, b.invW, c.invW}));
+     };
+-    auto draw = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+-        stats.trianglesIn++;
+-        MeshVertex &a = place(i0), &b = place(i1), &c = place(i2);
+-        if (a.outside & b.outside & c.outside) {
++    auto drawPlaced = [&](const Placed& a, const Placed& b, const Placed& c) {
++        if (a.key & b.key & c.key & kOutside) {
+             return;
+         }
+-        if ((a.outside | b.outside | c.outside) & kNear) {
+-            triangle(*worker.out, stats, clipVertex(a), clipVertex(b), clipVertex(c));
++        if ((a.key | b.key | c.key) & kNear << 16) {
++            triangle(*worker.out, stats, clipVertex(a.key & 0xFFFF),
++                     clipVertex(b.key & 0xFFFF), clipVertex(c.key & 0xFFFF));
+             return;
+         }
+         if (worker.out->mayCover(a.screen, b.screen, c.screen) &&
+             (!st.depthTest || !behind(a.screen, b.screen, c.screen))) {
+             stats.trianglesDrawn++;
+-            shade(a), shade(b), shade(c);
+-            worker.out->add(a.screen, b.screen, c.screen);
++            worker.out->add(shaded(a), shaded(b), shaded(c));
++        }
++    };
++    auto draw = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
++        stats.trianglesIn++;
++        auto apart = [](uint32_t i, uint32_t j) { return (i ^ j) % VertexCache::kShaded != 0; };
++        if (apart(i0, i1) && apart(i1, i2) && apart(i0, i2)) {
++            drawPlaced(place(i0), place(i1), place(i2));
++            return;
++        }
++        // Two of them have the same place in the cache.
++        const Placed a = place(i0), b = place(i1), c = place(i2);
++        if (a.key & b.key & c.key & kOutside) {
++            return;
++        }
++        if ((a.key | b.key | c.key) & kNear << 16) {
++            drawPlaced(a, b, c);
++        } else if (worker.out->mayCover(a.screen, b.screen, c.screen)) {
++            stats.trianglesDrawn++;
++            const soft::Vertex va = shaded(a), vb = shaded(b), vc = shaded(c);
++            worker.out->add(va, vb, vc);
++        }
++    };
++    // The planes of the screen, in the mesh's units: a point is outside where
++    // one is below 0.
++    glm::vec4 planes[6];
++    for (int i = 0; i < 4; ++i) {
++        const float px = toClip[i][0], py = toClip[i][1], pz = toClip[i][2], pw = toClip[i][3];
++        planes[0][i] = pw - px, planes[1][i] = pw + px;
++        planes[2][i] = pw - py, planes[3][i] = pw + py;
++        planes[4][i] = pw + pz, planes[5][i] = pw - pz;
++    }
++    auto isOutside = [&](const DrawBuffer::SoftPart& part) {
++        const float x = part.centre[0], y = part.centre[1], z = part.centre[2];
++        const float hx = part.half[0], hy = part.half[1], hz = part.half[2];
++        for (const glm::vec4& n : planes) {
++            if (n.x * x + n.y * y + n.z * z + n.w + std::fabs(n.x) * hx +
++                    std::fabs(n.y) * hy + std::fabs(n.z) * hz < 0.f) {
++                return true;
++            }
++        }
++        return false;
++    };
++    // Behind what the earlier parts of the list drew.
++    auto isHidden = [&](const DrawBuffer::SoftPart& part) {
++        const float x = part.centre[0], y = part.centre[1], z = part.centre[2];
++        const float hx = part.half[0], hy = part.half[1], hz = part.half[2];
++        auto middle = [&](int r) {
++            return toClip[0][r] * x + toClip[1][r] * y + toClip[2][r] * z + toClip[3][r];
++        };
++        auto around = [&](int r) {
++            return std::fabs(toClip[0][r]) * hx + std::fabs(toClip[1][r]) * hy +
++                   std::fabs(toClip[2][r]) * hz;
++        };
++        const float w = middle(3), dw = around(3);
++        const float nearW = w - dw, farW = w + dw;
++        if (nearW < 0.1f) {
++            return false;
+         }
++        const float nearInv = 1.f / nearW, farInv = 1.f / farW;
++        const float cx = middle(0), dx = around(0), cy = middle(1), dy = around(1);
++        auto low = [&](float v) { return v * (v < 0.f ? nearInv : farInv); };
++        auto high = [&](float v) { return v * (v > 0.f ? nearInv : farInv); };
++        auto pixel = [](float v, float most) {
++            return int(v < 0.f ? 0.f : (v > most ? most : v));
++        };
++        const float width = halfW * 2.f, height = halfH * 2.f;
++        return !rasterizer.maybeVisible(
++            pixel(low(cx - dx) * halfW + halfW, width),
++            pixel(halfH - high(cy + dy) * halfH, height),
++            pixel(high(cx + dx) * halfW + halfW + 1.f, width),
++            pixel(halfH - low(cy - dy) * halfH + 1.f, height), nearInv);
+     };
+ 
+     const uint16_t* idx = mesh.indices.data() + p.start;
+     const bool strip = dbuff->getFaceType() == GL_TRIANGLE_STRIP;
+-    if (strip) {
+-        for (size_t i = 0; i + 2 < p.count; ++i) {
+-            uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
+-            if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+-            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+-            if (i & 1) std::swap(i1, i2);
+-            draw(i0, i1, i2);
++    auto drawTriangles = [&](size_t i, size_t end) {
++        if (strip) {
++            for (; i < end; ++i) {
++                uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
++                if (i0 == i1 || i1 == i2 || i0 == i2) continue;
++                if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
++                if (i & 1) std::swap(i1, i2);
++                draw(i0, i1, i2);
++            }
++        } else {
++            for (; i < end; ++i) {
++                const uint32_t i0 = idx[i * 3], i1 = idx[i * 3 + 1], i2 = idx[i * 3 + 2];
++                if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
++                draw(i0, i1, i2);
++            }
+         }
+-    } else {
+-        for (size_t i = 0; i + 2 < p.count; i += 3) {
+-            const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
+-            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+-            draw(i0, i1, i2);
++    };
++    const size_t triangles = strip ? p.count - std::min<size_t>(p.count, 2) : p.count / 3;
++    const DrawBuffer::SoftPart* part = mesh.partsOf(p.start);
++    if (!part) {
++        drawTriangles(0, triangles);
++        return;
++    }
++    for (size_t i = 0; i < triangles; i += DrawBuffer::kPartTriangles, ++part) {
++        stats.parts++;
++        if (isOutside(*part) || (st.depthTest && isHidden(*part))) {
++            stats.partsLeftOut++;
++            continue;
+         }
++        drawTriangles(i, std::min(triangles, i + DrawBuffer::kPartTriangles));
+     }
+ }
+ 
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index 871ccf8f..6ee35963 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -104,6 +104,8 @@ public:
+         uint64_t trianglesIn = 0;    ///< before culling and clipping
+         uint64_t trianglesDrawn = 0; ///< handed to the rasterizer
+         uint64_t hidden = 0;         ///< draws left out: behind others
++        uint64_t parts = 0;          ///< groups of triangles looked at
++        uint64_t partsLeftOut = 0;   ///< outside of the screen, or behind others
+         uint64_t listUs = 0;         ///< building and sorting the list
+     };
+     /// Counts for the last frame (reset by beginFrame).
+@@ -121,22 +123,24 @@ private:
+     bool isDrawn = false;    ///< world was started and is done, before finish()
+ 
+     int windowW = 0, windowH = 0;
+-    /// What one core needs to turn meshes into triangles.
+-    /// A vertex of the mesh that is being drawn. Its place on the screen
+-    /// comes first, the rest only when a triangle with it has a pixel.
+-    struct MeshVertex {
+-        glm::vec4 clip;
+-        soft::Vertex screen;  ///< x, y and invW not with kNear
+-        uint8_t outside;      ///< the planes that it lies outside of
+-        bool lit;
++    /// A vertex of the mesh that is being drawn: its place on the screen. The
++    /// rest of it waits until a triangle with it has a pixel.
++    struct Placed {
++        soft::Point screen;  ///< not with kNear
++        /// Its number in the mesh, from bit 16 on the planes that it lies
++        /// outside of, and from bit 22 on the number of the draw.
++        uint32_t key;
++    };
++    struct Shaded {
++        soft::Vertex vertex;
++        uint32_t key;  ///< as Placed, without the planes
+     };
+-    enum : uint8_t { kRight = 1, kLeft = 2, kTop = 4, kBottom = 8, kFar = 16, kNear = 32 };
++    /// What one core needs to turn meshes into triangles.
++    enum : uint32_t { kIn = 0, kRight = 1, kLeft = 2, kTop = 4, kBottom = 8, kFar = 16, kNear = 32 };
+     struct Worker {
+         soft::Batch* out = nullptr;
+         Stats stats;
+-        std::vector<MeshVertex> cache;
+-        std::vector<uint32_t> cacheStamp;
+-        uint32_t stamp = 0;
++        uint32_t drawNumber = 0;  ///< 1 to 1023, for Placed::key
+     };
+ 
+     struct ClipVertex {
+@@ -146,6 +150,15 @@ private:
+         float fog;
+     };
+ 
++    /// The last vertices, by the low bits of their number. Triangles that share
++    /// one mostly follow each other.
++    struct VertexCache {
++        static constexpr uint32_t kPlaced = 512, kShaded = 128;
++        Placed placed[kPlaced];
++        Shaded shaded[kShaded];
++    };
++    static VertexCache vertexCache[2];
++
+     void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,
+               const Renderer::DrawParameters& p) const;
+     void drawParts();
+-- 
+2.56.1
+

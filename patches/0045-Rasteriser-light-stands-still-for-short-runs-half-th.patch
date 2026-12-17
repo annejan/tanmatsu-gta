@@ -1,7 +1,7 @@
 From 37b2fc78771b889bec58ff9369da056bc8c3986d Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 05:17:49 +0100
-Subject: [PATCH 45/48] Rasteriser: light stands still for short runs, half the
+Subject: [PATCH 45/49] Rasteriser: light stands still for short runs, half the
  loads and stores
 
 One pixel took 78 instructions on the badge, 35 of them loads and stores of values that had no register, because light and fog were stepped for each pixel and the row was a function of its own. Now 41. Untextured fills, set-up, hidden tests and blended triangles without depth write are shorter too: a frame's pixels take 19.1, 13.8 and 18.3 million instructions instead of 25.4, 20.3 and 26.8. Pictures: 43 dB at worst, 52 median. tools/rvsim counts this on the PC with the badge's own compiler.
