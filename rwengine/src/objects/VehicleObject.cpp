@@ -282,6 +282,7 @@ void VehicleObject::setupModel() {
 
 void VehicleObject::setPosition(const glm::vec3& pos) {
     GameObject::setPosition(pos);
+    lastGroundKnown = false;
     getClump()->getFrame()->setTranslation(pos);
     if (collision->getBulletBody()) {
         auto bodyOrigin = btVector3(position.x, position.y, position.z);
@@ -356,6 +357,44 @@ bool VehicleObject::mustStayAwake() const {
     return false;
 }
 
+bool VehicleObject::holdWithoutGround() {
+    auto body = collision->getBulletBody();
+    if (held) {
+        if (++heldTicks % 8 || !engine->hasGroundBelow(getPosition())) {
+            return true;
+        }
+        held = false;
+        body->forceActivationState(ACTIVE_TAG);
+        body->setDeactivationTime(0.f);
+        return false;
+    }
+    if (!body->isActive() || inWater ||
+        getVehicle()->vehicletype_ == VehicleModelInfo::BOAT) {
+        return false;
+    }
+    bool onWheels = false;
+    for (int w = 0; w < physVehicle->getNumWheels(); ++w) {
+        onWheels |= physVehicle->getWheelInfo(w).m_raycastInfo.m_isInContact;
+    }
+    if (onWheels || !lastGroundKnown) {
+        lastGround = body->getWorldTransform();
+        lastGroundKnown = true;
+    }
+    if (onWheels || body->getLinearVelocity().z() > -3.f ||
+        engine->hasGroundBelow(getPosition())) {
+        return false;
+    }
+    held = true;
+    const auto& o = lastGround.getOrigin();
+    const auto r = lastGround.getRotation();
+    setPosition({o.x(), o.y(), o.z()});
+    setRotation(glm::quat(r.w(), r.x(), r.y(), r.z()));
+    body->setLinearVelocity(btVector3(0.f, 0.f, 0.f));
+    body->setAngularVelocity(btVector3(0.f, 0.f, 0.f));
+    body->forceActivationState(DISABLE_SIMULATION);
+    return true;
+}
+
 void VehicleObject::tickPhysics(float dt) {
     RW_UNUSED(dt);
 
@@ -365,6 +404,9 @@ void VehicleObject::tickPhysics(float dt) {
         // A vehicle that nobody drives may fall asleep: Bullet does that when it has
         // stood still for two seconds, and wakes it when something hits it.
         auto body = collision->getBulletBody();
+        if (holdWithoutGround()) {
+            return;
+        }
         if (mustStayAwake()) {
             if (body->getActivationState() != DISABLE_DEACTIVATION) {
                 body->activate(true);

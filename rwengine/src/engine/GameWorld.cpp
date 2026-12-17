@@ -686,6 +686,22 @@ glm::vec3 GameWorld::getGroundAtPosition(const glm::vec3& pos) const {
     return pos;
 }
 
+bool GameWorld::hasGroundBelow(const glm::vec3& pos) const {
+    struct MapOnly final : btDynamicsWorld::ClosestRayResultCallback {
+        using ClosestRayResultCallback::ClosestRayResultCallback;
+        bool needsCollision(btBroadphaseProxy* proxy) const override {
+            auto object = static_cast<btCollisionObject*>(proxy->m_clientObject);
+            return object->isStaticObject() &&
+                   ClosestRayResultCallback::needsCollision(proxy);
+        }
+    };
+    const btVector3 from(pos.x, pos.y, pos.z + 2.f);
+    const btVector3 to(pos.x, pos.y, -100.f);
+    MapOnly rr(from, to);
+    dynamicsWorld->rayTest(from, to, rr);
+    return rr.hasHit();
+}
+
 float GameWorld::getGameTime() const {
     return state->gameTime;
 }
@@ -984,6 +1000,9 @@ VehicleObject* GameWorld::tryToSpawnVehicle(VehicleGenerator& gen) {
     auto position = gen.position;
     if (position.z < -90.f) {
         position = getGroundAtPosition(position);
+    }
+    if (!hasGroundBelow(position)) {
+        return nullptr;  // later, when the map there is loaded
     }
 
     // Ensure there's no existing vehicles near our spawn point

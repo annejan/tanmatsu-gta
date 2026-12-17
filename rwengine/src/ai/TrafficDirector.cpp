@@ -168,6 +168,9 @@ std::vector<GameObject*> TrafficDirector::populateNearby(
                 break;
             }
             counter--;
+            if (!world->hasGroundBelow(spawn->position)) {
+                continue;
+            }
 
             // Spawn a pedestrian from the available pool
             const auto pedId =
@@ -212,6 +215,13 @@ std::vector<GameObject*> TrafficDirector::populateNearby(
             const glm::mat4 rotate =
                 glm::rotate(glm::radians(90.f), glm::vec3(1, 0, 0));
             rotMat = rotate * rotMat;
+
+            // Some nodes connect to one on the other side of the map.
+            const glm::vec3 middle = next->position + diff;
+            if (glm::distance2(camera2D, glm::vec2(middle)) > radius * radius ||
+                !world->hasGroundBelow(middle)) {
+                continue;
+            }
 
             const glm::quat orientation = glm::conjugate(glm::toQuat(rotMat));
 

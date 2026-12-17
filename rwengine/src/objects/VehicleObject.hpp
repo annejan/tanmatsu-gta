@@ -11,6 +11,7 @@
 #pragma warning(disable : 4305)
 #endif
 #include <LinearMath/btScalar.h>
+#include <LinearMath/btTransform.h>
 #ifdef _MSC_VER
 #pragma warning(default : 4305)
 #endif
@@ -154,6 +155,10 @@ public:
     /// False when nobody drives the vehicle, so that it may fall asleep.
     bool mustStayAwake() const;
 
+    /// Keeps the vehicle in place while the map below it is not loaded, so
+    /// that it does not fall out of the world. True while it does.
+    bool holdWithoutGround();
+
     bool isFlipped() const;
 
     bool isUpright() const;
@@ -249,6 +254,10 @@ public:
     std::tuple<glm::vec3, glm::vec3> obstacleCheckVolume() const;
 
 private:
+    bool held = false;             ///< by holdWithoutGround()
+    unsigned heldTicks = 0;
+    bool lastGroundKnown = false;
+    btTransform lastGround;        ///< where a wheel last touched something
     void setupModel();
     void registerPart(ModelFrame* mf);
     void createObjectHinge(Part* part);

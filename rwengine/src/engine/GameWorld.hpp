@@ -227,6 +227,10 @@ public:
 
     glm::vec3 getGroundAtPosition(const glm::vec3& pos) const;
 
+    /// True when part of the map is loaded below (or just above) pos. With a
+    /// Streamer there is none far from the player.
+    bool hasGroundBelow(const glm::vec3& pos) const;
+
     float getGameTime() const;
 
     /**

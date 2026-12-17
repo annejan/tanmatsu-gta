@@ -485,6 +485,12 @@ int RWGame::run() {
         auto frameTime =
             chrono::duration<float>(currentFrame - lastFrame).count();
         lastFrame = currentFrame;
+#ifndef RW_TANMATSU
+        // RW_FRAMETIME=seconds: every frame lasts this long for the world,
+        // to run the game like a slow machine does, but at full speed.
+        static const char* fixedTime = std::getenv("RW_FRAMETIME");
+        if (fixedTime) frameTime = std::strtof(fixedTime, nullptr);
+#endif
 
         if (!world->isPaused()) {
             // Clamp frameTime, so we won't freeze completely. Before the sum:
