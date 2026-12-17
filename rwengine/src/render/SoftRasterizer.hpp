@@ -100,7 +100,7 @@ private:
         bool textured;
         bool powerOfTwo;
         uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
-        /// Texture, colour and fog, opaque or blended by alpha, depth on.
+        /// Texture, colour and fog, opaque or blended by alpha, depth tested.
         bool plain;
     };
 
@@ -203,6 +203,7 @@ private:
             struct { int32_t i0[kAttributes], didx[kAttributes], didy[kAttributes]; };
         };
         int pixelX, pixelY;
+        int lightRun;  ///< pixels for which light and fog may stand still
         Planes planes;
         bool bright;  ///< the light is above 255 somewhere
     };
@@ -214,6 +215,7 @@ private:
     bool bandHidden(const Waiting& t, int band, int b0, int b1) const;
     bool bandHidden(const Triangle& t, int band, int b0, int b1) const;
     bool blockHidden(Block& block, int b, int band, float nearest) const;
+    bool rescanHides(Block& block, int b, int band, float nearest) const;
     /// The first row with a pixel that passes the depth test, or yEnd.
     int firstVisibleRow(const Triangle& t, int yStart, int yEnd) const;
     void setUp(Triangle& t, const WaitingState& state) const;
