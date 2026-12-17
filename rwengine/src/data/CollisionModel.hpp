@@ -71,6 +71,9 @@ struct CollisionModel {
     /// about 3 MB, and only the ones near the player are in use.
     /// Never null; empty if the file can't be read.
     std::shared_ptr<Shapes> acquireShapes();
+    /// Read them in the background; true when acquireShapes() has not to wait
+    /// for the file any more.
+    bool readShapesAhead() const;
 
 private:
     std::weak_ptr<Shapes> shapes;

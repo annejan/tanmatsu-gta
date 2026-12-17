@@ -19,6 +19,8 @@ add_library(rwcore
     platform/FileHandle.hpp
     platform/FileIndex.hpp
     platform/FileIndex.cpp
+    platform/ReadAhead.hpp
+    platform/ReadAhead.cpp
 
     data/Clump.hpp
     data/Clump.cpp

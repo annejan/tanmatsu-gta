@@ -9,7 +9,10 @@
 
 #include <glm/glm.hpp>
 
+#include <rw/StreamTimes.hpp>
 #include <rw/debug.hpp>
+
+#include <platform/ReadAhead.hpp>
 
 #include "data/CollisionModel.hpp"
 
@@ -127,31 +130,25 @@ std::shared_ptr<CollisionModel::Shapes> CollisionModel::acquireShapes() {
         return loaded;
     }
 
-    // Models near each other come from the same few files: keep the last one
-    // open. Only the game thread creates physics bodies.
-    static std::shared_ptr<const std::string> openName;
-    static std::ifstream openFile;
-    if (openName != file || !openFile) {
-        openFile.close();
-        openFile.clear();
-        openFile.open(file->c_str(), std::ios_base::binary);
-        openName = file;
-    }
-
-    std::vector<char> buffer(shapesSize);
-    openFile.seekg(shapesOffset);
-    openFile.read(buffer.data(), buffer.size());
+    StreamTimes::Scope time(StreamTimes::Read);
+    const auto part = ReadAhead::get().take(*file, shapesOffset, shapesSize);
     try {
-        if (!openFile) {
+        if (!part) {
             throw std::runtime_error("can't read " + *file);
         }
-        Reader in(buffer.data(), buffer.size());
+        StreamTimes::Scope parse(StreamTimes::Body);
+        Reader in(part.begin, shapesSize);
         readShapes(in, *loaded);
     } catch (const std::runtime_error& e) {
         RW_ERROR("Collision of " << name << ": " << e.what());
         *loaded = Shapes{};
     }
     return loaded;
+}
+
+bool CollisionModel::readShapesAhead() const {
+    return !file || !shapes.expired() ||
+           ReadAhead::get().ready(*file, shapesOffset, shapesSize);
 }
 
 bool LoaderCOL::load(const std::string& path) {

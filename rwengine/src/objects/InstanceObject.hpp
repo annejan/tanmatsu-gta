@@ -24,6 +24,8 @@ class InstanceObject final : public GameObject {
     bool active_ = false;  // in GameWorld::activeInstances
     bool ticked_ = false;  // in GameWorld::tickedInstances
     int changeAtomic = -1;
+    int streamIndex_ = -1;  // in the Streamer's table
+    friend class Streamer;
 
     /**
      * The Atomic instance for this object

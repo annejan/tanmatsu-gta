@@ -59,6 +59,13 @@ public:
      */
     FileContentsInfo openFile(const std::string &filePath);
 
+    /**
+     * Reads a file of an archive in the background; openFile() then has it at
+     * once. Returns true when it is there, or when there is nothing to wait
+     * for (no such file, or not one of an archive).
+     */
+    bool readAhead(const std::string &filePath) const;
+
 private:
     /**
      * @brief Type of the indexed data.

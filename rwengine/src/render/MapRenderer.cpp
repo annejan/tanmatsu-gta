@@ -327,13 +327,20 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
         view, glm::vec3(glm::vec2(-1.f, 1.f) * mi.worldCenter, 0.f));
     const glm::mat4 inverse = glm::inverse(view);
 
+    // Only the tiles that are on the screen are looked up: four at most for
+    // the radar.
     soft::Texture tiles[MAP_BLOCK_SIZE];
-    for (int m = 0; m < MAP_BLOCK_SIZE; ++m) {
-        std::string name = std::string("radar") + (m < 10 ? "0" : "") +
-                           std::to_string(m);
-        SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name),
-                                    tiles[m]);
-    }
+    bool isKnown[MAP_BLOCK_SIZE]{};
+    auto tileAt = [&](int index) -> const soft::Texture& {
+        if (!isKnown[index]) {
+            isKnown[index] = true;
+            const std::string name = std::string("radar") + (index < 10 ? "0" : "") +
+                                     std::to_string(index);
+            SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name),
+                                        tiles[index]);
+        }
+        return tiles[index];
+    };
 
     // The pixels to cover: the circle, or the whole screen for the map.
     int x0 = 0, y0 = 0, x1 = rw, y1 = rh;
@@ -344,27 +351,34 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
         y0 = std::max(0, int(std::floor((mi.screenPosition.y - radius) * sy)));
         y1 = std::min(rh, int(std::ceil((mi.screenPosition.y + radius) * sy)));
     }
+    // The map is flat, so a step to the next pixel is the same step over it
+    // everywhere. In tiles, from the corner of the map.
+    const float stepX = inverse[0].x / (tileSize * sx), stepY = inverse[0].y / (tileSize * sx);
     for (int y = y0; y < y1; ++y) {
         const float wy = (float(y) + .5f) / sy;
+        int from = x0, to = x1;
+        if (mi.clipToSize) {
+            const float dy = wy - mi.screenPosition.y;
+            const float half2 = radius * radius - dy * dy;
+            if (half2 < 0.f) continue;
+            const float half = std::sqrt(half2);
+            from = std::max(x0, int(std::ceil((mi.screenPosition.x - half) * sx - .5f)));
+            to = std::min(x1, int(std::floor((mi.screenPosition.x + half) * sx - .5f)) + 1);
+        }
+        const glm::vec4 start = inverse * glm::vec4(.5f / sx, wy, 0.f, 1.f);
+        const float startX = start.x / tileSize + 4.f, startY = start.y / tileSize + 4.f;
         uint16_t* row = fb + size_t(y) * size_t(rw);
-        for (int x = x0; x < x1; ++x) {
-            const float wx = (float(x) + .5f) / sx;
-            if (mi.clipToSize) {
-                const float dx = wx - mi.screenPosition.x;
-                const float dy = wy - mi.screenPosition.y;
-                if (dx * dx + dy * dy > radius * radius) continue;
-            }
-            const glm::vec4 m = inverse * glm::vec4(wx, wy, 0.f, 1.f);
-            const float fx = m.x / tileSize + 4.f, fy = m.y / tileSize + 4.f;
-            const int tx = int(std::floor(fx)), ty = int(std::floor(fy));
-            if (tx < 0 || tx > 7 || ty < 0 || ty > 7) continue;
+        for (int x = from; x < to; ++x) {
+            const float fx = startX + float(x) * stepX, fy = startY + float(x) * stepY;
+            if (!(fx >= 0.f && fx < 8.f && fy >= 0.f && fy < 8.f)) continue;
+            const int tx = int(fx), ty = int(fy);
             const int index = tx + ty * 8;
             if (index >= MAP_BLOCK_SIZE) continue;
-            const soft::Texture& t = tiles[index];
+            const soft::Texture& t = isKnown[index] ? tiles[index] : tileAt(index);
             if (!t.width) continue;
-            // GL samples at TexCoord * 0.99.
-            const int u = std::min(t.width - 1, int((fx - float(tx)) * 0.99f * float(t.width)));
-            const int v = std::min(t.height - 1, int((fy - float(ty)) * 0.99f * float(t.height)));
+            // GL samples at TexCoord * 0.99, so never past the last texel.
+            const int u = int((fx - float(tx)) * 0.99f * float(t.width));
+            const int v = int((fy - float(ty)) * 0.99f * float(t.height));
             const uint32_t c = t.at(size_t(v) * size_t(t.width) + size_t(u));
             const int a = int(c >> 24);
             if (a == 0) continue;
@@ -389,16 +403,25 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
             const int dx1 = std::min(rw, int(std::ceil((mi.screenPosition.x + half) * sx)));
             const int dy0 = std::max(0, int(std::floor((mi.screenPosition.y - half) * sy)));
             const int dy1 = std::min(rh, int(std::ceil((mi.screenPosition.y + half) * sy)));
+            // The column of the disc for each pixel, the same in all rows.
+            std::vector<int> columns(size_t(std::max(0, dx1 - dx0)), -1);
+            for (int x = dx0; x < dx1; ++x) {
+                const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
+                if (fx >= 0.f && fx < 1.f) {
+                    columns[size_t(x - dx0)] = int(fx * 0.99f * float(disc.width));
+                }
+            }
             for (int y = dy0; y < dy1; ++y) {
                 const float fy = ((float(y) + .5f) / sy - mi.screenPosition.y) / (2.f * half) + .5f;
                 if (fy < 0.f || fy >= 1.f) continue;
                 const int v = std::min(disc.height - 1, int(fy * 0.99f * float(disc.height)));
                 uint16_t* row = fb + size_t(y) * size_t(rw);
+                const size_t line = size_t(v) * size_t(disc.width);
                 for (int x = dx0; x < dx1; ++x) {
-                    const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
-                    if (fx < 0.f || fx >= 1.f) continue;
-                    const int u = std::min(disc.width - 1, int(fx * 0.99f * float(disc.width)));
-                    const uint32_t c = disc.at(size_t(v) * size_t(disc.width) + size_t(u));
+                    const int u = columns[size_t(x - dx0)];
+                    if (u < 0) continue;
+                    const uint32_t c = disc.at(line + size_t(u)) & 0xFFFFFF;
+                    if (c == 0xFFFFFF) continue;
                     const uint16_t d = row[x];
                     const int r = ((d >> 11) << 3) * int(c & 0xFF) / 255;
                     const int g = (((d >> 5) & 63) << 2) * int((c >> 8) & 0xFF) / 255;

@@ -94,6 +94,16 @@ struct FrameSplit {
                       ms[Render] / n, ms[Wait] / n, listMs / n, pixelMs / n, ms[Present] / n,
                       triangles);
         log.info("Frame", line);
+        auto& s = StreamTimes::get();
+        std::snprintf(line, sizeof(line),
+                      "in all: scan %.0f free %.0f read %.0f texture %.0f model %.0f "
+                      "body %.0f wait %.0f ms, worst %.0f; %d reads of %zu KB, %d instances",
+                      s.ms[StreamTimes::Scan], s.ms[StreamTimes::Free], s.ms[StreamTimes::Read],
+                      s.ms[StreamTimes::Texture], s.ms[StreamTimes::Model],
+                      s.ms[StreamTimes::Body], s.ms[StreamTimes::Wait], s.worst, s.loads,
+                      s.bytes >> 10, s.bodies);
+        log.info("Stream", line);
+        s.clear();
         *this = FrameSplit{};
     }
 };

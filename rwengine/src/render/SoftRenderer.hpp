@@ -115,6 +115,7 @@ private:
     /// Before something that a world may use goes away.
     void release();
     World world, next;
+    uint32_t number = 0, nextNumber = 0;  ///< of SoftInUse::lastQueued()
     bool hasNext = false;    ///< next is to be drawn
     bool isStarted = false;  ///< the second core draws world
     bool isDrawn = false;    ///< world was started and is done, before finish()

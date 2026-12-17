@@ -29,6 +29,7 @@ SoftRenderer* inUse = nullptr;
 
 void SoftRenderer::queue(World&& newWorld) {
     next = std::move(newWorld);
+    nextNumber = ++SoftInUse::lastQueued();
     hasNext = true;
     inUse = this;
     SoftInUse::finish() = [] { inUse->release(); };
@@ -40,10 +41,12 @@ void SoftRenderer::start() {
         return;
     }
     std::swap(world, next);
+    number = nextNumber;
     hasNext = false;
     if (!soft::Crew::hasSecond()) {
         drawWorld();
         isDrawn = true;
+        SoftInUse::lastDone() = number;
         return;
     }
     isStarted = true;
@@ -55,12 +58,14 @@ void SoftRenderer::join() {
         soft::Crew::join();
         isStarted = false;
         isDrawn = true;
+        SoftInUse::lastDone() = number;
     }
 }
 
 void SoftRenderer::release() {
     join();
     hasNext = false;
+    SoftInUse::lastDone() = SoftInUse::lastQueued();
     SoftInUse::busy().store(false, std::memory_order_release);
 }
 
@@ -73,6 +78,7 @@ void SoftRenderer::finish() {
         std::swap(world, next);
         hasNext = false;
         drawWorld();
+        SoftInUse::lastDone() = nextNumber;
     }
     isDrawn = false;
     static const bool print = std::getenv("RW_SOFTSTATS") != nullptr;

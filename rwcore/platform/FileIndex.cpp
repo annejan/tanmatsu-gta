@@ -6,6 +6,8 @@
 
 #include "platform/DirectoryList.hpp"
 #include "platform/FileHandle.hpp"
+#include "platform/ReadAhead.hpp"
+#include "rw/StreamTimes.hpp"
 #include "rw/debug.hpp"
 
 std::string FileIndex::normalizeFilePath(const std::string &filePath) {
@@ -98,6 +100,7 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
 
     const auto &indexedData = indexedDataPos->second;
 
+    StreamTimes::Scope time(StreamTimes::Read);
     std::unique_ptr<char[]> data = nullptr;
     size_t length = 0;
 
@@ -110,7 +113,10 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
         auto& loader = loaderPos->second;
         const auto& file = loader.getAssetInfoByIndex(indexedData.assetIndex);
         length = file.size * 2048;
-        data = loader.loadToMemory(file);
+        data = ReadAhead::get().take(indexedData.path, size_t(file.offset) * 2048, length).memory;
+        if (!data) {
+            data = loader.loadToMemory(file);
+        }
     } else {
         std::ifstream dfile(indexedData.path, std::ios::binary);
         if (!dfile.is_open()) {
@@ -124,5 +130,21 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
         dfile.read(data.get(), length);
     }
 
+    ++StreamTimes::get().loads;
+    StreamTimes::get().bytes += length;
     return {std::move(data), length};
+}
+
+bool FileIndex::readAhead(const std::string &filePath) const {
+    const auto pos = indexedData_.find(normalizeFilePath(filePath));
+    if (pos == indexedData_.end() || pos->second.type != IndexedDataType::ARCHIVE) {
+        return true;
+    }
+    const auto loader = loaders_.find(pos->second.path);
+    if (loader == loaders_.end()) {
+        return true;
+    }
+    const auto &file = loader->second.getAssetInfoByIndex(pos->second.assetIndex);
+    return ReadAhead::get().ready(pos->second.path, size_t(file.offset) * 2048,
+                                  size_t(file.size) * 2048);
 }

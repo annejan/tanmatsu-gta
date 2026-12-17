@@ -1,5 +1,7 @@
 #include "engine/GameData.hpp"
 
+#include <rw/StreamTimes.hpp>
+
 
 #include <algorithm>
 #include <cctype>
@@ -416,6 +418,7 @@ TextureArchive GameData::loadTextureArchive(const std::string& name) {
 
     TextureArchive textures;
 
+    StreamTimes::Scope time(StreamTimes::Texture);
     TextureLoader l;
     if (!l.loadFromMemory(file, textures)) {
         logger->error("Data", "Error loading txd: " + name);
@@ -544,6 +547,7 @@ bool GameData::loadModel(ModelID model) {
                                   std::to_string(model) + " [" + name + "]");
         return false;
     }
+    StreamTimes::Scope time(StreamTimes::Model);
     auto m = dffLoader.loadFromMemory(file);
     if (!m) {
         logger->error("Data",

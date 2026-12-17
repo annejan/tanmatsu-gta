@@ -3,14 +3,22 @@
 
 #include <cstddef>
 #include <string>
+#include <utility>
 #include <unordered_map>
 #include <vector>
 
 #include <glm/geometric.hpp>
 #include <glm/vec3.hpp>
+#include <glm/vec4.hpp>
+
+#include <cstdint>
+
+#include <gl/TextureData.hpp>
+#include <rw/forward.hpp>
 
 class GameWorld;
 class InstanceObject;
+class BaseModelInfo;
 class SimpleModelInfo;
 
 /**
@@ -41,6 +49,12 @@ public:
 
     /// Unregister an instance that is being destroyed.
     void remove(InstanceObject* instance);
+
+    /// A registered instance is somewhere else now.
+    void moved(int index, const glm::vec3& position) {
+        auto& p = places[static_cast<std::size_t>(index)];
+        p = glm::vec4(position, p.w);
+    }
 
     /**
      * @brief Bring instances in range in and release those out of range.
@@ -75,13 +89,25 @@ public:
     float physicsRadius = 60.f;
     /// Models made resident per update, nearest first; 0 means no limit.
     std::size_t loadBudget = 0;
+    /// Read files in the background before they are needed, and let what is
+    /// not near wait for them (RW_STREAMAHEAD=0: load all in range at once).
+    bool ahead = true;
+    /// With ahead: no more new instances in an update after this many ms,
+    /// except near ones.
+    float timeBudget = 8.f;
 
 private:
     struct Entry {
         InstanceObject* instance;
         SimpleModelInfo* model;
-        float radius;  ///< stream in within this distance
         bool resident = false;
+    };
+
+    /// What went out of range while the second core may still draw it.
+    struct Discarded {
+        uint32_t lastPicture;  ///< the last one that may show it
+        ClumpPtr model;
+        TextureArchive textures;
     };
 
     struct ModelState {
@@ -97,10 +123,31 @@ private:
     void acquireModel(SimpleModelInfo* model);
     void releaseModel(SimpleModelInfo* model);
     void releaseSlotIfUnused(const std::string& slot);
+    void destroyDiscarded();
+    void scan(const glm::vec3& focus);
+    /// Make all that is wanted resident, or the most urgent and those that
+    /// are ready.
+    void loadAll();
+    void loadSome(const glm::vec3& focus, bool isNew);
+    /// All files for it are in memory; asks for those that are not.
+    bool filesReady(const Entry& e) const;
 
     GameWorld* world;
     std::vector<Entry> entries;
-    std::unordered_map<InstanceObject*, std::size_t> index;
+    /// Where each entry is, and within which distance it streams in, below
+    /// zero while it is resident. Apart from the entries: a scan goes through
+    /// all of them, and the memory of the instances is slow to reach.
+    std::vector<glm::vec4> places;
+    std::vector<Discarded> discarded;
+    /// In range and not resident at the last scan, nearest first (distance as
+    /// a part of the radius, entry).
+    std::vector<std::pair<float, std::size_t>> wanted;
+    /// A little farther: they come in range soon.
+    std::vector<std::pair<float, std::size_t>> soon;
+    unsigned updates = 0;
+    bool needsScan = false;  ///< entries changed: wanted is out of date
+    /// All models that take their textures from a slot.
+    std::unordered_map<std::string, std::vector<BaseModelInfo*>> slotUsers;
     std::unordered_map<SimpleModelInfo*, ModelState> models;
     std::unordered_map<std::string, int> slotModels;  ///< loaded models per slot
     std::unordered_map<std::string, bool> slotOwned;

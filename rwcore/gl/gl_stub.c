@@ -4,6 +4,7 @@
 #include "gl_core_3_3.h"
 
 static GLuint rw_gl_stub_names = 0;
+static GLuint rw_gl_stub_textures = 0;
 static GLint rw_gl_stub_viewport[4] = {0, 0, 0, 0};
 static void* rw_gl_stub_scratch(size_t n) {
     static void* p = NULL;
@@ -649,7 +650,7 @@ static void CODEGEN_FUNCPTR stub_glDrawArrays(GLenum mode, GLint first, GLsizei 
 void (CODEGEN_FUNCPTR *_ptrc_glDrawArrays)(GLenum mode, GLint first, GLsizei count) = stub_glDrawArrays;
 static void CODEGEN_FUNCPTR stub_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void * indices) { (void)mode; (void)count; (void)type; (void)indices; }
 void (CODEGEN_FUNCPTR *_ptrc_glDrawElements)(GLenum mode, GLsizei count, GLenum type, const void * indices) = stub_glDrawElements;
-static void CODEGEN_FUNCPTR stub_glGenTextures(GLsizei n, GLuint * textures) { GLsizei i; for (i = 0; i < n; ++i) textures[i] = ++rw_gl_stub_names; }
+static void CODEGEN_FUNCPTR stub_glGenTextures(GLsizei n, GLuint * textures) { GLsizei i; for (i = 0; i < n; ++i) textures[i] = ++rw_gl_stub_textures; }
 void (CODEGEN_FUNCPTR *_ptrc_glGenTextures)(GLsizei n, GLuint * textures) = stub_glGenTextures;
 static GLboolean CODEGEN_FUNCPTR stub_glIsTexture(GLuint texture) { (void)texture; return 0; }
 GLboolean (CODEGEN_FUNCPTR *_ptrc_glIsTexture)(GLuint texture) = stub_glIsTexture;

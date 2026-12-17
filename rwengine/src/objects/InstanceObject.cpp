@@ -236,6 +236,9 @@ void InstanceObject::setPosition(const glm::vec3& pos) {
         atomic_->getFrame()->setTranslation(pos);
     }
     GameObject::setPosition(pos);
+    if (streamIndex_ >= 0) {
+        engine->streamer->moved(streamIndex_, pos);
+    }
 }
 
 void InstanceObject::setRotation(const glm::quat& r) {

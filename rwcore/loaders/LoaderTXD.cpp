@@ -49,23 +49,18 @@ static bool halveCpuTexels() {
     return half;
 }
 
-template <typename T>
-static void halve(std::vector<T>& texels, int& w, int& h) {
+/// 2 when only every other texel of each row and column is kept, else 1. Makes
+/// w and h the size of what is kept.
+static int texelStep(int& w, int& h) {
     if (!halveCpuTexels() || w < 64 || h < 64) {
-        return;
+        return 1;
     }
-    const int hw = w / 2, hh = h / 2;
-    for (int y = 0; y < hh; ++y) {
-        for (int x = 0; x < hw; ++x) {
-            texels[size_t(y) * hw + x] = texels[size_t(y) * 2 * w + x * 2];
-        }
-    }
-    w = hw;
-    h = hh;
-    texels.resize(size_t(w) * h);
-    texels.shrink_to_fit();
+    w /= 2;
+    h /= 2;
+    return 2;
 }
 
+#ifndef RW_NO_GL
 static
 void processPalette(uint32_t* fullColor, RW::BinaryStreamSection& rootSection) {
     uint8_t* dataBase = reinterpret_cast<uint8_t*>(
@@ -80,6 +75,7 @@ void processPalette(uint32_t* fullColor, RW::BinaryStreamSection& rootSection) {
         *(fullColor++) = palette[coldata[j]];
     }
 }
+#endif
 
 static std::unique_ptr<TextureData> createTexture(
     RW::BSTextureNative& texNative, RW::BinaryStreamSection& rootSection) {
@@ -113,15 +109,17 @@ static std::unique_ptr<TextureData> createTexture(
     cpu.height = texNative.height;
 
     if (isPal8) {
+        glGenTextures(1, &textureName);
+#ifndef RW_NO_GL
         std::vector<uint32_t> fullColor(texNative.width * texNative.height);
 
         processPalette(fullColor.data(), rootSection);
 
-        glGenTextures(1, &textureName);
         glBindTexture(GL_TEXTURE_2D, textureName);
         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texNative.width,
                      texNative.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
                      fullColor.data());
+#endif
 
         // The software renderer keeps the indices and the palette.
         const uint8_t* dataBase = reinterpret_cast<const uint8_t*>(
@@ -129,13 +127,21 @@ static std::unique_ptr<TextureData> createTexture(
             sizeof(RW::BSTextureNative) - 4);
         const uint32_t* palette = reinterpret_cast<const uint32_t*>(dataBase);
         const uint8_t* indices = dataBase + paletteSize + sizeof(uint32_t);
-        cpu.indices.assign(indices, indices + size_t(cpu.width) * cpu.height);
+        const int step = texelStep(cpu.width, cpu.height);
+        cpu.indices.resize(size_t(cpu.width) * cpu.height);
         // Most textures use 16 colours or fewer: keep only the entries up
         // to the highest index used.
-        const uint8_t top = cpu.indices.empty()
-            ? 0 : *std::max_element(cpu.indices.begin(), cpu.indices.end());
+        uint8_t top = 0;
+        uint8_t* out = cpu.indices.data();
+        for (int y = 0; y < cpu.height; ++y) {
+            const uint8_t* row = indices + size_t(y) * step * texNative.width;
+            for (int x = 0; x < cpu.width; ++x) {
+                const uint8_t index = row[x * step];
+                top = std::max(top, index);
+                *out++ = index;
+            }
+        }
         cpu.palette.assign(palette, palette + top + 1);
-        halve(cpu.indices, cpu.width, cpu.height);
     } else if (isFulc) {
         auto coldata = rootSection.raw() + sizeof(RW::BSTextureNative);
         coldata += sizeof(uint32_t);
@@ -166,27 +172,30 @@ static std::unique_ptr<TextureData> createTexture(
                      texNative.height, 0, format, type, coldata);
 
         // The same texels as GL gets, as R G B A bytes.
-        const size_t n = size_t(texNative.width) * texNative.height;
-        std::vector<uint32_t>& cpuPixels = cpu.pixels;
-        cpuPixels.resize(n);
+        const int step = texelStep(cpu.width, cpu.height);
+        cpu.pixels.resize(size_t(cpu.width) * cpu.height);
+        uint32_t* out = cpu.pixels.data();
         const auto* src = reinterpret_cast<const uint8_t*>(coldata);
-        if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
-            for (size_t i = 0; i < n; ++i) {
-                const uint16_t p = uint16_t(src[i * 2] | (src[i * 2 + 1] << 8));
-                const uint32_t r = (p & 0x1F) * 255 / 31;
-                const uint32_t g = ((p >> 5) & 0x1F) * 255 / 31;
-                const uint32_t b = ((p >> 10) & 0x1F) * 255 / 31;
-                const uint32_t a = (p & 0x8000) ? 255 : 0;
-                cpuPixels[i] = r | (g << 8) | (b << 16) | (a << 24);
-            }
-        } else {  // BGRA bytes
-            for (size_t i = 0; i < n; ++i) {
-                const uint8_t* p = src + i * 4;
-                cpuPixels[i] = uint32_t(p[2]) | (uint32_t(p[1]) << 8) |
-                               (uint32_t(p[0]) << 16) | (uint32_t(p[3]) << 24);
+        for (int y = 0; y < cpu.height; ++y) {
+            const size_t row = size_t(y) * step * texNative.width;
+            if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
+                for (int x = 0; x < cpu.width; ++x) {
+                    const uint8_t* q = src + (row + size_t(x) * step) * 2;
+                    const uint16_t p = uint16_t(q[0] | (q[1] << 8));
+                    const uint32_t r = (p & 0x1F) * 255 / 31;
+                    const uint32_t g = ((p >> 5) & 0x1F) * 255 / 31;
+                    const uint32_t b = ((p >> 10) & 0x1F) * 255 / 31;
+                    const uint32_t a = (p & 0x8000) ? 255 : 0;
+                    *out++ = r | (g << 8) | (b << 16) | (a << 24);
+                }
+            } else {  // BGRA bytes
+                for (int x = 0; x < cpu.width; ++x) {
+                    const uint8_t* p = src + (row + size_t(x) * step) * 4;
+                    *out++ = uint32_t(p[2]) | (uint32_t(p[1]) << 8) |
+                             (uint32_t(p[0]) << 16) | (uint32_t(p[3]) << 24);
+                }
             }
         }
-        halve(cpuPixels, cpu.width, cpu.height);
     } else {
         return getErrorTexture();
     }

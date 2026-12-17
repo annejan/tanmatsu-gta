@@ -214,6 +214,12 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
         headerPtr += sizeof(glm::vec3);
     }
 
+#ifdef RW_NO_GL
+    // The software renderer has no use for normals.
+    if ((geom->flags & 16) == 16) {
+        headerPtr += sizeof(glm::vec3) * numVerts;
+    }
+#else
     if ((geom->flags & 16) == 16) {
         for (size_t v = 0; v < numVerts; ++v) {
             verts[v].normal = bit_cast<glm::vec3>(*headerPtr);
@@ -233,6 +239,7 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
             C.normal = normal;
         }
     }
+#endif
 
     // Process the geometry child sections
     for (auto chunkID = geomStream.getNextChunk(); chunkID != 0;
