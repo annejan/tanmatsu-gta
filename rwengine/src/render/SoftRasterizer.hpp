@@ -77,16 +77,14 @@ public:
 
 private:
     friend class Rasterizer;
-    static constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
 
-    /// A triangle that waits: the plane of each attribute, and the corners
-    /// from top to bottom. One cache line of the ESP32-P4.
+    /// A triangle that waits: its corners from top to bottom. One cache line
+    /// of the ESP32-P4. Most triangles turn out to be hidden, so nothing
+    /// more is worked out before a pixel of it shows.
     struct alignas(128) Waiting {
-        float f0[kAttributes], dfdx[kAttributes], dfdy[kAttributes];
-        float ax, ay, bx, by, cx, cy;
+        Vertex a, b, c;
         uint16_t state;
-        uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
-        int16_t alpha;   ///< 0..255 when all corners have the same, else -1
+        int16_t alpha;  ///< 0..255 when all corners have the same, else -1
     };
     struct WaitingState {
         State st;
@@ -99,7 +97,6 @@ private:
     };
 
     void grow();
-
     int w, h;
     std::unique_ptr<Waiting[]> waiting;  ///< not cleared
     std::size_t count = 0, capacity = 0;
@@ -163,35 +160,12 @@ public:
     }
 
 private:
-    static constexpr int kAttributes = Batch::kAttributes;
+    static constexpr int kAttributes = 8;  // invW, u/w, v/w, r, g, b, a, fog
     static constexpr int kBandRows = Batch::kBandRows;
     static constexpr std::size_t kOwnTriangles = 4096;
     using Waiting = Batch::Waiting;
     using WaitingState = Batch::WaitingState;
 
-    void drawBands();
-    uint64_t drawBand(int band) const;
-    bool bandHidden(const Waiting& t, int band) const;
-    uint64_t rows(const WaitingState& state, const Waiting& t, int yStart,
-                  int yEnd) const;
-    /// One row with any State. f: the attributes at pixel x.
-    template <bool Paletted>
-    static uint64_t span(const WaitingState& state, const float* f,
-                         const float* dfdx, int x, int xEnd, uint16_t* crow,
-                         float* zrow);
-    /// One row with a plain state and the same alpha everywhere (Blended:
-    /// in a state that blends); dy is the distance of the row from the
-    /// corner that t.f0 belongs to.
-    template <bool Paletted, bool Blended>
-    static uint64_t plainSpan(const WaitingState& state, const Waiting& t,
-                              float dy, float originX, int x, int xEnd,
-                              uint16_t* crow, float* zrow);
-
-    int w, h;
-    // The bands write through these from a const object: each band has its
-    // own rows.
-    mutable std::vector<uint16_t> fb;
-    mutable std::vector<float> zb;
     /// For each block of kBlock x kBandRows pixels a depth that none of its
     /// pixels lies behind. Depth only comes nearer within a frame, so an old
     /// value is still right, only less useful; `changed` counts (roughly)
@@ -201,6 +175,62 @@ private:
         float farthest = 0.f;
         uint32_t changed = 0;
     };
+
+    /// What drawBand() works out for a triangle: its edges and the plane of
+    /// its depth, and, from setUp() on, the planes of the other attributes.
+    /// Their first value is at corner a. From Planes::Light on, the last five
+    /// are integers instead (12.20), with their first value at the pixel
+    /// (pixelX, pixelY): the texel's factor for r, g and b (colour times
+    /// 1 - fog), fog, and in place of alpha the highest value that texel times
+    /// factor may have. With Planes::All u and v too, in texels (16.16).
+    enum class Planes : uint8_t { Float, Light, All };
+    struct Triangle {
+        explicit Triangle(const Waiting& t);
+
+        const Waiting& corners;
+        float longSlope, topSlope, bottomSlope;
+        float inv;  ///< 1 / (twice the area)
+        union {
+            struct { float f0[kAttributes], dfdx[kAttributes], dfdy[kAttributes]; };
+            struct { int32_t i0[kAttributes], didx[kAttributes], didy[kAttributes]; };
+        };
+        int pixelX, pixelY;
+        Planes planes;
+        bool bright;  ///< the light is above 255 somewhere
+    };
+
+    void drawBands();
+    uint64_t drawBand(int band) const;
+    /// True when no pixel of the triangle in this band can pass the depth
+    /// test. b0 and b1: the blocks it touches.
+    bool bandHidden(const Waiting& t, int band, int b0, int b1) const;
+    bool bandHidden(const Triangle& t, int band, int b0, int b1) const;
+    bool blockHidden(Block& block, int b, int band, float nearest) const;
+    /// The first row with a pixel that passes the depth test, or yEnd.
+    int firstVisibleRow(const Triangle& t, int yStart, int yEnd) const;
+    void setUp(Triangle& t, const WaitingState& state) const;
+    Planes integerPlanes(Triangle& t, const WaitingState& state) const;
+    uint64_t rows(const WaitingState& state, const Triangle& t, int yStart,
+                  int yEnd) const;
+    /// Calls row(y, xStart, xEnd) for the rows yStart to yEnd (not included)
+    /// that have pixels, until it returns false.
+    template <class Row>
+    void eachRow(const Triangle& t, int yStart, int yEnd, Row&& row) const;
+    /// rows() for a triangle with integer planes.
+    template <bool Paletted, bool Blended, bool Bright>
+    uint64_t integerRows(const WaitingState& state, const Triangle& t,
+                         int yStart, int yEnd) const;
+    /// One row with any State. f: the attributes at pixel x.
+    template <bool Paletted>
+    static uint64_t span(const WaitingState& state, const float* f,
+                         const float* dfdx, int x, int xEnd, uint16_t* crow,
+                         float* zrow);
+
+    int w, h;
+    // The bands write through these from a const object: each band has its
+    // own rows.
+    mutable std::vector<uint16_t> fb;
+    mutable std::vector<float> zb;
     int blockAt(float x) const;
     float farthestOf(int block, int band, float enough) const;
     int blocksPerBand;

@@ -493,6 +493,10 @@ int RWGame::run() {
         // to run the game like a slow machine does, but at full speed.
         static const char* fixedTime = std::getenv("RW_FRAMETIME");
         if (fixedTime) frameTime = std::strtof(fixedTime, nullptr);
+        // RW_FRAMES=number: stop after so many frames, to compare builds.
+        static const char* frames = std::getenv("RW_FRAMES");
+        static long frameCount = 0;
+        if (frames && ++frameCount > std::strtol(frames, nullptr, 10)) break;
 #endif
 
         if (!world->isPaused()) {

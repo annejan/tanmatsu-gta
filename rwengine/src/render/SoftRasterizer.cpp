@@ -20,9 +20,20 @@ void attributes(const Vertex& v, float* out) {
     out[7] = v.fog;
 }
 
+/// int(std::ceil(v)), in one instruction on the badge.
+inline int ceilInt(float v) {
+#if defined(__riscv_flen)
+    int i;
+    __asm__("fcvt.w.s %0, %1, rup" : "=r"(i) : "f"(v));
+    return i;
+#else
+    return int(std::ceil(v));
+#endif
+}
+
 /// The first row whose centre lies at or below y.
-int firstRow(float y) {
-    return int(std::ceil(y - 0.5f));
+inline int firstRow(float y) {
+    return ceilInt(y - 0.5f);
 }
 
 // What drawBands() hands out. Static, so it sits in internal RAM on the
@@ -32,6 +43,15 @@ std::atomic<uint32_t> pixelsDrawn;
 
 int clampByte(float v) {
     return v <= 0.f ? 0 : (v >= 255.f ? 255 : int(v));
+}
+
+/// part/32 of one RGB565 colour over another. Only the low 16 bits count.
+inline uint32_t mix565(uint32_t over, uint32_t under, uint32_t part) {
+    constexpr uint32_t kMask = 0x07E0F81Fu;  // g, r and b apart
+    over = (over | over << 16) & kMask;
+    under = (under | under << 16) & kMask;
+    const uint32_t mix = ((over * part + under * (32 - part)) >> 5) & kMask;
+    return mix | mix >> 16;
 }
 
 int wrap(int i, int n) {
@@ -185,16 +205,29 @@ uint64_t Rasterizer::drawBand(int band) const {
                 state = batch->states[t.state];
                 state.st.texture = &state.texture;
             }
-            if (state.st.depthTest && bandHidden(t, band)) {
+            const int b0 = blockAt(std::min({t.a.x, t.b.x, t.c.x}));
+            const int b1 = blockAt(std::max({t.a.x, t.b.x, t.c.x}));
+            if (state.st.depthTest && bandHidden(t, band, b0, b1)) {
                 continue;
             }
-            const uint64_t n = rows(state, t, std::max(top, firstRow(t.ay)),
-                                    std::min(bottom, firstRow(t.cy)));
+            Triangle triangle(t);
+            int yStart = std::max(top, firstRow(t.a.y));
+            const int yEnd = std::min(bottom, firstRow(t.c.y));
+            if (state.st.depthTest) {
+                // The plane tells more than the corners when it is large.
+                if (b0 != b1 && bandHidden(triangle, band, b0, b1)) {
+                    continue;
+                }
+                yStart = firstVisibleRow(triangle, yStart, yEnd);
+                if (yStart >= yEnd) {
+                    continue;
+                }
+            }
+            setUp(triangle, state);
+            const uint64_t n = rows(state, triangle, yStart, yEnd);
             drawn += n;
             if (n && state.st.depthWrite) {
                 // Which blocks got how many is not known: share them out.
-                const int b0 = blockAt(std::min({t.ax, t.bx, t.cx}));
-                const int b1 = blockAt(std::max({t.ax, t.bx, t.cx}));
                 const uint32_t each = uint32_t(n) / uint32_t(b1 - b0 + 1) + 1;
                 for (int b = b0; b <= b1; ++b) {
                     blocks[size_t(band * blocksPerBand + b)].changed += each;
@@ -233,41 +266,48 @@ float Rasterizer::farthestOf(int block, int band, float enough) const {
     return farthest;
 }
 
-// True when no pixel of the triangle in this band can pass the depth test.
-bool Rasterizer::bandHidden(const Waiting& t, int band) const {
-    // 1/w at the three corners, from its plane: none of the triangle is
-    // nearer than the nearest corner.
-    const float originX = t.origin == 0 ? t.ax : (t.origin == 1 ? t.bx : t.cx);
-    const float originY = t.origin == 0 ? t.ay : (t.origin == 1 ? t.by : t.cy);
-    const float dzdx = t.dfdx[0], dzdy = t.dfdy[0];
-    auto at = [&](float x, float y) {
-        return t.f0[0] + dzdx * (x - originX) + dzdy * (y - originY);
-    };
-    const float corners =
-        std::max({at(t.ax, t.ay), at(t.bx, t.by), at(t.cx, t.cy)});
-    // And none is nearer than the plane at the block's nearest corner.
-    const float top = std::max(t.ay, float(band * kBandRows));
-    const float bottom = std::min(t.cy, float((band + 1) * kBandRows));
-    const float nearY = dzdy > 0.f ? bottom : top;
-    const int b0 = blockAt(std::min({t.ax, t.bx, t.cx}));
-    const int b1 = blockAt(std::max({t.ax, t.bx, t.cx}));
+bool Rasterizer::blockHidden(Block& block, int b, int band, float nearest) const {
+    if (nearest <= block.farthest) {
+        return true;
+    }
+    if (block.changed < kBlock * kBandRows / 8) {
+        return false;
+    }
+    block.changed = 0;
+    const float farthest = farthestOf(b, band, nearest);
+    if (farthest <= nearest) {  // the scan stops at `nearest` too
+        return false;
+    }
+    block.farthest = farthest;
+    return true;
+}
+
+bool Rasterizer::bandHidden(const Waiting& t, int band, int b0, int b1) const {
+    // None of the triangle is nearer than its nearest corner. A little
+    // nearer, for the rounding in the rows.
+    const float nearest = std::max({t.a.invW, t.b.invW, t.c.invW}) * 1.001f;
     for (int b = b0; b <= b1; ++b) {
-        const float nearX = float(dzdx > 0.f ? (b + 1) * kBlock : b * kBlock);
-        // A little nearer, for the rounding in the spans.
-        const float nearest = std::min(corners, at(nearX, nearY)) * 1.001f;
-        Block& block = blocks[size_t(band * blocksPerBand + b)];
-        if (nearest <= block.farthest) {
-            continue;
-        }
-        if (block.changed < kBlock * kBandRows / 8) {
+        if (!blockHidden(blocks[size_t(band * blocksPerBand + b)], b, band, nearest)) {
             return false;
         }
-        block.changed = 0;
-        const float farthest = farthestOf(b, band, nearest);
-        if (farthest <= nearest) {  // the scan stops at `nearest` too
+    }
+    return true;
+}
+
+bool Rasterizer::bandHidden(const Triangle& t, int band, int b0, int b1) const {
+    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
+    const float corners = std::max({a.invW, b.invW, c.invW});
+    // And none is nearer than the plane at the block's nearest corner.
+    const float dzdx = t.dfdx[0], dzdy = t.dfdy[0];
+    const float top = std::max(a.y, float(band * kBandRows));
+    const float bottom = std::min(c.y, float((band + 1) * kBandRows));
+    const float rowZ = t.f0[0] + dzdy * ((dzdy > 0.f ? bottom : top) - a.y);
+    for (int i = b0; i <= b1; ++i) {
+        const float nearX = float(dzdx > 0.f ? (i + 1) * kBlock : i * kBlock);
+        const float nearest = std::min(corners, rowZ + dzdx * (nearX - a.x)) * 1.001f;
+        if (!blockHidden(blocks[size_t(band * blocksPerBand + i)], i, band, nearest)) {
             return false;
         }
-        block.farthest = farthest;
     }
     return true;
 }
@@ -446,203 +486,6 @@ uint64_t Rasterizer::span(const WaitingState& state, const float* f,
     return drawn;
 }
 
-// The world's normal case. It draws what span() draws, but colour and fog are
-// joined at both ends of each run and linear in between, so a pixel costs one
-// multiplication and one addition per channel, and nothing is clamped:
-//   texture * (colour * (1 - fog)) + fog colour * fog
-// Only where the light is above 255 does a pixel limit texture * colour
-// first. The depth test comes first; nothing but the depth is worked out for
-// a run with no visible pixel. Blended pixels are mixed in RGB565, with 33
-// steps of alpha.
-template <bool Paletted, bool Blended>
-uint64_t Rasterizer::plainSpan(const WaitingState& state, const Waiting& t,
-                               float dy, float originX, int xStart, int xEnd,
-                               uint16_t* crow, float* zrow) {
-    constexpr int kSpan = 16;
-    static constexpr float kPart[kSpan + 1] = {
-        0.f,      1.f,      1.f / 2,  1.f / 3,  1.f / 4,  1.f / 5,
-        1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
-        1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
-    const float* dfdx = t.dfdx;
-    const float dz = dfdx[0];
-    // An attribute at pixel x of this row.
-    auto at = [&](int i, int x) {
-        return t.f0[i] + dfdx[i] * (float(x) + 0.5f - originX) + t.dfdy[i] * dy;
-    };
-
-    const Texture& tex = state.texture;
-    const uint32_t* texels = tex.texels;
-    const uint8_t* indices = tex.indices;
-    const uint32_t* palette = tex.palette;
-    const int shiftW = state.shiftW;
-    const uint32_t maskU = uint32_t(tex.width - 1);
-    const uint32_t maskV = uint32_t(tex.height - 1) << shiftW;
-    // u in 16.16; v the same, moved up by the row length.
-    const float scaleU = float(tex.width) * 65536.f;
-    const float scaleV = float(tex.height) * 65536.f;
-    const uint32_t alpha = uint32_t(t.alpha) + (uint32_t(t.alpha) >> 7);  // 0..256
-    uint64_t drawn = 0;
-
-    float zStart = at(0, xStart);
-    for (int x = xStart; x < xEnd;) {
-        const int n = std::min(kSpan, xEnd - x);
-        const float zNext = zStart + dz * float(n);
-        uint16_t* c = crow + x;
-        float* d = zrow + x;
-        float* const dEnd = d + n;
-        float z = zStart;
-        while (d < dEnd && !(z > *d)) {
-            z += dz;
-            ++d;
-        }
-        if (d == dEnd) {
-            x += n;
-            zStart = zNext;
-            continue;
-        }
-        const int skip = int(d - (zrow + x));
-        c += skip;
-
-        const float part = kPart[n];
-        // One division for both ends of the run.
-        const float zEnd = zNext > 1e-9f ? zNext : zStart;
-        const float both = 1.f / (zStart * zEnd);
-        const float wStart = both * zEnd, wEnd = both * zStart;
-        const float uw = at(1, x), vw = at(2, x);
-        float u0 = uw * wStart, v0 = vw * wStart;
-        const float u1 = (uw + dfdx[1] * float(n)) * wEnd;
-        const float v1 = (vw + dfdx[2] * float(n)) * wEnd;
-        const int32_t du = int32_t((u1 - u0) * part * scaleU);
-        const int32_t dv = int32_t((v1 - v0) * part * scaleV);
-        // Keep the 16.16 values small: drop whole texture repeats.
-        u0 -= float(int(u0));
-        v0 -= float(int(v0));
-        uint32_t u = uint32_t(int32_t(u0 * scaleU)) + uint32_t(du) * uint32_t(skip);
-        uint32_t v = uint32_t(int32_t(v0 * scaleV)) + uint32_t(dv) * uint32_t(skip);
-
-        // Colour 0..511 and fog 0..1 at both ends.
-        const float nf = float(n);
-        float c0[3], c1[3];
-        float highest = 0.f;
-        for (int i = 0; i < 3; ++i) {
-            const float s = at(3 + i, x), e = s + dfdx[3 + i] * nf;
-            c0[i] = s < 0.f ? 0.f : (s > 511.f ? 511.f : s);
-            c1[i] = e < 0.f ? 0.f : (e > 511.f ? 511.f : e);
-            highest = std::max(highest, std::max(c0[i], c1[i]));
-        }
-        float fog0 = at(7, x), fog1 = fog0 + dfdx[7] * nf;
-        fog0 = fog0 < 0.f ? 0.f : (fog0 > 1.f ? 1.f : fog0);
-        fog1 = fog1 < 0.f ? 0.f : (fog1 > 1.f ? 1.f : fog1);
-        const float clear0 = 1.f - fog0, clear1 = 1.f - fog1;
-
-        // 16.16, where a texel of 255 times a full colour gives 255.0.
-        constexpr float kOne = 65536.f;
-        auto step = [&](float from, float to) {
-            return int32_t((to - from) * part * kOne);
-        };
-        const float fogColour[3] = {state.st.fogR, state.st.fogG, state.st.fogB};
-        int32_t k[3], dk[3];  // the fog's share
-        for (int i = 0; i < 3; ++i) {
-            dk[i] = step(fogColour[i] * fog0, fogColour[i] * fog1);
-            k[i] = int32_t(fogColour[i] * fog0 * kOne) + dk[i] * skip;
-        }
-        int32_t kr = k[0], kg = k[1], kb = k[2];
-        const int32_t dkr = dk[0], dkg = dk[1], dkb = dk[2];
-        int32_t m[3], dm[3];  // the texel's factor
-        const bool bright = highest > 255.f;
-        for (int i = 0; i < 3; ++i) {
-            const float s = c0[i] * (1.f / 255.f) * (bright ? 1.f : clear0);
-            const float e = c1[i] * (1.f / 255.f) * (bright ? 1.f : clear1);
-            dm[i] = step(s, e);
-            m[i] = int32_t(s * kOne) + dm[i] * skip;
-        }
-        int32_t mr = m[0], mg = m[1], mb = m[2];
-        const int32_t dmr = dm[0], dmg = dm[1], dmb = dm[2];
-
-        auto texel = [&]() {
-            const uint32_t i = ((v >> (16 - shiftW)) & maskV) | ((u >> 16) & maskU);
-            return Paletted ? palette[indices[i]] : texels[i];
-        };
-        // Draws one texel, unless the shader would drop it (alpha <= 1/255).
-        auto put = [&](uint32_t p, uint16_t colour) {
-            if (Blended) {
-                const uint32_t a = ((p >> 24) * alpha) >> 8;
-                if (a < 2) return;
-                if (a < 252) {
-                    constexpr uint32_t kMask = 0x07E0F81Fu;  // g, r and b apart
-                    const uint32_t over = (colour | uint32_t(colour) << 16) & kMask;
-                    const uint32_t under = (*c | uint32_t(*c) << 16) & kMask;
-                    const uint32_t part = (a + 4) >> 3;
-                    const uint32_t mix =
-                        ((over * part + under * (32 - part)) >> 5) & kMask;
-                    colour = uint16_t(mix | mix >> 16);
-                }
-            }
-            *c = colour;
-            *d = z;
-            ++drawn;
-        };
-        auto pack = [](int32_t r, int32_t g, int32_t b) {
-            return uint16_t(((uint32_t(r) >> 8) & 0xF800u) |
-                            ((uint32_t(g) >> 13) & 0x07E0u) | (uint32_t(b) >> 19));
-        };
-        if (!bright) {
-            do {
-                if (z > *d) {
-                    const uint32_t p = texel();
-                    if (p >= 0x02000000u) {  // the shader drops alpha <= 1/255
-                        put(p, pack(int32_t(p & 0xFF) * mr + kr,
-                                    int32_t((p >> 8) & 0xFF) * mg + kg,
-                                    int32_t((p >> 16) & 0xFF) * mb + kb));
-                    }
-                }
-                z += dz;
-                u += uint32_t(du);
-                v += uint32_t(dv);
-                mr += dmr;
-                mg += dmg;
-                mb += dmb;
-                kr += dkr;
-                kg += dkg;
-                kb += dkb;
-                ++c;
-            } while (++d < dEnd);
-        } else {
-            const int32_t dclear = step(clear0, clear1) >> 4;
-            int32_t clear = (int32_t(clear0 * kOne) >> 4) + dclear * skip;  // 4.12
-            constexpr int32_t kFull = 255 << 16;
-            auto lit = [&](uint32_t value, int32_t factor, int32_t fogShare) {
-                const int32_t l = std::min(int32_t(value) * factor, kFull);
-                return (l >> 12) * clear + fogShare;
-            };
-            do {
-                if (z > *d) {
-                    const uint32_t p = texel();
-                    if (p >= 0x02000000u) {
-                        put(p, pack(lit(p & 0xFF, mr, kr),
-                                    lit((p >> 8) & 0xFF, mg, kg),
-                                    lit((p >> 16) & 0xFF, mb, kb)));
-                    }
-                }
-                z += dz;
-                u += uint32_t(du);
-                v += uint32_t(dv);
-                mr += dmr;
-                mg += dmg;
-                mb += dmb;
-                kr += dkr;
-                kg += dkg;
-                kb += dkb;
-                clear += dclear;
-                ++c;
-            } while (++d < dEnd);
-        }
-        x += n;
-        zStart = zNext;
-    }
-    return drawn;
-}
-
 void Batch::triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
     const float area =
         (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
@@ -662,6 +505,13 @@ void Batch::triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
     if (yStart >= yEnd) {
         return;
     }
+    // Nor any column's: many triangles are far away and tiny.
+    const float left = std::min({v0.x, v1.x, v2.x});
+    const float right = std::max({v0.x, v1.x, v2.x});
+    if (ceilInt(left - 0.5f) >= ceilInt(right - 0.5f) || right <= 0.f ||
+        left >= float(w)) {
+        return;
+    }
     if (count >= capacity) {
         if (count >= kMaxTriangles) {
             return;  // the caller keeps batches far below this
@@ -671,33 +521,355 @@ void Batch::triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
 
     const uint16_t index = uint16_t(count++);
     Waiting& t = waiting[index];
+    t.a = *a, t.b = *b, t.c = *c;
     t.state = uint16_t(states.size() - 1);
-    t.ax = a->x, t.ay = a->y, t.bx = b->x, t.by = b->y, t.cx = c->x, t.cy = c->y;
-    t.origin = a == &v0 ? 0 : (b == &v0 ? 1 : 2);
     t.alpha = v0.a == v1.a && v0.a == v2.a ? int16_t(clampByte(v0.a)) : int16_t(-1);
-
-    // Attribute gradients across the screen (the plane through the
-    // three vertices), so every pixel gets f0 + dfdx*dx + dfdy*dy.
-    float f1[kAttributes], f2[kAttributes];
-    attributes(v0, t.f0);
-    attributes(v1, f1);
-    attributes(v2, f2);
-    const float inv = 1.f / area;
-    for (int i = 0; i < kAttributes; ++i) {
-        const float d1 = f1[i] - t.f0[i];
-        const float d2 = f2[i] - t.f0[i];
-        t.dfdx[i] = (d1 * (v2.y - v0.y) - d2 * (v1.y - v0.y)) * inv;
-        t.dfdy[i] = (d2 * (v1.x - v0.x) - d1 * (v2.x - v0.x)) * inv;
-    }
 
     for (int band = yStart / kBandRows; band <= (yEnd - 1) / kBandRows; ++band) {
         bins[size_t(band)].push_back(index);
     }
 }
 
+// Works out light and fog, and when it can the texture coordinates, as integer
+// planes. Float: the state, or the light, needs more than integerRows() does.
+Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+                                             const WaitingState& s) const {
+    const int alpha = t.corners.alpha;
+    if (!s.plain || (s.st.blend == Blend::None ? alpha != 255 : alpha < 0)) {
+        return Planes::Float;
+    }
+    const Vertex &v0 = t.corners.a, &v1 = t.corners.b, &v2 = t.corners.c;
+    const float inv = t.inv;
+    const Vertex* const v[3] = {&v0, &v1, &v2};
+    const float highest =
+        std::max({v0.r, v0.g, v0.b, v1.r, v1.g, v1.b, v2.r, v2.g, v2.b});
+    const float change =
+        std::max({std::fabs(v1.r - v0.r), std::fabs(v1.g - v0.g),
+                  std::fabs(v1.b - v0.b), std::fabs(v2.r - v0.r),
+                  std::fabs(v2.g - v0.g), std::fabs(v2.b - v0.b)});
+    const float fogMost = std::max({v0.fog, v1.fog, v2.fog});
+    const float fogChange = fogMost - std::min({v0.fog, v1.fog, v2.fog});
+    t.bright = highest > 255.f;
+    // Colour times 1 - fog is off by a quarter of this between the corners,
+    // and the limit for bright light holds for one amount of fog.
+    if (change * fogChange > 16.f || highest > 1000.f ||
+        (t.bright && fogChange > 0.04f)) {
+        return Planes::Float;
+    }
+
+    const float x1 = v1.x - v0.x, y1 = v1.y - v0.y;
+    const float x2 = v2.x - v0.x, y2 = v2.y - v0.y;
+    // The pixel near corner a that is on the screen.
+    auto startPixel = [](float corner, int size) {
+        return corner > 0.f ? (corner < float(size) ? int(corner) : size - 1) : 0;
+    };
+    t.pixelX = startPixel(v0.x, w);
+    t.pixelY = startPixel(v0.y, h);
+    const float toX = float(t.pixelX) + 0.5f - v0.x;
+    const float toY = float(t.pixelY) + 0.5f - v0.y;
+    auto plane = [&](int slot, const float* c, float steepest) {
+        const float d1 = c[1] - c[0], d2 = c[2] - c[0];
+        const float gx = (d1 * y2 - d2 * y1) * inv;
+        const float gy = (d2 * x1 - d1 * x2) * inv;
+        const float first = c[0] + gx * toX + gy * toY;
+        // Not for slivers: their planes are too steep for integers.
+        if (!(std::fabs(gx) < steepest && std::fabs(gy) < steepest &&
+              std::fabs(first) < 2e9f)) {
+            return false;
+        }
+        t.i0[slot] = int32_t(first);
+        t.didx[slot] = int32_t(gx);
+        t.didy[slot] = int32_t(gy);
+        return true;
+    };
+
+    constexpr float kOne = float(1 << 20);
+    float light[4][3];  // the factors of r, g and b, fog
+    for (int i = 0; i < 3; ++i) {
+        const float clear = (1.f - v[i]->fog) * (kOne / 255.f);
+        // A little up: rounding must not take a factor below 0.
+        light[0][i] = v[i]->r * clear + 1024.f;
+        light[1][i] = v[i]->g * clear + 1024.f;
+        light[2][i] = v[i]->b * clear + 1024.f;
+        light[3][i] = v[i]->fog * kOne;
+    }
+    for (int k = 0; k < 4; ++k) {
+        if (!plane(k < 3 ? k + 3 : 7, light[k], float(1 << 26))) {
+            return Planes::Float;
+        }
+    }
+    t.i0[6] = int32_t(255.f * (1.f - fogMost) * kOne);
+
+    // Texture coordinates may be linear on the screen when the triangle is
+    // small, or its corners are about as far away.
+    const float nearest = std::max({v0.invW, v1.invW, v2.invW});
+    const float farthest = std::min({v0.invW, v1.invW, v2.invW});
+    if (!(farthest > 1e-9f) || nearest > farthest * 2.f) {
+        return Planes::Light;
+    }
+    const float depth[3] = {1.f / v0.invW, 1.f / v1.invW, 1.f / v2.invW};
+    for (int k = 0; k < 2; ++k) {
+        const float side = float(k ? s.texture.height : s.texture.width);
+        float c[3];
+        for (int i = 0; i < 3; ++i) {
+            c[i] = (k ? v[i]->vOverW : v[i]->uOverW) * depth[i];
+        }
+        const float lowest = std::min({c[0], c[1], c[2]});
+        const float extent = (std::max({c[0], c[1], c[2]}) - lowest) * side;
+        // Halfway between two corners, linear is off by a quarter of this.
+        if (!(extent * (nearest - farthest) <= 3.f * farthest) || extent > 4096.f) {
+            return Planes::Light;
+        }
+        const float whole = std::floor(lowest);  // whole repeats of the texture
+        for (float& value : c) {
+            value = (value - whole) * side * 65536.f;
+        }
+        if (!plane(k + 1, c, float(1 << 29))) {
+            return Planes::Light;
+        }
+    }
+    return Planes::All;
+}
+
+void Rasterizer::setUp(Triangle& t, const WaitingState& state) const {
+    t.planes = integerPlanes(t, state);
+    if (t.planes == Planes::All) {
+        return;
+    }
+    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
+    const float x1 = b.x - a.x, y1 = b.y - a.y, x2 = c.x - a.x, y2 = c.y - a.y;
+    float f1[kAttributes], f2[kAttributes];
+    int planes = kAttributes;
+    if (t.planes == Planes::Float) {
+        attributes(a, t.f0);
+        attributes(b, f1);
+        attributes(c, f2);
+    } else {
+        t.f0[1] = a.uOverW, f1[1] = b.uOverW, f2[1] = c.uOverW;
+        t.f0[2] = a.vOverW, f1[2] = b.vOverW, f2[2] = c.vOverW;
+        planes = 3;
+    }
+    for (int i = 1; i < planes; ++i) {
+        const float d1 = f1[i] - t.f0[i];
+        const float d2 = f2[i] - t.f0[i];
+        t.dfdx[i] = (d1 * y2 - d2 * y1) * t.inv;
+        t.dfdy[i] = (d2 * x1 - d1 * x2) * t.inv;
+    }
+}
+
+Rasterizer::Triangle::Triangle(const Waiting& t) : corners(t) {
+    const Vertex &a = t.a, &b = t.b, &c = t.c;
+    const float x1 = b.x - a.x, y1 = b.y - a.y, x2 = c.x - a.x, y2 = c.y - a.y;
+    const float area = x1 * y2 - x2 * y1;  // Batch leaves out the tiny ones
+    inv = area == 0.f ? 0.f : 1.f / area;
+    const float d1 = b.invW - a.invW, d2 = c.invW - a.invW;
+    f0[0] = a.invW;
+    dfdx[0] = (d1 * y2 - d2 * y1) * inv;
+    dfdy[0] = (d2 * x1 - d1 * x2) * inv;
+    // The edges as slopes. Two triangles that share an edge have the same
+    // corners in the same order here, so there is no gap between them.
+    longSlope = y2 == 0.f ? 0.f : x2 / y2;
+    topSlope = y1 == 0.f ? 0.f : x1 / y1;
+    const float y3 = c.y - b.y;
+    bottomSlope = y3 == 0.f ? 0.f : (c.x - b.x) / y3;
+}
+
+template <class Row>
+void Rasterizer::eachRow(const Triangle& t, int yStart, int yEnd, Row&& row) const {
+    const Vertex &a = t.corners.a, &b = t.corners.b;
+    for (int y = yStart; y < yEnd; ++y) {
+        const float py = float(y) + 0.5f;
+        const float xLong = a.x + t.longSlope * (py - a.y);
+        const float xShort = py < b.y ? a.x + t.topSlope * (py - a.y)
+                                      : b.x + t.bottomSlope * (py - b.y);
+        const int xStart = std::max(0, ceilInt(std::min(xLong, xShort) - 0.5f));
+        const int xEnd = std::min(w, ceilInt(std::max(xLong, xShort) - 0.5f));
+        if (xStart < xEnd && !row(y, xStart, xEnd)) {
+            return;
+        }
+    }
+}
+
+int Rasterizer::firstVisibleRow(const Triangle& t, int yStart, int yEnd) const {
+    const Vertex& a = t.corners.a;
+    const float dz = t.dfdx[0];
+    int first = yEnd;
+    eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) {
+        const float* d = zb.data() + size_t(y) * w + xStart;
+        const float* const dEnd = d + (xEnd - xStart);
+        float z = t.f0[0] + dz * (float(xStart) + 0.5f - a.x) +
+                  t.dfdy[0] * (float(y) + 0.5f - a.y);
+        do {
+            if (z > *d) {
+                first = y;
+                return false;
+            }
+            z += dz;
+        } while (++d < dEnd);
+        return true;
+    });
+    return first;
+}
+
+// The world's normal case: texture * light + fog, opaque or blended, with light
+// and fog stepped as integers from the triangle's planes:
+//   min(texel * (colour * (1 - fog)), limit) + fog colour * fog
+// The values may wrap on the way: at a pixel of the triangle they are right
+// again. Texture coordinates are the planes' too, or else exact (u/w divided
+// by 1/w) every kRun pixels and linear in between. Blended pixels are mixed in
+// RGB565, with 33 steps of alpha.
+template <bool Paletted, bool Blended, bool Bright>
+uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
+                                 int yStart, int yEnd) const {
+    constexpr int kRun = 16;
+    static constexpr float kPart[kRun + 1] = {
+        0.f,      1.f,      1.f / 2,  1.f / 3,  1.f / 4,  1.f / 5,
+        1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
+        1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
+    const Texture& tex = state.texture;
+    const uint32_t* const texels = tex.texels;
+    const uint8_t* const indices = tex.indices;
+    const uint32_t* const palette = tex.palette;
+    const int shiftW = state.shiftW, shiftV = 16 - shiftW;
+    const uint32_t maskU = uint32_t(tex.width - 1);
+    const uint32_t maskV = uint32_t(tex.height - 1) << shiftW;
+    const float scaleU = float(tex.width) * 65536.f;
+    const float scaleV = float(tex.height) * 65536.f;
+    const bool exact = t.planes != Planes::All;
+    uint32_t alpha = uint32_t(t.corners.alpha);
+    alpha += alpha >> 7;  // 0..256
+    const float originX = t.corners.a.x, originY = t.corners.a.y;
+    const int pixelX = t.pixelX, pixelY = t.pixelY;
+    const float dz = t.dfdx[0];
+    const uint32_t dmr = uint32_t(t.didx[3]), dmg = uint32_t(t.didx[4]),
+                   dmb = uint32_t(t.didx[5]);
+    const uint32_t limit = uint32_t(t.i0[6]);
+    const uint32_t fogR = uint32_t(clampByte(state.st.fogR)),
+                   fogG = uint32_t(clampByte(state.st.fogG)),
+                   fogB = uint32_t(clampByte(state.st.fogB));
+    const uint32_t dfog = uint32_t(t.didx[7]);
+    const uint32_t dkr = fogR * dfog, dkg = fogG * dfog, dkb = fogB * dfog;
+    auto lit = [limit](uint32_t value, uint32_t factor) {
+        const uint32_t l = value * factor;
+        return Bright && l > limit ? limit : l;
+    };
+    uint64_t drawn = 0;
+
+    eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) {
+        uint16_t* const crow = fb.data() + size_t(y) * w;
+        float* const zrow = zb.data() + size_t(y) * w;
+        const float dy = float(y) + 0.5f - originY;
+        const uint32_t down = uint32_t(y - pixelY);
+        float zStart = t.f0[0] + dz * (float(xStart) + 0.5f - originX) + t.dfdy[0] * dy;
+        for (int x = xStart; x < xEnd;) {
+            const int n = exact ? std::min(kRun, xEnd - x) : xEnd - x;
+            const float zNext = zStart + dz * float(n);
+            float* d = zrow + x;
+            float* const dEnd = d + n;
+            float z = zStart;
+            while (d < dEnd && !(z > *d)) {
+                z += dz;
+                ++d;
+            }
+            if (d == dEnd) {  // all hidden
+                x += n;
+                zStart = zNext;
+                continue;
+            }
+            const uint32_t skip = uint32_t(d - (zrow + x));
+            const uint32_t right = uint32_t(x - pixelX) + skip;
+            auto at = [&](int i) {
+                return uint32_t(t.i0[i]) + uint32_t(t.didx[i]) * right +
+                       uint32_t(t.didy[i]) * down;
+            };
+            uint32_t u, v, du, dv;
+            if (exact) {
+                // One division for both ends of the run.
+                const float dx = float(x) + 0.5f - originX;
+                const float zEnd = zNext > 1e-9f ? zNext : zStart;
+                const float both = 1.f / (zStart * zEnd);
+                const float wStart = both * zEnd, wEnd = both * zStart;
+                const float uw = t.f0[1] + t.dfdx[1] * dx + t.dfdy[1] * dy;
+                const float vw = t.f0[2] + t.dfdx[2] * dx + t.dfdy[2] * dy;
+                float u0 = uw * wStart, v0 = vw * wStart;
+                const float u1 = (uw + t.dfdx[1] * float(n)) * wEnd;
+                const float v1 = (vw + t.dfdx[2] * float(n)) * wEnd;
+                du = uint32_t(int32_t((u1 - u0) * kPart[n] * scaleU));
+                dv = uint32_t(int32_t((v1 - v0) * kPart[n] * scaleV));
+                // Keep the 16.16 values small: drop whole texture repeats.
+                u0 -= float(int(u0));
+                v0 -= float(int(v0));
+                u = uint32_t(int32_t(u0 * scaleU)) + du * skip;
+                v = uint32_t(int32_t(v0 * scaleV)) + dv * skip;
+            } else {
+                u = at(1), v = at(2);
+                du = uint32_t(t.didx[1]), dv = uint32_t(t.didx[2]);
+            }
+            uint32_t mr = at(3), mg = at(4), mb = at(5);
+            const uint32_t fog = at(7);
+            // A quarter of a step up: rounding must not take a channel below 0.
+            constexpr uint32_t kUp = 1u << 18;
+            uint32_t kr = fogR * fog + kUp, kg = fogG * fog + kUp,
+                     kb = fogB * fog + kUp;
+            uint16_t* c = crow + x + skip;
+            for (;;) {
+                if (z > *d) {
+                    const uint32_t i = ((v >> shiftV) & maskV) | ((u >> 16) & maskU);
+                    const uint32_t p = Paletted ? palette[indices[i]] : texels[i];
+                    const uint32_t a = Blended ? ((p >> 24) * alpha) >> 8 : p >> 24;
+                    if (a >= 2) {  // the shader drops alpha <= 1/255
+                        uint32_t colour =
+                            (((lit(p & 0xFF, mr) + kr) >> 12) & 0xF800u) |
+                            (((lit((p >> 8) & 0xFF, mg) + kg) >> 17) & 0x07E0u) |
+                            ((lit((p >> 16) & 0xFF, mb) + kb) >> 23);
+                        if (Blended && a < 252) {
+                            colour = mix565(colour, *c, (a + 4) >> 3);
+                        }
+                        *c = uint16_t(colour);
+                        *d = z;
+                        ++drawn;
+                    }
+                }
+                if (++d == dEnd) break;
+                ++c;
+                z += dz;
+                u += du;
+                v += dv;
+                mr += dmr;
+                mg += dmg;
+                mb += dmb;
+                kr += dkr;
+                kg += dkg;
+                kb += dkb;
+            }
+            x += n;
+            zStart = zNext;
+        }
+        return true;
+    });
+    return drawn;
+}
+
 // The rows yStart to yEnd (not included) of one triangle.
-uint64_t Rasterizer::rows(const WaitingState& state, const Waiting& t,
+uint64_t Rasterizer::rows(const WaitingState& state, const Triangle& t,
                           int yStart, int yEnd) const {
+    if (t.planes != Planes::Float) {
+        using Rows = uint64_t (Rasterizer::*)(const WaitingState&, const Triangle&,
+                                              int, int) const;
+        static constexpr Rows kRows[8] = {
+            &Rasterizer::integerRows<false, false, false>,
+            &Rasterizer::integerRows<false, false, true>,
+            &Rasterizer::integerRows<false, true, false>,
+            &Rasterizer::integerRows<false, true, true>,
+            &Rasterizer::integerRows<true, false, false>,
+            &Rasterizer::integerRows<true, false, true>,
+            &Rasterizer::integerRows<true, true, false>,
+            &Rasterizer::integerRows<true, true, true>,
+        };
+        const int which = (state.texture.indices ? 4 : 0) |
+                          (state.st.blend != Blend::None ? 2 : 0) | (t.bright ? 1 : 0);
+        return (this->*kRows[which])(state, t, yStart, yEnd);
+    }
     const State& st = state.st;
     const Texture* tex = &state.texture;
     const bool textured = state.textured;
@@ -706,46 +878,13 @@ uint64_t Rasterizer::rows(const WaitingState& state, const Waiting& t,
     const float* f0 = t.f0;
     const float* dfdx = t.dfdx;
     const float* dfdy = t.dfdy;
-    const float originX = t.origin == 0 ? t.ax : (t.origin == 1 ? t.bx : t.cx);
-    const float originY = t.origin == 0 ? t.ay : (t.origin == 1 ? t.by : t.cy);
+    const float originX = t.corners.a.x, originY = t.corners.a.y;
     uint64_t drawn = 0;
 
-    // The edges as slopes. Two triangles that share an edge have the same
-    // corners in the same order here, so there is no gap between them.
-    auto slope = [](float ax, float ay, float bx, float by) {
-        const float dy = by - ay;
-        return dy == 0.f ? 0.f : (bx - ax) / dy;
-    };
-    const float longSlope = slope(t.ax, t.ay, t.cx, t.cy);
-    const float topSlope = slope(t.ax, t.ay, t.bx, t.by);
-    const float bottomSlope = slope(t.bx, t.by, t.cx, t.cy);
-    const bool blended = st.blend != Blend::None;
-    const bool plain = state.plain && (blended ? t.alpha >= 0 : t.alpha == 255);
-
-    for (int y = yStart; y < yEnd; ++y) {
+    eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) {
         const float py = float(y) + 0.5f;
-        const float xLong = t.ax + longSlope * (py - t.ay);
-        const float xShort = py < t.by ? t.ax + topSlope * (py - t.ay)
-                                       : t.bx + bottomSlope * (py - t.by);
-        const float left = std::min(xLong, xShort);
-        const float right = std::max(xLong, xShort);
-        const int xStart = std::max(0, int(std::ceil(left - 0.5f)));
-        const int xEnd = std::min(w, int(std::ceil(right - 0.5f)));
-        if (xStart >= xEnd) {
-            continue;
-        }
         uint16_t* crow = fb.data() + size_t(y) * w;
         float* zrow = zb.data() + size_t(y) * w;
-        if (plain) {
-            const auto row =
-                blended ? (tex->indices ? &Rasterizer::plainSpan<true, true>
-                                        : &Rasterizer::plainSpan<false, true>)
-                        : (tex->indices ? &Rasterizer::plainSpan<true, false>
-                                        : &Rasterizer::plainSpan<false, false>);
-            drawn += row(state, t, py - originY, originX, xStart, xEnd, crow, zrow);
-            continue;
-        }
-
         float f[kAttributes];
         const float dx = float(xStart) + 0.5f - originX;
         const float dy = py - originY;
@@ -759,7 +898,7 @@ uint64_t Rasterizer::rows(const WaitingState& state, const Waiting& t,
             } else {
                 drawn += span<false>(state, f, dfdx, xStart, xEnd, crow, zrow);
             }
-            continue;
+            return true;
         }
         for (int x = xStart; x < xEnd; ++x) {
             const float invW = f[0];
@@ -810,7 +949,8 @@ uint64_t Rasterizer::rows(const WaitingState& state, const Waiting& t,
                 f[i] += dfdx[i];
             }
         }
-    }
+        return true;
+    });
     return drawn;
 }
 
