@@ -41,6 +41,14 @@ bool iequalsAscii(const std::string& a, const std::string& b) {
                       std::tolower(static_cast<unsigned char>(y));
            });
 }
+
+uint32_t hashLowerCase(const std::string& text) {
+    uint32_t hash = 2166136261u;  // FNV-1a
+    for (const char c : text) {
+        hash = (hash ^ uint32_t(std::tolower(static_cast<unsigned char>(c)))) * 16777619u;
+    }
+    return hash;
+}
 }  // namespace
 
 GameData::GameData(Logger* log, const std::filesystem::path& path)
@@ -143,10 +151,11 @@ void GameData::loadLevelFile(const std::string& path) {
         }
     }
 
+    const RelatedModels related(modelinfo);
     for (const auto& model : modelinfo) {
         if (model.second->type() == ModelDataType::SimpleInfo) {
             auto simple = static_cast<SimpleModelInfo*>(model.second.get());
-            simple->setupBigBuilding(modelinfo);
+            simple->setupBigBuilding(related);
         }
     }
 }
@@ -164,11 +173,22 @@ void GameData::loadIDE(const std::string& path) {
 }
 
 uint16_t GameData::findModelObject(const std::string model) {
-    auto defit = std::find_if(modelinfo.begin(), modelinfo.end(),
-                              [&](const decltype(modelinfo)::value_type& d) {
-                                  return iequalsAscii(d.second->name, model);
-                              });
-    if (defit != modelinfo.end()) return defit->first;
+    using Entry = std::pair<uint32_t, ModelID>;
+    auto before = [](const Entry& a, const Entry& b) { return a.first < b.first; };
+    if (modelNames.size() != modelinfo.size()) {
+        modelNames.clear();
+        modelNames.reserve(modelinfo.size());
+        for (const auto& [id, info] : modelinfo) {
+            modelNames.emplace_back(hashLowerCase(info->name), id);
+        }
+        // Stable: of two with one name, the first in the table counts.
+        std::stable_sort(modelNames.begin(), modelNames.end(), before);
+    }
+    const Entry wanted(hashLowerCase(model), 0);
+    for (auto it = std::lower_bound(modelNames.begin(), modelNames.end(), wanted, before);
+         it != modelNames.end() && it->first == wanted.first; ++it) {
+        if (iequalsAscii(modelinfo.at(it->second)->name, model)) return it->second;
+    }
     return -1;
 }
 

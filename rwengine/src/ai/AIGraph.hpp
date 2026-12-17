@@ -28,6 +28,10 @@ public:
      */
     std::vector<AIGraphNode*> externalNodes;
 
+    /// Their positions, close together in memory: createPathNodes() compares
+    /// thousands of nodes with all of them.
+    std::vector<glm::vec3> externalPositions;
+
     /**
      * Stores the external AI Grid Nodes organised by world grid cell
      */

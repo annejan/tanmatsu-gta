@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -111,6 +112,17 @@ private:
 
 using ModelInfoTable =
     std::unordered_map<ModelID, std::unique_ptr<BaseModelInfo>>;
+
+/// The first two models for each name without its first three letters: a
+/// building and its simple version for far away differ only there.
+class RelatedModels {
+public:
+    explicit RelatedModels(const ModelInfoTable& models);
+    BaseModelInfo* find(const BaseModelInfo& of) const;
+
+private:
+    std::unordered_map<std::string_view, std::array<BaseModelInfo*, 2>> models_;
+};
 
 /// Models of doors and garage doors. Plain names in one function, not a
 /// static set in this header: each file that included it built its own copy
@@ -242,12 +254,12 @@ public:
     };
 
     // Set up data for big building objects
-    void setupBigBuilding(const ModelInfoTable& models);
+    void setupBigBuilding(const RelatedModels& models);
     bool isBigBuilding() const {
         return isbigbuilding_;
     }
 
-    void findRelatedModel(const ModelInfoTable& models);
+    void findRelatedModel(const RelatedModels& models);
 
     float getLargestLodDistance() const {
         return furthest_ != 0 ? loddistances_[furthest_ - 1]

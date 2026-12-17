@@ -1,6 +1,7 @@
 #include "ai/AIGraph.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstddef>
 
 #include <glm/gtx/norm.hpp>
@@ -26,10 +27,10 @@ void AIGraph::createPathNodes(const glm::vec3& position,
         glm::vec3 nodePosition = position + (rotation * node.position);
 
         if (node.type == PathNode::EXTERNAL) {
-            for (auto& realNode : externalNodes) {
-                auto d = glm::distance2(realNode->position, nodePosition);
-                if (d < 1.f) {
-                    pathNodes.push_back(realNode);
+            for (std::size_t i = 0; i < externalPositions.size(); ++i) {
+                const glm::vec3 d = externalPositions[i] - nodePosition;
+                if (std::abs(d.x) < 1.f && glm::dot(d, d) < 1.f) {
+                    pathNodes.push_back(externalNodes[i]);
                     external = true;
                     break;
                 }
@@ -56,6 +57,7 @@ void AIGraph::createPathNodes(const glm::vec3& position,
 
             if (ptr->external) {
                 externalNodes.push_back(ptr);
+                externalPositions.push_back(ptr->position);
 
                 // Determine which grid cell this node falls into
                 float lowerCoord = -(WORLD_GRID_SIZE) / 2.f;

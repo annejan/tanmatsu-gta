@@ -259,6 +259,8 @@ public:
      */
     struct ObjectPool {
         std::map<GameObjectID, std::unique_ptr<GameObject>> objects;
+        /// Every ID below this one is taken.
+        GameObjectID firstFree = 1;
 
         /**
          * Allocates the game object a GameObjectID and inserts it into

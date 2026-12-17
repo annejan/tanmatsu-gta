@@ -465,12 +465,12 @@ Payphone* GameWorld::createPayphone(const glm::vec2 coord) {
 void GameWorld::ObjectPool::insert(std::unique_ptr<GameObject> object) {
     if (object->getGameObjectID() == 0) {
         // Find the lowest free GameObjectID.
-        GameObjectID availID = 1;
-        for (auto& [id, objectPtr] : objects) {
-            if (id == availID) availID++;
+        for (auto it = objects.lower_bound(firstFree);
+             it != objects.end() && it->first == firstFree; ++it) {
+            ++firstFree;
         }
 
-        object->setGameObjectID(availID);
+        object->setGameObjectID(firstFree);
     }
     objects[object->getGameObjectID()] = std::move(object);
 }
@@ -484,13 +484,15 @@ void GameWorld::ObjectPool::remove(GameObject* object) {
     if (object) {
         auto it = objects.find(object->getGameObjectID());
         if (it != objects.end()) {
-            it = objects.erase(it);
+            firstFree = std::min(firstFree, it->first);
+            objects.erase(it);
         }
     }
 }
 
 void GameWorld::ObjectPool::clear() {
     objects.clear();
+    firstFree = 1;
 }
 
 GameWorld::ObjectPool& GameWorld::getTypeObjectPool(GameObject* object) {

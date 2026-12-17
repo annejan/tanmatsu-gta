@@ -11,7 +11,7 @@ SimpleModelInfo::SimpleModelInfo(ModelDataType type) : BaseModelInfo(type) {
 
 SimpleModelInfo::~SimpleModelInfo() = default;
 
-void SimpleModelInfo::setupBigBuilding(const ModelInfoTable& models) {
+void SimpleModelInfo::setupBigBuilding(const RelatedModels& models) {
     if (loddistances_[0] > 300.f && atomics_[2] == nullptr) {
         isbigbuilding_ = true;
         findRelatedModel(models);
@@ -23,16 +23,29 @@ void SimpleModelInfo::setupBigBuilding(const ModelInfoTable& models) {
     }
 }
 
-void SimpleModelInfo::findRelatedModel(const ModelInfoTable& models) {
-    for (const auto& model : models) {
-        if (model.second.get() == this) continue;
-        const auto& othername = model.second->name;
-        if (othername.size() <= 3 || name.size() <= 3) continue;
-        if (othername.substr(3) == name.substr(3)) {
-            related_ = static_cast<SimpleModelInfo*>(model.second.get());
-            break;
+void SimpleModelInfo::findRelatedModel(const RelatedModels& models) {
+    if (auto model = models.find(*this)) {
+        related_ = static_cast<SimpleModelInfo*>(model);
+    }
+}
+
+RelatedModels::RelatedModels(const ModelInfoTable& models) {
+    for (const auto& [id, model] : models) {
+        if (model->name.size() <= 3) continue;
+        auto& two = models_[std::string_view(model->name).substr(3)];
+        if (!two[0]) {
+            two[0] = model.get();
+        } else if (!two[1]) {
+            two[1] = model.get();
         }
     }
+}
+
+BaseModelInfo* RelatedModels::find(const BaseModelInfo& of) const {
+    if (of.name.size() <= 3) return nullptr;
+    const auto it = models_.find(std::string_view(of.name).substr(3));
+    if (it == models_.end()) return nullptr;
+    return it->second[it->second[0] == &of ? 1 : 0];
 }
 
 BaseModelInfo::BaseModelInfo(ModelDataType type) : type_(type) {

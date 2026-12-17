@@ -227,6 +227,9 @@ public:
 
     uint16_t findModelObject(const std::string model);
 
+    /// For findModelObject(): hash of the lower-case name and ID, sorted.
+    std::vector<std::pair<uint32_t, ModelID>> modelNames;
+
     template <class T>
     T* findModelInfo(ModelID id) {
         auto f = modelinfo.find(id);
