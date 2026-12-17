@@ -1,7 +1,7 @@
 From c9073ac91fba5bb22933b90c6324b6b728753f4b Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 00:16:35 +0100
-Subject: [PATCH 12/47] Build without Boost (RW_NO_BOOST)
+Subject: [PATCH 12/48] Build without Boost (RW_NO_BOOST)
 
 rwengine used Boost only for iequals: now a local ASCII helper, in
 every build. rwgame's argument parser and INI config, with

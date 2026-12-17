@@ -481,7 +481,9 @@ SDL_AudioDeviceID SDL_OpenAudioDevice(const char*, int, const SDL_AudioSpec* des
         *obtained = *desired;
         obtained->freq = TPK_AUDIO_SAMPLE_RATE;
     }
-    tpk_audio_set_volume(40);
+    // RW_VOLUME in the file "autoplay": a soft test run.
+    const char* volume = std::getenv("RW_VOLUME");
+    tpk_audio_set_volume(volume ? std::atoi(volume) : 40);
     if (tpk_audio_start(audio_fill) != ESP_OK) {
         std::snprintf(gError, sizeof(gError), "tpk_audio_start failed");
         return 0;

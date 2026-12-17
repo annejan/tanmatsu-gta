@@ -1,7 +1,7 @@
 From fefc6740782933bfb69a458ff72c50651fcf240a Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 05:56:52 +0100
-Subject: [PATCH 46/47] The second core draws the world while the first ticks
+Subject: [PATCH 46/48] The second core draws the world while the first ticks
  it
 
 Build 24, by turns in one run: 7 to 17% less time a frame in seven of eight blocks, in traffic 162 to 146 ms.

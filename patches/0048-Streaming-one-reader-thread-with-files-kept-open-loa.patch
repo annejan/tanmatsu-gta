@@ -1,0 +1,1619 @@
+From 45effd55c498ac25215243fb3eb2b9afdc5d38bf Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 13:12:55 +0100
+Subject: [PATCH 48/48] Streaming: one reader thread with files kept open,
+ loads by urgency, a faster radar
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/CMakeLists.txt                   |   2 +
+ rwcore/gl/SoftInUse.hpp                 |  48 ++++++
+ rwcore/gl/TextureData.hpp               |  61 ++++++-
+ rwcore/gl/gen_gl_stub.py                |   6 +-
+ rwcore/gl/gl_stub.c                     |   3 +-
+ rwcore/loaders/LoaderDFF.cpp            |   7 +
+ rwcore/loaders/LoaderTXD.cpp            |  81 +++++----
+ rwcore/platform/FileIndex.cpp           |  24 ++-
+ rwcore/platform/FileIndex.hpp           |   7 +
+ rwcore/platform/ReadAhead.cpp           | 179 ++++++++++++++++++++
+ rwcore/platform/ReadAhead.hpp           |  73 +++++++++
+ rwcore/rw/StreamTimes.hpp               |  72 ++++++++
+ rwengine/src/data/CollisionModel.hpp    |   3 +
+ rwengine/src/engine/GameData.cpp        |   4 +
+ rwengine/src/engine/Streamer.cpp        | 208 ++++++++++++++++++++----
+ rwengine/src/engine/Streamer.hpp        |  51 +++++-
+ rwengine/src/loaders/LoaderCOL.cpp      |  29 ++--
+ rwengine/src/objects/InstanceObject.cpp |   3 +
+ rwengine/src/objects/InstanceObject.hpp |   2 +
+ rwengine/src/render/MapRenderer.cpp     |  73 ++++++---
+ rwengine/src/render/SoftRenderer.cpp    |   6 +
+ rwengine/src/render/SoftRenderer.hpp    |   1 +
+ rwgame/RWGame.cpp                       |  10 ++
+ 23 files changed, 839 insertions(+), 114 deletions(-)
+ create mode 100644 rwcore/platform/ReadAhead.cpp
+ create mode 100644 rwcore/platform/ReadAhead.hpp
+ create mode 100644 rwcore/rw/StreamTimes.hpp
+
+diff --git a/rwcore/CMakeLists.txt b/rwcore/CMakeLists.txt
+index 91f2699d..797da74a 100644
+--- a/rwcore/CMakeLists.txt
++++ b/rwcore/CMakeLists.txt
+@@ -19,6 +19,8 @@ add_library(rwcore
+     platform/FileHandle.hpp
+     platform/FileIndex.hpp
+     platform/FileIndex.cpp
++    platform/ReadAhead.hpp
++    platform/ReadAhead.cpp
+ 
+     data/Clump.hpp
+     data/Clump.cpp
+diff --git a/rwcore/gl/SoftInUse.hpp b/rwcore/gl/SoftInUse.hpp
+index df0bd99e..3dac9e11 100644
+--- a/rwcore/gl/SoftInUse.hpp
++++ b/rwcore/gl/SoftInUse.hpp
+@@ -2,16 +2,31 @@
+ #define _LIBRW_SOFTINUSE_HPP_
+ 
+ #include <atomic>
++#include <cstdint>
++
++#include <rw/StreamTimes.hpp>
+ 
+ /**
+  * The software renderer can draw a frame on a second core while the world
+  * ticks. Whatever it reads (meshes, texels, the table of textures) has to wait
+  * for that frame before it goes away or changes.
++ *
++ * To wait costs time. Who has a lot to throw away can keep it instead: note
++ * lastQueued(), and destroy the things under a Safe once isOver() says that
++ * the pictures queued up to then are done.
+  */
+ struct SoftInUse {
+     /// Until the frame that is being drawn, if any, is done.
+     static void wait() {
++        if (busy().load(std::memory_order_acquire) && !safe()) {
++            StreamTimes::Scope time(StreamTimes::Wait);
++            finish()();
++        }
++    }
++    /// Also under a Safe: for what every picture reads.
++    static void waitAlways() {
+         if (busy().load(std::memory_order_acquire)) {
++            StreamTimes::Scope time(StreamTimes::Wait);
+             finish()();
+         }
+     }
+@@ -23,6 +38,39 @@ struct SoftInUse {
+         static void (*f)() = nullptr;
+         return f;
+     }
++
++    /// The pictures are numbered as they are queued. Game thread only.
++    static uint32_t& lastQueued() {
++        static uint32_t n = 0;
++        return n;
++    }
++    static uint32_t& lastDone() {
++        static uint32_t n = 0;
++        return n;
++    }
++    static bool isOver(uint32_t queued) {
++        return int32_t(lastDone() - queued) >= 0;
++    }
++
++    /// While it lives, wait() does not wait: no picture that is queued or
++    /// being drawn uses what goes away.
++    class Safe {
++    public:
++        Safe() {
++            safe() = true;
++        }
++        ~Safe() {
++            safe() = false;
++        }
++        Safe(const Safe&) = delete;
++        Safe& operator=(const Safe&) = delete;
++    };
++
++private:
++    static bool& safe() {
++        static bool s = false;
++        return s;
++    }
+ };
+ 
+ #endif
+diff --git a/rwcore/gl/TextureData.hpp b/rwcore/gl/TextureData.hpp
+index 254d5b60..c376e432 100644
+--- a/rwcore/gl/TextureData.hpp
++++ b/rwcore/gl/TextureData.hpp
+@@ -5,6 +5,7 @@
+ #include <gl/gl_core_3_3.h>
+ #include <glm/vec2.hpp>
+ 
++#include <atomic>
+ #include <cstdint>
+ #include <memory>
+ #include <vector>
+@@ -18,7 +19,13 @@ class TextureData {
+ public:
+     TextureData(GLuint name, const glm::ivec2& dims, bool alpha)
+         : texName(name), size(dims), hasAlpha(alpha) {
+-        if (texName != 0) {
++        if (texName == 0) {
++            return;
++        }
++        if (Place* place = find(texName, 0)) {
++            place->texture.store(this, std::memory_order_relaxed);
++            place->name.store(texName, std::memory_order_release);
++        } else {
+             SoftInUse::wait();
+             registry()[texName] = this;
+         }
+@@ -26,7 +33,13 @@ public:
+ 
+     ~TextureData() {
+         SoftInUse::wait();
+-        if (texName != 0) {
++        Place* place = texName != 0 ? find(texName, texName) : nullptr;
++        if (place) {
++            if (place->texture.load(std::memory_order_relaxed) == this) {
++                place->name.store(0, std::memory_order_relaxed);
++            }
++        } else if (texName != 0) {
++            SoftInUse::waitAlways();
+             auto& r = registry();
+             auto it = r.find(texName);
+             if (it != r.end() && it->second == this) {
+@@ -72,21 +85,61 @@ public:
+     /// Bytes held by the CPU texel copies of all live textures.
+     static std::size_t cpuBytesTotal() {
+         std::size_t n = 0;
+-        for (const auto& kv : registry()) {
+-            const auto& c = kv.second->cpu;
++        auto add = [&n](const TextureData& t) {
++            const auto& c = t.cpu;
+             n += c.indices.size() + (c.palette.size() + c.pixels.size()) * 4;
++        };
++        for (GLuint i = 0; i < kTable; ++i) {
++            const Place& place = table()[i];
++            if (place.name.load(std::memory_order_relaxed)) {
++                add(*place.texture.load(std::memory_order_relaxed));
++            }
++        }
++        for (const auto& kv : registry()) {
++            add(*kv.second);
+         }
+         return n;
+     }
+ 
+     /// The TextureData that owns a GL texture name, or null.
+     static TextureData* lookup(GLuint name) {
++        if (name == 0) {
++            return nullptr;
++        }
++        if (const Place* place = find(name, name)) {
++            return place->texture.load(std::memory_order_relaxed);
++        }
+         auto& r = registry();
+         auto it = r.find(name);
+         return it == r.end() ? nullptr : it->second;
+     }
+ 
+ private:
++    /// By name, for the drawing core to read while the game adds textures. The
++    /// names count up, so a place is taken only when a texture outlives some
++    /// thousands of others. Then it gets one of a few more, far from the first:
++    /// those that stay were loaded one after the other. Without a free one it
++    /// goes to the registry.
++    struct Place {
++        std::atomic<GLuint> name{0};
++        std::atomic<TextureData*> texture{nullptr};
++    };
++    static constexpr GLuint kTable = 4096;
++    static Place* table() {
++        static const auto places = std::make_unique<Place[]>(kTable);
++        return places.get();
++    }
++    /// Of the places where a texture of this name may be, the one that holds
++    /// this now (0: a free one).
++    static Place* find(GLuint name, GLuint holds) {
++        for (GLuint i = 0; i < 16; ++i) {
++            Place& place = table()[(name + i * 1021) % kTable];
++            if (place.name.load(std::memory_order_acquire) == holds) {
++                return &place;
++            }
++        }
++        return nullptr;
++    }
+     static std::unordered_map<GLuint, TextureData*>& registry() {
+         static std::unordered_map<GLuint, TextureData*> r;
+         return r;
+diff --git a/rwcore/gl/gen_gl_stub.py b/rwcore/gl/gen_gl_stub.py
+index 6d3c8c12..9dac9890 100644
+--- a/rwcore/gl/gen_gl_stub.py
++++ b/rwcore/gl/gen_gl_stub.py
+@@ -16,10 +16,13 @@ funcs = re.findall(
+     r'extern\s+(.+?)\s*\(CODEGEN_FUNCPTR \*_ptrc_(\w+)\)\((.*?)\);', header)
+ exts = re.findall(r'extern int (ogl_ext_\w+);', header)
+ 
+-GEN = {'glGenTextures', 'glGenBuffers', 'glGenVertexArrays',
++GEN = {'glGenBuffers', 'glGenVertexArrays',
+        'glGenFramebuffers', 'glGenRenderbuffers', 'glGenQueries',
+        'glGenSamplers', 'glGenTransformFeedbacks', 'glGenProgramPipelines'}
+ SPECIAL = {
++    # Counted apart: a short list of numbers for the textures' table, and
++    # those of one model in the order it has them.
++    'glGenTextures': 'GLsizei i; for (i = 0; i < n; ++i) textures[i] = ++rw_gl_stub_textures;',
+     'glCreateShader': 'return ++rw_gl_stub_names;',
+     'glCreateProgram': 'return ++rw_gl_stub_names;',
+     'glGetShaderiv': '*params = (pname == GL_COMPILE_STATUS) ? GL_TRUE : 0;',
+@@ -49,6 +52,7 @@ SPECIAL = {
+ out = ['/* Generated by gen_gl_stub.py from gl_core_3_3.h. Do not edit. */',
+        '#include <stdlib.h>', '#include <string.h>', '#include "gl_core_3_3.h"',
+        '', 'static GLuint rw_gl_stub_names = 0;',
++       'static GLuint rw_gl_stub_textures = 0;',
+        'static GLint rw_gl_stub_viewport[4] = {0, 0, 0, 0};',
+        'static void* rw_gl_stub_scratch(size_t n) {',
+        '    static void* p = NULL;', '    static size_t cap = 0;',
+diff --git a/rwcore/gl/gl_stub.c b/rwcore/gl/gl_stub.c
+index 2b488850..58475649 100644
+--- a/rwcore/gl/gl_stub.c
++++ b/rwcore/gl/gl_stub.c
+@@ -4,6 +4,7 @@
+ #include "gl_core_3_3.h"
+ 
+ static GLuint rw_gl_stub_names = 0;
++static GLuint rw_gl_stub_textures = 0;
+ static GLint rw_gl_stub_viewport[4] = {0, 0, 0, 0};
+ static void* rw_gl_stub_scratch(size_t n) {
+     static void* p = NULL;
+@@ -649,7 +650,7 @@ static void CODEGEN_FUNCPTR stub_glDrawArrays(GLenum mode, GLint first, GLsizei
+ void (CODEGEN_FUNCPTR *_ptrc_glDrawArrays)(GLenum mode, GLint first, GLsizei count) = stub_glDrawArrays;
+ static void CODEGEN_FUNCPTR stub_glDrawElements(GLenum mode, GLsizei count, GLenum type, const void * indices) { (void)mode; (void)count; (void)type; (void)indices; }
+ void (CODEGEN_FUNCPTR *_ptrc_glDrawElements)(GLenum mode, GLsizei count, GLenum type, const void * indices) = stub_glDrawElements;
+-static void CODEGEN_FUNCPTR stub_glGenTextures(GLsizei n, GLuint * textures) { GLsizei i; for (i = 0; i < n; ++i) textures[i] = ++rw_gl_stub_names; }
++static void CODEGEN_FUNCPTR stub_glGenTextures(GLsizei n, GLuint * textures) { GLsizei i; for (i = 0; i < n; ++i) textures[i] = ++rw_gl_stub_textures; }
+ void (CODEGEN_FUNCPTR *_ptrc_glGenTextures)(GLsizei n, GLuint * textures) = stub_glGenTextures;
+ static GLboolean CODEGEN_FUNCPTR stub_glIsTexture(GLuint texture) { (void)texture; return 0; }
+ GLboolean (CODEGEN_FUNCPTR *_ptrc_glIsTexture)(GLuint texture) = stub_glIsTexture;
+diff --git a/rwcore/loaders/LoaderDFF.cpp b/rwcore/loaders/LoaderDFF.cpp
+index 1ceedee8..89aae326 100644
+--- a/rwcore/loaders/LoaderDFF.cpp
++++ b/rwcore/loaders/LoaderDFF.cpp
+@@ -214,6 +214,12 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
+         headerPtr += sizeof(glm::vec3);
+     }
+ 
++#ifdef RW_NO_GL
++    // The software renderer has no use for normals.
++    if ((geom->flags & 16) == 16) {
++        headerPtr += sizeof(glm::vec3) * numVerts;
++    }
++#else
+     if ((geom->flags & 16) == 16) {
+         for (size_t v = 0; v < numVerts; ++v) {
+             verts[v].normal = bit_cast<glm::vec3>(*headerPtr);
+@@ -233,6 +239,7 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
+             C.normal = normal;
+         }
+     }
++#endif
+ 
+     // Process the geometry child sections
+     for (auto chunkID = geomStream.getNextChunk(); chunkID != 0;
+diff --git a/rwcore/loaders/LoaderTXD.cpp b/rwcore/loaders/LoaderTXD.cpp
+index 1574f0b8..c9bb8f17 100644
+--- a/rwcore/loaders/LoaderTXD.cpp
++++ b/rwcore/loaders/LoaderTXD.cpp
+@@ -49,23 +49,18 @@ static bool halveCpuTexels() {
+     return half;
+ }
+ 
+-template <typename T>
+-static void halve(std::vector<T>& texels, int& w, int& h) {
++/// 2 when only every other texel of each row and column is kept, else 1. Makes
++/// w and h the size of what is kept.
++static int texelStep(int& w, int& h) {
+     if (!halveCpuTexels() || w < 64 || h < 64) {
+-        return;
++        return 1;
+     }
+-    const int hw = w / 2, hh = h / 2;
+-    for (int y = 0; y < hh; ++y) {
+-        for (int x = 0; x < hw; ++x) {
+-            texels[size_t(y) * hw + x] = texels[size_t(y) * 2 * w + x * 2];
+-        }
+-    }
+-    w = hw;
+-    h = hh;
+-    texels.resize(size_t(w) * h);
+-    texels.shrink_to_fit();
++    w /= 2;
++    h /= 2;
++    return 2;
+ }
+ 
++#ifndef RW_NO_GL
+ static
+ void processPalette(uint32_t* fullColor, RW::BinaryStreamSection& rootSection) {
+     uint8_t* dataBase = reinterpret_cast<uint8_t*>(
+@@ -80,6 +75,7 @@ void processPalette(uint32_t* fullColor, RW::BinaryStreamSection& rootSection) {
+         *(fullColor++) = palette[coldata[j]];
+     }
+ }
++#endif
+ 
+ static std::unique_ptr<TextureData> createTexture(
+     RW::BSTextureNative& texNative, RW::BinaryStreamSection& rootSection) {
+@@ -113,15 +109,17 @@ static std::unique_ptr<TextureData> createTexture(
+     cpu.height = texNative.height;
+ 
+     if (isPal8) {
++        glGenTextures(1, &textureName);
++#ifndef RW_NO_GL
+         std::vector<uint32_t> fullColor(texNative.width * texNative.height);
+ 
+         processPalette(fullColor.data(), rootSection);
+ 
+-        glGenTextures(1, &textureName);
+         glBindTexture(GL_TEXTURE_2D, textureName);
+         glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, texNative.width,
+                      texNative.height, 0, GL_RGBA, GL_UNSIGNED_BYTE,
+                      fullColor.data());
++#endif
+ 
+         // The software renderer keeps the indices and the palette.
+         const uint8_t* dataBase = reinterpret_cast<const uint8_t*>(
+@@ -129,13 +127,21 @@ static std::unique_ptr<TextureData> createTexture(
+             sizeof(RW::BSTextureNative) - 4);
+         const uint32_t* palette = reinterpret_cast<const uint32_t*>(dataBase);
+         const uint8_t* indices = dataBase + paletteSize + sizeof(uint32_t);
+-        cpu.indices.assign(indices, indices + size_t(cpu.width) * cpu.height);
++        const int step = texelStep(cpu.width, cpu.height);
++        cpu.indices.resize(size_t(cpu.width) * cpu.height);
+         // Most textures use 16 colours or fewer: keep only the entries up
+         // to the highest index used.
+-        const uint8_t top = cpu.indices.empty()
+-            ? 0 : *std::max_element(cpu.indices.begin(), cpu.indices.end());
++        uint8_t top = 0;
++        uint8_t* out = cpu.indices.data();
++        for (int y = 0; y < cpu.height; ++y) {
++            const uint8_t* row = indices + size_t(y) * step * texNative.width;
++            for (int x = 0; x < cpu.width; ++x) {
++                const uint8_t index = row[x * step];
++                top = std::max(top, index);
++                *out++ = index;
++            }
++        }
+         cpu.palette.assign(palette, palette + top + 1);
+-        halve(cpu.indices, cpu.width, cpu.height);
+     } else if (isFulc) {
+         auto coldata = rootSection.raw() + sizeof(RW::BSTextureNative);
+         coldata += sizeof(uint32_t);
+@@ -166,27 +172,30 @@ static std::unique_ptr<TextureData> createTexture(
+                      texNative.height, 0, format, type, coldata);
+ 
+         // The same texels as GL gets, as R G B A bytes.
+-        const size_t n = size_t(texNative.width) * texNative.height;
+-        std::vector<uint32_t>& cpuPixels = cpu.pixels;
+-        cpuPixels.resize(n);
++        const int step = texelStep(cpu.width, cpu.height);
++        cpu.pixels.resize(size_t(cpu.width) * cpu.height);
++        uint32_t* out = cpu.pixels.data();
+         const auto* src = reinterpret_cast<const uint8_t*>(coldata);
+-        if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
+-            for (size_t i = 0; i < n; ++i) {
+-                const uint16_t p = uint16_t(src[i * 2] | (src[i * 2 + 1] << 8));
+-                const uint32_t r = (p & 0x1F) * 255 / 31;
+-                const uint32_t g = ((p >> 5) & 0x1F) * 255 / 31;
+-                const uint32_t b = ((p >> 10) & 0x1F) * 255 / 31;
+-                const uint32_t a = (p & 0x8000) ? 255 : 0;
+-                cpuPixels[i] = r | (g << 8) | (b << 16) | (a << 24);
+-            }
+-        } else {  // BGRA bytes
+-            for (size_t i = 0; i < n; ++i) {
+-                const uint8_t* p = src + i * 4;
+-                cpuPixels[i] = uint32_t(p[2]) | (uint32_t(p[1]) << 8) |
+-                               (uint32_t(p[0]) << 16) | (uint32_t(p[3]) << 24);
++        for (int y = 0; y < cpu.height; ++y) {
++            const size_t row = size_t(y) * step * texNative.width;
++            if (type == GL_UNSIGNED_SHORT_1_5_5_5_REV) {
++                for (int x = 0; x < cpu.width; ++x) {
++                    const uint8_t* q = src + (row + size_t(x) * step) * 2;
++                    const uint16_t p = uint16_t(q[0] | (q[1] << 8));
++                    const uint32_t r = (p & 0x1F) * 255 / 31;
++                    const uint32_t g = ((p >> 5) & 0x1F) * 255 / 31;
++                    const uint32_t b = ((p >> 10) & 0x1F) * 255 / 31;
++                    const uint32_t a = (p & 0x8000) ? 255 : 0;
++                    *out++ = r | (g << 8) | (b << 16) | (a << 24);
++                }
++            } else {  // BGRA bytes
++                for (int x = 0; x < cpu.width; ++x) {
++                    const uint8_t* p = src + (row + size_t(x) * step) * 4;
++                    *out++ = uint32_t(p[2]) | (uint32_t(p[1]) << 8) |
++                             (uint32_t(p[0]) << 16) | (uint32_t(p[3]) << 24);
++                }
+             }
+         }
+-        halve(cpuPixels, cpu.width, cpu.height);
+     } else {
+         return getErrorTexture();
+     }
+diff --git a/rwcore/platform/FileIndex.cpp b/rwcore/platform/FileIndex.cpp
+index 21dd0c73..df3cc93d 100644
+--- a/rwcore/platform/FileIndex.cpp
++++ b/rwcore/platform/FileIndex.cpp
+@@ -6,6 +6,8 @@
+ 
+ #include "platform/DirectoryList.hpp"
+ #include "platform/FileHandle.hpp"
++#include "platform/ReadAhead.hpp"
++#include "rw/StreamTimes.hpp"
+ #include "rw/debug.hpp"
+ 
+ std::string FileIndex::normalizeFilePath(const std::string &filePath) {
+@@ -98,6 +100,7 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
+ 
+     const auto &indexedData = indexedDataPos->second;
+ 
++    StreamTimes::Scope time(StreamTimes::Read);
+     std::unique_ptr<char[]> data = nullptr;
+     size_t length = 0;
+ 
+@@ -110,7 +113,10 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
+         auto& loader = loaderPos->second;
+         const auto& file = loader.getAssetInfoByIndex(indexedData.assetIndex);
+         length = file.size * 2048;
+-        data = loader.loadToMemory(file);
++        data = ReadAhead::get().take(indexedData.path, size_t(file.offset) * 2048, length).memory;
++        if (!data) {
++            data = loader.loadToMemory(file);
++        }
+     } else {
+         std::ifstream dfile(indexedData.path, std::ios::binary);
+         if (!dfile.is_open()) {
+@@ -124,5 +130,21 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
+         dfile.read(data.get(), length);
+     }
+ 
++    ++StreamTimes::get().loads;
++    StreamTimes::get().bytes += length;
+     return {std::move(data), length};
+ }
++
++bool FileIndex::readAhead(const std::string &filePath) const {
++    const auto pos = indexedData_.find(normalizeFilePath(filePath));
++    if (pos == indexedData_.end() || pos->second.type != IndexedDataType::ARCHIVE) {
++        return true;
++    }
++    const auto loader = loaders_.find(pos->second.path);
++    if (loader == loaders_.end()) {
++        return true;
++    }
++    const auto &file = loader->second.getAssetInfoByIndex(pos->second.assetIndex);
++    return ReadAhead::get().ready(pos->second.path, size_t(file.offset) * 2048,
++                                  size_t(file.size) * 2048);
++}
+diff --git a/rwcore/platform/FileIndex.hpp b/rwcore/platform/FileIndex.hpp
+index 1b2cae6c..612c8d34 100644
+--- a/rwcore/platform/FileIndex.hpp
++++ b/rwcore/platform/FileIndex.hpp
+@@ -59,6 +59,13 @@ public:
+      */
+     FileContentsInfo openFile(const std::string &filePath);
+ 
++    /**
++     * Reads a file of an archive in the background; openFile() then has it at
++     * once. Returns true when it is there, or when there is nothing to wait
++     * for (no such file, or not one of an archive).
++     */
++    bool readAhead(const std::string &filePath) const;
++
+ private:
+     /**
+      * @brief Type of the indexed data.
+diff --git a/rwcore/platform/ReadAhead.cpp b/rwcore/platform/ReadAhead.cpp
+new file mode 100644
+index 00000000..94fc911d
+--- /dev/null
++++ b/rwcore/platform/ReadAhead.cpp
+@@ -0,0 +1,179 @@
++#include "platform/ReadAhead.hpp"
++
++#include <algorithm>
++#include <new>
++#include <thread>
++
++#ifdef RW_TANMATSU
++#include <esp_pthread.h>
++#endif
++
++#include "platform/FileHandle.hpp"
++
++namespace {
++constexpr std::size_t kSector = 512;
++}
++
++ReadAhead::Part readPart(std::ifstream& file, std::size_t offset, std::size_t size) {
++    const std::size_t from = offset & ~(kSector - 1);
++    const std::size_t count = offset + size - from;
++    ReadAhead::Part part;
++    part.memory = makeFileBuffer(count);
++    file.clear();
++    file.seekg(static_cast<std::streamoff>(from));
++    file.read(part.memory.get(), static_cast<std::streamsize>(count));
++    if (static_cast<std::size_t>(file.gcount()) == count) {
++        part.begin = part.memory.get() + (offset - from);
++    }
++    return part;
++}
++
++ReadAhead& ReadAhead::get() {
++    // Never destroyed: its thread runs to the end of the program.
++    static ReadAhead* r = new ReadAhead;
++    return *r;
++}
++
++ReadAhead::Entries::iterator ReadAhead::find(const std::string& path, std::size_t offset) {
++    return std::find_if(entries.begin(), entries.end(), [&](const auto& e) {
++        return e->offset == offset && e->path == path;
++    });
++}
++
++bool ReadAhead::ready(const std::string& path, std::size_t offset, std::size_t size) {
++    std::unique_lock<std::mutex> lock(mutex);
++    const auto it = find(path, offset);
++    if (it != entries.end()) {
++        (*it)->age = 0;
++        return (*it)->state == State::Ready;
++    }
++    if (bytes != 0 && bytes + size > kMostBytes) {
++        return false;
++    }
++    add(path, offset, size);
++    lock.unlock();
++    asked.notify_one();
++    return false;
++}
++
++ReadAhead::Entry* ReadAhead::add(const std::string& path, std::size_t offset, std::size_t size) {
++    start();
++    auto e = std::make_unique<Entry>();
++    e->path = path;
++    e->offset = offset;
++    e->size = size;
++    bytes += size;
++    entries.push_back(std::move(e));
++    return entries.back().get();
++}
++
++ReadAhead::Part ReadAhead::take(const std::string& path, std::size_t offset, std::size_t size) {
++    std::unique_lock<std::mutex> lock(mutex);
++    const auto it = find(path, offset);
++    Entry* const e = it != entries.end() ? it->get() : add(path, offset, size);
++    if (e->state != State::Ready) {
++        e->isUrgent = true;
++        asked.notify_one();
++        done.wait(lock, [e] { return e->state == State::Ready; });
++    }
++    Part part = std::move(e->part);
++    bytes -= e->size;
++    entries.erase(find(path, offset));
++    return part;
++}
++
++void ReadAhead::tick() {
++    std::lock_guard<std::mutex> lock(mutex);
++    entries.erase(std::remove_if(entries.begin(), entries.end(),
++                                 [this](const auto& e) {
++                                     if (++e->age <= kMostAge || e->state == State::Reading) {
++                                         return false;
++                                     }
++                                     bytes -= e->size;
++                                     return true;
++                                 }),
++                  entries.end());
++}
++
++void ReadAhead::start() {
++    if (isStarted) {
++        return;
++    }
++    isStarted = true;
++#ifdef RW_TANMATSU
++    // It mostly waits for the card: above the game, so that it gives the next
++    // read at once.
++    esp_pthread_cfg_t old, cfg = esp_pthread_get_default_config();
++    const bool hadOld = esp_pthread_get_cfg(&old) == ESP_OK;
++    cfg.stack_size = 6144;
++    cfg.prio = 6;
++    cfg.thread_name = "rw-read";
++    esp_pthread_set_cfg(&cfg);
++#endif
++    std::thread([this] { run(); }).detach();
++#ifdef RW_TANMATSU
++    if (!hadOld) {
++        old = esp_pthread_get_default_config();
++    }
++    esp_pthread_set_cfg(&old);
++#endif
++}
++
++void ReadAhead::run() {
++    // Nearly all comes from one archive and the collision files of the parts
++    // of the city around. They stay open: to open one takes far longer than to
++    // read from it (a search through directories, and on the badge a walk
++    // through the whole allocation table of the file).
++    struct Open {
++        std::string path;
++        std::ifstream file;
++        unsigned used = 0;
++    };
++    static constexpr unsigned kMostOpen = 7;
++    const auto open = std::make_unique<Open[]>(kMostOpen);
++    unsigned uses = 0;
++
++    std::unique_lock<std::mutex> lock(mutex);
++    for (;;) {
++        Entry* e = nullptr;
++        asked.wait(lock, [&] {
++            for (const auto& entry : entries) {
++                if (entry->state == State::Asked && (!e || (entry->isUrgent && !e->isUrgent))) {
++                    e = entry.get();
++                }
++            }
++            return e != nullptr;
++        });
++        e->state = State::Reading;  // now nobody else removes it
++        lock.unlock();
++
++        Open* from = &open[0];
++        for (unsigned i = 0; i < kMostOpen; ++i) {
++            if (open[i].path == e->path) {
++                from = &open[i];
++                break;
++            }
++            if (open[i].used < from->used) {
++                from = &open[i];
++            }
++        }
++        if (from->path != e->path) {
++            from->file.close();
++            from->file.clear();
++            from->file.open(e->path, std::ios::binary);
++            from->path = e->path;
++        }
++        from->used = ++uses;
++        Part part;
++        try {
++            part = readPart(from->file, e->offset, e->size);
++        } catch (const std::bad_alloc&) {
++            // No room: the game reads it itself when it needs it.
++        }
++
++        lock.lock();
++        e->part = std::move(part);
++        e->state = State::Ready;
++        done.notify_all();
++    }
++}
+diff --git a/rwcore/platform/ReadAhead.hpp b/rwcore/platform/ReadAhead.hpp
+new file mode 100644
+index 00000000..af7e26f7
+--- /dev/null
++++ b/rwcore/platform/ReadAhead.hpp
+@@ -0,0 +1,73 @@
++#ifndef _LIBRW_READAHEAD_HPP_
++#define _LIBRW_READAHEAD_HPP_
++
++#include <condition_variable>
++#include <cstddef>
++#include <cstdint>
++#include <fstream>
++#include <memory>
++#include <mutex>
++#include <string>
++#include <vector>
++
++/**
++ * Reads parts of files in the background, so the data is there when the game
++ * wants it. The game thread asks and takes; one thread of its own reads.
++ * A part is known by its file and its place there.
++ */
++class ReadAhead {
++public:
++    /// Data of a part: size bytes from begin. memory owns them.
++    struct Part {
++        std::unique_ptr<char[]> memory;
++        const char* begin = nullptr;
++        explicit operator bool() const {
++            return begin != nullptr;
++        }
++    };
++
++    static ReadAhead& get();
++
++    /// True once the part is in memory. Else it is asked for, if there is
++    /// room, and kept for a while (see tick()).
++    bool ready(const std::string& path, std::size_t offset, std::size_t size);
++
++    /// The part, now: waits for it, before all others that were asked for.
++    /// Nothing when it can't be read.
++    Part take(const std::string& path, std::size_t offset, std::size_t size);
++
++    /// Parts that nobody asks for any more go after this many calls.
++    void tick();
++
++private:
++    static constexpr std::size_t kMostBytes = 1 << 20;
++    static constexpr unsigned kMostAge = 40;
++    enum class State { Asked, Reading, Ready };
++    struct Entry {
++        std::string path;
++        std::size_t offset, size;
++        unsigned age = 0;
++        State state = State::Asked;
++        bool isUrgent = false;
++        Part part;
++    };
++    using Entries = std::vector<std::unique_ptr<Entry>>;
++
++    ReadAhead() = default;
++    Entries::iterator find(const std::string& path, std::size_t offset);
++    Entry* add(const std::string& path, std::size_t offset, std::size_t size);
++    void start();
++    void run();
++
++    std::mutex mutex;
++    std::condition_variable asked, done;
++    Entries entries;  ///< in the order they were asked for
++    std::size_t bytes = 0;
++    bool isStarted = false;
++};
++
++/// Read size bytes at offset into memory that suits the SD card: the sectors
++/// are read whole, so the driver can take them all with one command.
++ReadAhead::Part readPart(std::ifstream& file, std::size_t offset, std::size_t size);
++
++#endif
+diff --git a/rwcore/rw/StreamTimes.hpp b/rwcore/rw/StreamTimes.hpp
+new file mode 100644
+index 00000000..e13d57f7
+--- /dev/null
++++ b/rwcore/rw/StreamTimes.hpp
+@@ -0,0 +1,72 @@
++#ifndef _LIBRW_STREAMTIMES_HPP_
++#define _LIBRW_STREAMTIMES_HPP_
++
++#include <chrono>
++
++/**
++ * Where the time of streaming goes. A part that starts inside another one
++ * stops the outer one's clock, so the parts add up to the whole. Only the game
++ * thread counts, and only between begin() and end().
++ */
++class StreamTimes {
++public:
++    enum Part { Scan, Free, Read, Texture, Model, Body, Wait, PartCount };
++    using Clock = std::chrono::steady_clock;
++
++    float ms[PartCount]{};
++    float worst = 0.f;  ///< the longest update, ms
++    int loads = 0;      ///< files read
++    int bodies = 0;     ///< instances that came in
++    std::size_t bytes = 0;
++
++    static StreamTimes& get() {
++        static StreamTimes t;
++        return t;
++    }
++
++    void begin() {
++        active = true;
++        first = mark = Clock::now();
++        part = Scan;
++    }
++    void end() {
++        change(Scan);
++        active = false;
++        const float all = std::chrono::duration<float, std::milli>(mark - first).count();
++        if (all > worst) worst = all;
++    }
++    void clear() {
++        *this = StreamTimes{};
++    }
++
++    /// The clock runs for this part as long as the object lives.
++    class Scope {
++    public:
++        explicit Scope(Part p) : outer(get().part) {
++            get().change(p);
++        }
++        ~Scope() {
++            get().change(outer);
++        }
++        Scope(const Scope&) = delete;
++        Scope& operator=(const Scope&) = delete;
++
++    private:
++        Part outer;
++    };
++
++private:
++    void change(Part next) {
++        if (!active) return;
++        const auto now = Clock::now();
++        ms[part] += std::chrono::duration<float, std::milli>(now - mark).count();
++        mark = now;
++        part = next;
++    }
++
++    bool active = false;
++    Part part = Scan;
++    Clock::time_point first, mark;
++};
++
++#endif
+diff --git a/rwengine/src/data/CollisionModel.hpp b/rwengine/src/data/CollisionModel.hpp
+index bf0b2d93..16323148 100644
+--- a/rwengine/src/data/CollisionModel.hpp
++++ b/rwengine/src/data/CollisionModel.hpp
+@@ -71,6 +71,9 @@ struct CollisionModel {
+     /// about 3 MB, and only the ones near the player are in use.
+     /// Never null; empty if the file can't be read.
+     std::shared_ptr<Shapes> acquireShapes();
++    /// Read them in the background; true when acquireShapes() has not to wait
++    /// for the file any more.
++    bool readShapesAhead() const;
+ 
+ private:
+     std::weak_ptr<Shapes> shapes;
+diff --git a/rwengine/src/engine/GameData.cpp b/rwengine/src/engine/GameData.cpp
+index 4bf35e8d..5b6894d8 100644
+--- a/rwengine/src/engine/GameData.cpp
++++ b/rwengine/src/engine/GameData.cpp
+@@ -1,5 +1,7 @@
+ #include "engine/GameData.hpp"
+ 
++#include <rw/StreamTimes.hpp>
++
+ 
+ #include <algorithm>
+ #include <cctype>
+@@ -416,6 +418,7 @@ TextureArchive GameData::loadTextureArchive(const std::string& name) {
+ 
+     TextureArchive textures;
+ 
++    StreamTimes::Scope time(StreamTimes::Texture);
+     TextureLoader l;
+     if (!l.loadFromMemory(file, textures)) {
+         logger->error("Data", "Error loading txd: " + name);
+@@ -544,6 +547,7 @@ bool GameData::loadModel(ModelID model) {
+                                   std::to_string(model) + " [" + name + "]");
+         return false;
+     }
++    StreamTimes::Scope time(StreamTimes::Model);
+     auto m = dffLoader.loadFromMemory(file);
+     if (!m) {
+         logger->error("Data",
+diff --git a/rwengine/src/engine/Streamer.cpp b/rwengine/src/engine/Streamer.cpp
+index e25115ac..c03a5b37 100644
+--- a/rwengine/src/engine/Streamer.cpp
++++ b/rwengine/src/engine/Streamer.cpp
+@@ -2,11 +2,17 @@
+ 
+ #include <algorithm>
+ #include <cctype>
++#include <chrono>
++#include <cmath>
+ #include <cstdlib>
+ 
+ #include <glm/glm.hpp>
+ 
++#include <platform/ReadAhead.hpp>
++#include <rw/StreamTimes.hpp>
++
+ #include "core/Logger.hpp"
++#include "data/CollisionModel.hpp"
+ #include "data/ModelData.hpp"
+ #include "engine/GameData.hpp"
+ #include "engine/GameWorld.hpp"
+@@ -19,6 +25,16 @@ constexpr float kRescanDistance = 4.f;
+ /// An instance is released beyond radius * kReleaseFactor + kReleaseMargin.
+ constexpr float kReleaseFactor = 1.1f;
+ constexpr float kReleaseMargin = 10.f;
++/// A focus that moved farther than this between two updates is elsewhere.
++constexpr float kJumpDistance = 30.f;
++/// What has to be there at once: bodies within this distance, and all within
++/// this part of their radius.
++constexpr float kNearBody = 35.f;
++constexpr float kNearPart = 0.7f;
++/// Files to read in the background while one is made into a model.
++constexpr std::size_t kReadBefore = 12;
++/// Files that are not there yet, before an update stops looking.
++constexpr std::size_t kMostNotReady = 12;
+ 
+ std::string lower(std::string s) {
+     std::transform(s.begin(), s.end(), s.begin(), ::tolower);
+@@ -33,6 +49,9 @@ Streamer::Streamer(GameWorld* world) : world(world) {
+     if (const char* s = std::getenv("RW_STREAMBUDGET")) {
+         loadBudget = static_cast<std::size_t>(std::atoi(s));
+     }
++    if (const char* s = std::getenv("RW_STREAMAHEAD")) {
++        ahead = std::atoi(s) != 0;
++    }
+ }
+ 
+ void Streamer::add(InstanceObject* instance) {
+@@ -40,8 +59,10 @@ void Streamer::add(InstanceObject* instance) {
+     if (!model) {
+         return;
+     }
+-    index[instance] = entries.size();
+-    entries.push_back({instance, model, streamRadius(model)});
++    instance->streamIndex_ = static_cast<int>(entries.size());
++    entries.push_back({instance, model});
++    places.emplace_back(instance->getPosition(), streamRadius(model));
++    needsScan = true;
+     models[model].streamedInstances++;
+     stats.registered = entries.size();
+ }
+@@ -56,11 +77,11 @@ float Streamer::streamRadius(SimpleModelInfo* model) const {
+ }
+ 
+ bool Streamer::changeModel(InstanceObject* instance, SimpleModelInfo* model) {
+-    auto it = index.find(instance);
+-    if (it == index.end() || !model) {
++    if (instance->streamIndex_ < 0 || !model) {
+         return false;
+     }
+-    auto& e = entries[it->second];
++    const auto i = static_cast<std::size_t>(instance->streamIndex_);
++    auto& e = entries[i];
+     const bool wasResident = e.resident;
+     if (wasResident) {
+         release(e);
+@@ -68,7 +89,8 @@ bool Streamer::changeModel(InstanceObject* instance, SimpleModelInfo* model) {
+     models[e.model].streamedInstances--;
+     instance->setModelInfoDeferred(model);
+     e.model = model;
+-    e.radius = streamRadius(model);
++    places[i].w = streamRadius(model);
++    needsScan = true;
+     models[model].streamedInstances++;
+     if (wasResident) {
+         makeResident(e);
+@@ -77,50 +99,88 @@ bool Streamer::changeModel(InstanceObject* instance, SimpleModelInfo* model) {
+ }
+ 
+ void Streamer::remove(InstanceObject* instance) {
+-    auto it = index.find(instance);
+-    if (it == index.end()) {
++    if (instance->streamIndex_ < 0) {
+         return;
+     }
+-    const std::size_t i = it->second;
++    const auto i = static_cast<std::size_t>(instance->streamIndex_);
+     if (entries[i].resident) {
+         release(entries[i]);
+     }
+     models[entries[i].model].streamedInstances--;
+-    index.erase(it);
++    instance->streamIndex_ = -1;
+     if (i != entries.size() - 1) {
+         entries[i] = entries.back();
+-        index[entries[i].instance] = i;
++        places[i] = places.back();
++        entries[i].instance->streamIndex_ = static_cast<int>(i);
+     }
+     entries.pop_back();
++    places.pop_back();
++    needsScan = true;
+     stats.registered = entries.size();
+ }
+ 
+ void Streamer::update(const glm::vec3& focus, bool force) {
+     stats.loadsThisUpdate = 0;
+-    if (!force && stats.pendingLoads == 0 &&
+-        glm::distance(focus, lastFocus) < kRescanDistance) {
++    if (!discarded.empty()) {
++        destroyDiscarded();
++    }
++    const float movedBy = glm::distance(focus, lastFocus);
++    const bool rescan = force || needsScan || movedBy >= kRescanDistance;
++    if (!rescan && wanted.empty()) {
+         return;
+     }
++    auto& times = StreamTimes::get();
++    times.begin();
++    if (rescan) {
++        scan(focus);
++    }
++    // At a new place all must be there at once.
++    if (!ahead || force || movedBy > kJumpDistance) {
++        loadAll();
++    } else {
++        loadSome(focus, rescan);
++    }
++    stats.pendingLoads = wanted.size();
++    times.end();
++}
++
++void Streamer::scan(const glm::vec3& focus) {
+     lastFocus = focus;
++    needsScan = false;
++    wanted.clear();
++    soon.clear();
+ 
+     // Release first, so memory is free before the loads.
+-    std::vector<std::pair<float, std::size_t>> wanted;
+-    for (std::size_t i = 0; i < entries.size(); ++i) {
+-        auto& e = entries[i];
+-        const float d = glm::distance(focus, e.instance->getPosition());
+-        if (e.resident) {
+-            if (d > e.radius * kReleaseFactor + kReleaseMargin) {
++    for (std::size_t i = 0; i < places.size(); ++i) {
++        const glm::vec4& p = places[i];
++        glm::vec3 to = glm::vec3(p) - focus;
++        if (p.w > 0.f) {
++            const float d2 = glm::dot(to, to);
++            const float far = p.w * kReleaseFactor + kReleaseMargin;
++            if (d2 < p.w * p.w) {
++                wanted.emplace_back(std::sqrt(d2) / p.w, i);
++            } else if (ahead && d2 < far * far) {
++                soon.emplace_back(std::sqrt(d2) / p.w, i);
++            }
++        } else if (p.w < 0.f) {
++            auto& e = entries[i];
++            if (e.instance->dynamics) {  // the physics may have moved it
++                to = e.instance->getPosition() - focus;
++            }
++            const float leave = -p.w * kReleaseFactor + kReleaseMargin;
++            if (glm::dot(to, to) > leave * leave) {
+                 release(e);
+             }
+-        } else if (d < e.radius) {
+-            wanted.emplace_back(d / e.radius, i);
+         }
+     }
+-
+     // Nearest (relative to its own radius) first.
+     std::sort(wanted.begin(), wanted.end());
++    std::sort(soon.begin(), soon.end());
++}
++
++void Streamer::loadAll() {
+     std::size_t n = wanted.size();
+-    if (loadBudget != 0 && !force) {
++    if (loadBudget != 0) {
+         // The budget counts model loads; instances of loaded models are free.
+         std::size_t loads = 0;
+         for (std::size_t k = 0; k < wanted.size(); ++k) {
+@@ -131,10 +191,72 @@ void Streamer::update(const glm::vec3& focus, bool force) {
+             }
+         }
+     }
++    // The next ones are read while this one is made.
++    std::size_t asked = 0;
+     for (std::size_t k = 0; k < n; ++k) {
++        if (ahead) {
++            for (asked = std::max(asked, k); asked < std::min(n, k + kReadBefore); ++asked) {
++                filesReady(entries[wanted[asked].second]);
++            }
++        }
+         makeResident(entries[wanted[k].second]);
+     }
+-    stats.pendingLoads = wanted.size() - n;
++    wanted.erase(wanted.begin(), wanted.begin() + static_cast<std::ptrdiff_t>(n));
++}
++
++void Streamer::loadSome(const glm::vec3& focus, bool isNew) {
++    using Clock = std::chrono::steady_clock;
++    const auto start = Clock::now();
++    bool hasTime = true;
++    std::size_t left = 0, notReady = 0;
++    for (const auto& w : wanted) {
++        auto& e = entries[w.second];
++        const glm::vec4& p = places[w.second];
++        const glm::vec3 to = glm::vec3(p) - focus;
++        const float d2 = glm::dot(to, to);
++        // Ground and walls close by, and what is well inside its distance.
++        const bool isUrgent = (e.model->getCollision() && d2 < kNearBody * kNearBody) ||
++                              d2 < p.w * p.w * kNearPart * kNearPart;
++        // Without time left there is no need to know; and the first few that
++        // are not there tell enough, the files come in this order.
++        if (isUrgent || (hasTime && notReady < kMostNotReady &&
++                         (filesReady(e) || (++notReady, false)))) {
++            makeResident(e);
++            hasTime = std::chrono::duration<float, std::milli>(Clock::now() - start).count() <
++                      timeBudget;
++        } else {
++            wanted[left++] = w;
++        }
++    }
++    wanted.resize(left);
++    // Asking costs time too: when the list is new, and now and then for what
++    // had no room.
++    if (isNew || ++updates % 4 == 0) {
++        for (const auto& w : soon) {
++            filesReady(entries[w.second]);
++        }
++        ReadAhead::get().tick();
++    }
++}
++
++bool Streamer::filesReady(const Entry& e) const {
++    auto& index = world->data->index;
++    bool all = true;
++    if (!e.model->isLoaded()) {
++        const auto failed = models.find(e.model);
++        if (failed != models.end() && failed->second.failed) {
++            return true;
++        }
++        const auto slot = lower(e.model->textureslot);
++        if (world->data->textureSlots.count(slot) == 0) {
++            all = index.readAhead(slot + ".txd");
++        }
++        all = index.readAhead(e.model->name + ".dff") && all;
++    }
++    if (auto collision = e.model->getCollision()) {
++        all = collision->readShapesAhead() && all;
++    }
++    return all;
+ }
+ 
+ void Streamer::makeResident(Entry& e) {
+@@ -142,15 +264,25 @@ void Streamer::makeResident(Entry& e) {
+     if (!e.model->isLoaded()) {
+         return;  // load failed: try again on the next scan
+     }
+-    e.instance->streamIn();
++    {
++        StreamTimes::Scope time(StreamTimes::Body);
++        ++StreamTimes::get().bodies;
++        e.instance->streamIn();
++    }
+     e.resident = true;
++    auto& radius = places[static_cast<std::size_t>(e.instance->streamIndex_)].w;
++    radius = -std::abs(radius);
+     models[e.model].residentInstances++;
+     stats.resident++;
+ }
+ 
+ void Streamer::release(Entry& e) {
++    StreamTimes::Scope time(StreamTimes::Free);
+     e.instance->streamOut();
+     e.resident = false;
++    places[static_cast<std::size_t>(e.instance->streamIndex_)] = glm::vec4(
++        e.instance->getPosition(),
++        std::abs(places[static_cast<std::size_t>(e.instance->streamIndex_)].w));
+     stats.resident--;
+     auto& ms = models[e.model];
+     if (--ms.residentInstances == 0) {
+@@ -199,6 +331,7 @@ void Streamer::releaseModel(SimpleModelInfo* model) {
+     if (model->getReferenceCount() > ms.streamedInstances) {
+         return;
+     }
++    discarded.push_back({SoftInUse::lastQueued(), model->getModel(), {}});
+     model->unload();
+     ms.ownedByStreamer = false;
+     stats.modelsLoaded--;
+@@ -218,12 +351,31 @@ void Streamer::releaseSlotIfUnused(const std::string& slot) {
+     }
+     // Materials point into the slot: keep it while any loaded model,
+     // streamed or not, takes its textures from it.
+-    for (auto& [id, info] : world->data->modelinfo) {
+-        if (info->isLoaded() && lower(info->textureslot) == slot) {
++    if (slotUsers.empty()) {
++        for (auto& [id, info] : world->data->modelinfo) {
++            slotUsers[lower(info->textureslot)].push_back(info.get());
++        }
++    }
++    for (auto info : slotUsers[slot]) {
++        if (info->isLoaded()) {
+             return;
+         }
+     }
+-    world->data->textureSlots.erase(slot);
++    auto textures = world->data->textureSlots.find(slot);
++    if (textures != world->data->textureSlots.end()) {
++        discarded.push_back({SoftInUse::lastQueued(), nullptr, std::move(textures->second)});
++        world->data->textureSlots.erase(textures);
++    }
+     slotOwned.erase(owned);
+     stats.slotsLoaded--;
+ }
++
++void Streamer::destroyDiscarded() {
++    // In the order they came, so the first that must wait ends it.
++    std::size_t n = 0;
++    while (n < discarded.size() && SoftInUse::isOver(discarded[n].lastPicture)) {
++        ++n;
++    }
++    SoftInUse::Safe noPictureUsesThem;
++    discarded.erase(discarded.begin(), discarded.begin() + static_cast<std::ptrdiff_t>(n));
++}
+diff --git a/rwengine/src/engine/Streamer.hpp b/rwengine/src/engine/Streamer.hpp
+index 547cbd71..77e6d6f3 100644
+--- a/rwengine/src/engine/Streamer.hpp
++++ b/rwengine/src/engine/Streamer.hpp
+@@ -3,14 +3,22 @@
+ 
+ #include <cstddef>
+ #include <string>
++#include <utility>
+ #include <unordered_map>
+ #include <vector>
+ 
+ #include <glm/geometric.hpp>
+ #include <glm/vec3.hpp>
++#include <glm/vec4.hpp>
++
++#include <cstdint>
++
++#include <gl/TextureData.hpp>
++#include <rw/forward.hpp>
+ 
+ class GameWorld;
+ class InstanceObject;
++class BaseModelInfo;
+ class SimpleModelInfo;
+ 
+ /**
+@@ -42,6 +50,12 @@ public:
+     /// Unregister an instance that is being destroyed.
+     void remove(InstanceObject* instance);
+ 
++    /// A registered instance is somewhere else now.
++    void moved(int index, const glm::vec3& position) {
++        auto& p = places[static_cast<std::size_t>(index)];
++        p = glm::vec4(position, p.w);
++    }
++
+     /**
+      * @brief Bring instances in range in and release those out of range.
+      * @param focus the camera or player position.
+@@ -75,15 +89,27 @@ public:
+     float physicsRadius = 60.f;
+     /// Models made resident per update, nearest first; 0 means no limit.
+     std::size_t loadBudget = 0;
++    /// Read files in the background before they are needed, and let what is
++    /// not near wait for them (RW_STREAMAHEAD=0: load all in range at once).
++    bool ahead = true;
++    /// With ahead: no more new instances in an update after this many ms,
++    /// except near ones.
++    float timeBudget = 8.f;
+ 
+ private:
+     struct Entry {
+         InstanceObject* instance;
+         SimpleModelInfo* model;
+-        float radius;  ///< stream in within this distance
+         bool resident = false;
+     };
+ 
++    /// What went out of range while the second core may still draw it.
++    struct Discarded {
++        uint32_t lastPicture;  ///< the last one that may show it
++        ClumpPtr model;
++        TextureArchive textures;
++    };
++
+     struct ModelState {
+         int residentInstances = 0;  ///< resident streamed instances
+         int streamedInstances = 0;  ///< registered streamed instances
+@@ -97,10 +123,31 @@ private:
+     void acquireModel(SimpleModelInfo* model);
+     void releaseModel(SimpleModelInfo* model);
+     void releaseSlotIfUnused(const std::string& slot);
++    void destroyDiscarded();
++    void scan(const glm::vec3& focus);
++    /// Make all that is wanted resident, or the most urgent and those that
++    /// are ready.
++    void loadAll();
++    void loadSome(const glm::vec3& focus, bool isNew);
++    /// All files for it are in memory; asks for those that are not.
++    bool filesReady(const Entry& e) const;
+ 
+     GameWorld* world;
+     std::vector<Entry> entries;
+-    std::unordered_map<InstanceObject*, std::size_t> index;
++    /// Where each entry is, and within which distance it streams in, below
++    /// zero while it is resident. Apart from the entries: a scan goes through
++    /// all of them, and the memory of the instances is slow to reach.
++    std::vector<glm::vec4> places;
++    std::vector<Discarded> discarded;
++    /// In range and not resident at the last scan, nearest first (distance as
++    /// a part of the radius, entry).
++    std::vector<std::pair<float, std::size_t>> wanted;
++    /// A little farther: they come in range soon.
++    std::vector<std::pair<float, std::size_t>> soon;
++    unsigned updates = 0;
++    bool needsScan = false;  ///< entries changed: wanted is out of date
++    /// All models that take their textures from a slot.
++    std::unordered_map<std::string, std::vector<BaseModelInfo*>> slotUsers;
+     std::unordered_map<SimpleModelInfo*, ModelState> models;
+     std::unordered_map<std::string, int> slotModels;  ///< loaded models per slot
+     std::unordered_map<std::string, bool> slotOwned;
+diff --git a/rwengine/src/loaders/LoaderCOL.cpp b/rwengine/src/loaders/LoaderCOL.cpp
+index e06eb91d..4310870d 100644
+--- a/rwengine/src/loaders/LoaderCOL.cpp
++++ b/rwengine/src/loaders/LoaderCOL.cpp
+@@ -9,8 +9,11 @@
+ 
+ #include <glm/glm.hpp>
+ 
++#include <rw/StreamTimes.hpp>
+ #include <rw/debug.hpp>
+ 
++#include <platform/ReadAhead.hpp>
++
+ #include "data/CollisionModel.hpp"
+ 
+ constexpr uint32_t kCollMagic = 0x4C4C4F43;
+@@ -127,25 +130,14 @@ std::shared_ptr<CollisionModel::Shapes> CollisionModel::acquireShapes() {
+         return loaded;
+     }
+ 
+-    // Models near each other come from the same few files: keep the last one
+-    // open. Only the game thread creates physics bodies.
+-    static std::shared_ptr<const std::string> openName;
+-    static std::ifstream openFile;
+-    if (openName != file || !openFile) {
+-        openFile.close();
+-        openFile.clear();
+-        openFile.open(file->c_str(), std::ios_base::binary);
+-        openName = file;
+-    }
+-
+-    std::vector<char> buffer(shapesSize);
+-    openFile.seekg(shapesOffset);
+-    openFile.read(buffer.data(), buffer.size());
++    StreamTimes::Scope time(StreamTimes::Read);
++    const auto part = ReadAhead::get().take(*file, shapesOffset, shapesSize);
+     try {
+-        if (!openFile) {
++        if (!part) {
+             throw std::runtime_error("can't read " + *file);
+         }
+-        Reader in(buffer.data(), buffer.size());
++        StreamTimes::Scope parse(StreamTimes::Body);
++        Reader in(part.begin, shapesSize);
+         readShapes(in, *loaded);
+     } catch (const std::runtime_error& e) {
+         RW_ERROR("Collision of " << name << ": " << e.what());
+@@ -154,6 +146,11 @@ std::shared_ptr<CollisionModel::Shapes> CollisionModel::acquireShapes() {
+     return loaded;
+ }
+ 
++bool CollisionModel::readShapesAhead() const {
++    return !file || !shapes.expired() ||
++           ReadAhead::get().ready(*file, shapesOffset, shapesSize);
++}
++
+ bool LoaderCOL::load(const std::string& path) {
+     std::ifstream file(path.c_str(), std::ios_base::binary);
+     if (!file.is_open()) {
+diff --git a/rwengine/src/objects/InstanceObject.cpp b/rwengine/src/objects/InstanceObject.cpp
+index 6ee891ec..23531d3b 100644
+--- a/rwengine/src/objects/InstanceObject.cpp
++++ b/rwengine/src/objects/InstanceObject.cpp
+@@ -236,6 +236,9 @@ void InstanceObject::setPosition(const glm::vec3& pos) {
+         atomic_->getFrame()->setTranslation(pos);
+     }
+     GameObject::setPosition(pos);
++    if (streamIndex_ >= 0) {
++        engine->streamer->moved(streamIndex_, pos);
++    }
+ }
+ 
+ void InstanceObject::setRotation(const glm::quat& r) {
+diff --git a/rwengine/src/objects/InstanceObject.hpp b/rwengine/src/objects/InstanceObject.hpp
+index be9cb715..f83e57db 100644
+--- a/rwengine/src/objects/InstanceObject.hpp
++++ b/rwengine/src/objects/InstanceObject.hpp
+@@ -24,6 +24,8 @@ class InstanceObject final : public GameObject {
+     bool active_ = false;  // in GameWorld::activeInstances
+     bool ticked_ = false;  // in GameWorld::tickedInstances
+     int changeAtomic = -1;
++    int streamIndex_ = -1;  // in the Streamer's table
++    friend class Streamer;
+ 
+     /**
+      * The Atomic instance for this object
+diff --git a/rwengine/src/render/MapRenderer.cpp b/rwengine/src/render/MapRenderer.cpp
+index fec76f69..11cde8ce 100644
+--- a/rwengine/src/render/MapRenderer.cpp
++++ b/rwengine/src/render/MapRenderer.cpp
+@@ -327,13 +327,20 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
+         view, glm::vec3(glm::vec2(-1.f, 1.f) * mi.worldCenter, 0.f));
+     const glm::mat4 inverse = glm::inverse(view);
+ 
++    // Only the tiles that are on the screen are looked up: four at most for
++    // the radar.
+     soft::Texture tiles[MAP_BLOCK_SIZE];
+-    for (int m = 0; m < MAP_BLOCK_SIZE; ++m) {
+-        std::string name = std::string("radar") + (m < 10 ? "0" : "") +
+-                           std::to_string(m);
+-        SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name),
+-                                    tiles[m]);
+-    }
++    bool isKnown[MAP_BLOCK_SIZE]{};
++    auto tileAt = [&](int index) -> const soft::Texture& {
++        if (!isKnown[index]) {
++            isKnown[index] = true;
++            const std::string name = std::string("radar") + (index < 10 ? "0" : "") +
++                                     std::to_string(index);
++            SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name),
++                                        tiles[index]);
++        }
++        return tiles[index];
++    };
+ 
+     // The pixels to cover: the circle, or the whole screen for the map.
+     int x0 = 0, y0 = 0, x1 = rw, y1 = rh;
+@@ -344,27 +351,34 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
+         y0 = std::max(0, int(std::floor((mi.screenPosition.y - radius) * sy)));
+         y1 = std::min(rh, int(std::ceil((mi.screenPosition.y + radius) * sy)));
+     }
++    // The map is flat, so a step to the next pixel is the same step over it
++    // everywhere. In tiles, from the corner of the map.
++    const float stepX = inverse[0].x / (tileSize * sx), stepY = inverse[0].y / (tileSize * sx);
+     for (int y = y0; y < y1; ++y) {
+         const float wy = (float(y) + .5f) / sy;
++        int from = x0, to = x1;
++        if (mi.clipToSize) {
++            const float dy = wy - mi.screenPosition.y;
++            const float half2 = radius * radius - dy * dy;
++            if (half2 < 0.f) continue;
++            const float half = std::sqrt(half2);
++            from = std::max(x0, int(std::ceil((mi.screenPosition.x - half) * sx - .5f)));
++            to = std::min(x1, int(std::floor((mi.screenPosition.x + half) * sx - .5f)) + 1);
++        }
++        const glm::vec4 start = inverse * glm::vec4(.5f / sx, wy, 0.f, 1.f);
++        const float startX = start.x / tileSize + 4.f, startY = start.y / tileSize + 4.f;
+         uint16_t* row = fb + size_t(y) * size_t(rw);
+-        for (int x = x0; x < x1; ++x) {
+-            const float wx = (float(x) + .5f) / sx;
+-            if (mi.clipToSize) {
+-                const float dx = wx - mi.screenPosition.x;
+-                const float dy = wy - mi.screenPosition.y;
+-                if (dx * dx + dy * dy > radius * radius) continue;
+-            }
+-            const glm::vec4 m = inverse * glm::vec4(wx, wy, 0.f, 1.f);
+-            const float fx = m.x / tileSize + 4.f, fy = m.y / tileSize + 4.f;
+-            const int tx = int(std::floor(fx)), ty = int(std::floor(fy));
+-            if (tx < 0 || tx > 7 || ty < 0 || ty > 7) continue;
++        for (int x = from; x < to; ++x) {
++            const float fx = startX + float(x) * stepX, fy = startY + float(x) * stepY;
++            if (!(fx >= 0.f && fx < 8.f && fy >= 0.f && fy < 8.f)) continue;
++            const int tx = int(fx), ty = int(fy);
+             const int index = tx + ty * 8;
+             if (index >= MAP_BLOCK_SIZE) continue;
+-            const soft::Texture& t = tiles[index];
++            const soft::Texture& t = isKnown[index] ? tiles[index] : tileAt(index);
+             if (!t.width) continue;
+-            // GL samples at TexCoord * 0.99.
+-            const int u = std::min(t.width - 1, int((fx - float(tx)) * 0.99f * float(t.width)));
+-            const int v = std::min(t.height - 1, int((fy - float(ty)) * 0.99f * float(t.height)));
++            // GL samples at TexCoord * 0.99, so never past the last texel.
++            const int u = int((fx - float(tx)) * 0.99f * float(t.width));
++            const int v = int((fy - float(ty)) * 0.99f * float(t.height));
+             const uint32_t c = t.at(size_t(v) * size_t(t.width) + size_t(u));
+             const int a = int(c >> 24);
+             if (a == 0) continue;
+@@ -389,16 +403,25 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
+             const int dx1 = std::min(rw, int(std::ceil((mi.screenPosition.x + half) * sx)));
+             const int dy0 = std::max(0, int(std::floor((mi.screenPosition.y - half) * sy)));
+             const int dy1 = std::min(rh, int(std::ceil((mi.screenPosition.y + half) * sy)));
++            // The column of the disc for each pixel, the same in all rows.
++            std::vector<int> columns(size_t(std::max(0, dx1 - dx0)), -1);
++            for (int x = dx0; x < dx1; ++x) {
++                const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
++                if (fx >= 0.f && fx < 1.f) {
++                    columns[size_t(x - dx0)] = int(fx * 0.99f * float(disc.width));
++                }
++            }
+             for (int y = dy0; y < dy1; ++y) {
+                 const float fy = ((float(y) + .5f) / sy - mi.screenPosition.y) / (2.f * half) + .5f;
+                 if (fy < 0.f || fy >= 1.f) continue;
+                 const int v = std::min(disc.height - 1, int(fy * 0.99f * float(disc.height)));
+                 uint16_t* row = fb + size_t(y) * size_t(rw);
++                const size_t line = size_t(v) * size_t(disc.width);
+                 for (int x = dx0; x < dx1; ++x) {
+-                    const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
+-                    if (fx < 0.f || fx >= 1.f) continue;
+-                    const int u = std::min(disc.width - 1, int(fx * 0.99f * float(disc.width)));
+-                    const uint32_t c = disc.at(size_t(v) * size_t(disc.width) + size_t(u));
++                    const int u = columns[size_t(x - dx0)];
++                    if (u < 0) continue;
++                    const uint32_t c = disc.at(line + size_t(u)) & 0xFFFFFF;
++                    if (c == 0xFFFFFF) continue;
+                     const uint16_t d = row[x];
+                     const int r = ((d >> 11) << 3) * int(c & 0xFF) / 255;
+                     const int g = (((d >> 5) & 63) << 2) * int((c >> 8) & 0xFF) / 255;
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 320da445..912db647 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -29,6 +29,7 @@ SoftRenderer* inUse = nullptr;
+ 
+ void SoftRenderer::queue(World&& newWorld) {
+     next = std::move(newWorld);
++    nextNumber = ++SoftInUse::lastQueued();
+     hasNext = true;
+     inUse = this;
+     SoftInUse::finish() = [] { inUse->release(); };
+@@ -40,10 +41,12 @@ void SoftRenderer::start() {
+         return;
+     }
+     std::swap(world, next);
++    number = nextNumber;
+     hasNext = false;
+     if (!soft::Crew::hasSecond()) {
+         drawWorld();
+         isDrawn = true;
++        SoftInUse::lastDone() = number;
+         return;
+     }
+     isStarted = true;
+@@ -55,12 +58,14 @@ void SoftRenderer::join() {
+         soft::Crew::join();
+         isStarted = false;
+         isDrawn = true;
++        SoftInUse::lastDone() = number;
+     }
+ }
+ 
+ void SoftRenderer::release() {
+     join();
+     hasNext = false;
++    SoftInUse::lastDone() = SoftInUse::lastQueued();
+     SoftInUse::busy().store(false, std::memory_order_release);
+ }
+ 
+@@ -73,6 +78,7 @@ void SoftRenderer::finish() {
+         std::swap(world, next);
+         hasNext = false;
+         drawWorld();
++        SoftInUse::lastDone() = nextNumber;
+     }
+     isDrawn = false;
+     static const bool print = std::getenv("RW_SOFTSTATS") != nullptr;
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index 9033f153..871ccf8f 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -115,6 +115,7 @@ private:
+     /// Before something that a world may use goes away.
+     void release();
+     World world, next;
++    uint32_t number = 0, nextNumber = 0;  ///< of SoftInUse::lastQueued()
+     bool hasNext = false;    ///< next is to be drawn
+     bool isStarted = false;  ///< the second core draws world
+     bool isDrawn = false;    ///< world was started and is done, before finish()
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index 34dd1989..e9d9ce30 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -94,6 +94,16 @@ struct FrameSplit {
+                       ms[Render] / n, ms[Wait] / n, listMs / n, pixelMs / n, ms[Present] / n,
+                       triangles);
+         log.info("Frame", line);
++        auto& s = StreamTimes::get();
++        std::snprintf(line, sizeof(line),
++                      "in all: scan %.0f free %.0f read %.0f texture %.0f model %.0f "
++                      "body %.0f wait %.0f ms, worst %.0f; %d reads of %zu KB, %d instances",
++                      s.ms[StreamTimes::Scan], s.ms[StreamTimes::Free], s.ms[StreamTimes::Read],
++                      s.ms[StreamTimes::Texture], s.ms[StreamTimes::Model],
++                      s.ms[StreamTimes::Body], s.ms[StreamTimes::Wait], s.worst, s.loads,
++                      s.bytes >> 10, s.bodies);
++        log.info("Stream", line);
++        s.clear();
+         *this = FrameSplit{};
+     }
+ };
+-- 
+2.56.1
+

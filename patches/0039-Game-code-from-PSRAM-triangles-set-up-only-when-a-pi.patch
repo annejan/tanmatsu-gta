@@ -1,7 +1,7 @@
 From 3f14932b9a542b4a4db2ee88c9f19be216e619f4 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 03:51:22 +0100
-Subject: [PATCH 39/47] Game code from PSRAM; triangles set up only when a
+Subject: [PATCH 39/48] Game code from PSRAM; triangles set up only when a
  pixel shows
 
 The badge: all of OpenRW's and Bullet's code and constants are copied to PSRAM at the start, because a cache miss costs seven times more from flash (the method is tanmatsu-halflife's). Standing still 7.0 to 8.2 frames a second, a physics step 10 to 6.5 ms. The rasteriser: only a quarter of the waiting triangles draws a pixel, so a triangle waits as its three corners, and its attributes are worked out at its first visible row, in integers; 15% fewer instructions to draw a frame. RW_FRAMES stops a host run after so many frames, to compare builds.

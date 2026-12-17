@@ -114,7 +114,9 @@ static void fatal_message(const char* message) {
 static esp_err_t mount_sd_card(void) {
     esp_err_t err = ESP_FAIL;
     for (int attempt = 0; attempt < 3; attempt++) {
-        err = bsp_storage_mount(BSP_STORAGE_TYPE_SDCARD, RW_SD_MOUNT);
+        // The game keeps up to 7 files open to stream from, besides its archive,
+        // its sound and the log: more than the 10 of bsp_storage_mount().
+        err = bsp_storage_mount_advanced(BSP_STORAGE_TYPE_SDCARD, RW_SD_MOUNT, 18, false);
         if (err == ESP_OK) {
             return ESP_OK;
         }
