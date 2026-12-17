@@ -92,9 +92,9 @@ void game_task(void*) {
     setenv("RW_SOFT", "1", 0);
     setenv("RW_SOFTSIZE", "320x192", 0);  // the panel shows it 2.5 times as large
 
-    // A file "autoplay" next to the game data: the game plays its start
+    // A file "autoplay" in the folder of the logs: the game plays its start
     // itself, to measure a build with nobody at the badge.
-    if (FILE* f = std::fopen((gGameDir + "/autoplay").c_str(), "rb")) {
+    if (FILE* f = std::fopen("/sd/openrw/autoplay", "rb")) {
         std::fclose(f);
         setenv("RW_AUTOPLAY", "1", 0);
         ESP_LOGI(TAG, "autoplay");

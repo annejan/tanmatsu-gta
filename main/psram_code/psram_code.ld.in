@@ -1,0 +1,29 @@
+/*
+ * SPDX-FileCopyrightText: 2026 Anne Jan Brouwer
+ * SPDX-License-Identifier: GPL-3.0-or-later
+ *
+ * The code and constants of OpenRW, Bullet and the C library's maths, linked
+ * to run from rw_psram_area, an array in PSRAM (psram_code.c). fill_image.py
+ * puts their bytes in rw_psram_image, in flash, after the link;
+ * psram_code.c copies them at the start. The method is tanmatsu-halflife's
+ * (components/xash3d/hot), there for the busiest functions only.
+ *
+ * The section has to come before .flash.text: ESP-IDF links with
+ * --enable-non-contiguous-regions, and then the first output section that
+ * matches an input section gets it.
+ */
+SECTIONS
+{
+    .rw_psram rw_psram_area :
+    {
+        _rw_psram_start = ABSOLUTE(.);
+        *libopenrw.a:*(.text .text.* .rodata .rodata.* .srodata .srodata.*)
+        *libbullet.a:*(.text .text.* .rodata .rodata.* .srodata .srodata.*)
+        *libc.a:libm_*(.text .text.* .rodata .rodata.* .srodata .srodata.*)
+        . = ALIGN(128);
+        _rw_psram_end = ABSOLUTE(.);
+    }
+}
+INSERT BEFORE .flash.text;
+ASSERT(_rw_psram_start == rw_psram_area, "The code is not at rw_psram_area")
+ASSERT(_rw_psram_end - _rw_psram_start <= @RW_PSRAM_CODE_KB@ * 1024, "The code does not fit: make RW_PSRAM_CODE_KB bigger")

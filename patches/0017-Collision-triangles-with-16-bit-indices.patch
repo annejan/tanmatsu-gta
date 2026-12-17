@@ -1,7 +1,7 @@
 From f9fbf99fb10889ad72236b76bff9e869bc7a3da0 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 00:46:24 +0100
-Subject: [PATCH 17/38] Collision triangles with 16-bit indices
+Subject: [PATCH 17/39] Collision triangles with 16-bit indices
 
 GTA III's largest collision mesh has 879 vertices. uint16_t indices
 make a triangle 10 bytes instead of 16; Bullet reads them as PHY_SHORT
