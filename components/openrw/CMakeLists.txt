@@ -35,6 +35,7 @@ execute_process(COMMAND git -C ${RW} rev-parse --short HEAD
 configure_file(${RW}/rwgame/GitSHA1.cpp.in ${GEN}/GitSHA1.cpp @ONLY)
 
 set(port_srcs
+    port/rw_perf.cpp
     port/rw_tanmatsu.cpp
     port/sdl2_rw.cpp)
 
@@ -57,6 +58,10 @@ target_compile_definitions(${COMPONENT_LIB} PRIVATE
     RW_NO_GL RW_SOFT_AUDIO RW_NO_BOOST RW_TANMATSU RW_TICK_HZ=30
     RW_FAILED_CHECK_ACTION=0
     GLM_FORCE_PURE GLM_FORCE_RADIANS GLM_ENABLE_EXPERIMENTAL)
+
+if(RW_PERF)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE RW_PERF=1)
+endif()
 
 # rwgame's main() runs on the game task (port/rw_tanmatsu.cpp).
 set_property(SOURCE ${RW}/rwgame/main.cpp APPEND PROPERTY COMPILE_DEFINITIONS main=rwgame_main)

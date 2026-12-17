@@ -23,6 +23,7 @@
 #include "tpk_sdlog.h"
 
 #include "render/SoftRasterizer.hpp"
+#include "rw_perf.h"
 
 int rwgame_main(int argc, const char* argv[]);
 
@@ -57,7 +58,7 @@ SecondCore gSecond;
 void raster_task(void*) {
     for (;;) {
         xSemaphoreTake(gSecond.go, portMAX_DELAY);
-        gSecond.job(gSecond.arg);
+        rw_perf_run(gSecond.job, gSecond.arg);
         xSemaphoreGive(gSecond.done);
     }
 }
@@ -65,9 +66,11 @@ void raster_task(void*) {
 void on_both_cores(void (*job)(void*), void* arg) {
     gSecond.job = job;
     gSecond.arg = arg;
+    rw_perf_begin();
     xSemaphoreGive(gSecond.go);
-    job(arg);
+    rw_perf_run(job, arg);
     xSemaphoreTake(gSecond.done, portMAX_DELAY);
+    rw_perf_end(job);
 }
 
 void start_second_core() {
