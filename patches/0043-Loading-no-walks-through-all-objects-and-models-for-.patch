@@ -1,0 +1,296 @@
+From 83f0d36f7490a8b5d5cbc241c725f74f10d22053 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 04:37:47 +0100
+Subject: [PATCH 43/43] Loading: no walks through all objects and models for
+ each one
+
+Each new object looked for a free ID from the start of the whole map, each collision model and each building compared its name with all models, and each path node its place with all others. On the host 62.7 to 1.3 million cache misses for a start, 1.9 to 0.6 billion instructions.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/ai/AIGraph.cpp       | 10 ++++++----
+ rwengine/src/ai/AIGraph.hpp       |  4 ++++
+ rwengine/src/data/ModelData.cpp   | 31 +++++++++++++++++++++---------
+ rwengine/src/data/ModelData.hpp   | 16 ++++++++++++++--
+ rwengine/src/engine/GameData.cpp  | 32 +++++++++++++++++++++++++------
+ rwengine/src/engine/GameData.hpp  |  3 +++
+ rwengine/src/engine/GameWorld.cpp | 12 +++++++-----
+ rwengine/src/engine/GameWorld.hpp |  2 ++
+ 8 files changed, 84 insertions(+), 26 deletions(-)
+
+diff --git a/rwengine/src/ai/AIGraph.cpp b/rwengine/src/ai/AIGraph.cpp
+index 20f20e79..1a38c501 100644
+--- a/rwengine/src/ai/AIGraph.cpp
++++ b/rwengine/src/ai/AIGraph.cpp
+@@ -1,6 +1,7 @@
+ #include "ai/AIGraph.hpp"
+ 
+ #include <algorithm>
++#include <cmath>
+ #include <cstddef>
+ 
+ #include <glm/gtx/norm.hpp>
+@@ -26,10 +27,10 @@ void AIGraph::createPathNodes(const glm::vec3& position,
+         glm::vec3 nodePosition = position + (rotation * node.position);
+ 
+         if (node.type == PathNode::EXTERNAL) {
+-            for (auto& realNode : externalNodes) {
+-                auto d = glm::distance2(realNode->position, nodePosition);
+-                if (d < 1.f) {
+-                    pathNodes.push_back(realNode);
++            for (std::size_t i = 0; i < externalPositions.size(); ++i) {
++                const glm::vec3 d = externalPositions[i] - nodePosition;
++                if (std::abs(d.x) < 1.f && glm::dot(d, d) < 1.f) {
++                    pathNodes.push_back(externalNodes[i]);
+                     external = true;
+                     break;
+                 }
+@@ -56,6 +57,7 @@ void AIGraph::createPathNodes(const glm::vec3& position,
+ 
+             if (ptr->external) {
+                 externalNodes.push_back(ptr);
++                externalPositions.push_back(ptr->position);
+ 
+                 // Determine which grid cell this node falls into
+                 float lowerCoord = -(WORLD_GRID_SIZE) / 2.f;
+diff --git a/rwengine/src/ai/AIGraph.hpp b/rwengine/src/ai/AIGraph.hpp
+index bb27fc4c..d9b177ed 100644
+--- a/rwengine/src/ai/AIGraph.hpp
++++ b/rwengine/src/ai/AIGraph.hpp
+@@ -28,6 +28,10 @@ public:
+      */
+     std::vector<AIGraphNode*> externalNodes;
+ 
++    /// Their positions, close together in memory: createPathNodes() compares
++    /// thousands of nodes with all of them.
++    std::vector<glm::vec3> externalPositions;
++
+     /**
+      * Stores the external AI Grid Nodes organised by world grid cell
+      */
+diff --git a/rwengine/src/data/ModelData.cpp b/rwengine/src/data/ModelData.cpp
+index b00edd6c..c2c8d3cc 100644
+--- a/rwengine/src/data/ModelData.cpp
++++ b/rwengine/src/data/ModelData.cpp
+@@ -11,7 +11,7 @@ SimpleModelInfo::SimpleModelInfo(ModelDataType type) : BaseModelInfo(type) {
+ 
+ SimpleModelInfo::~SimpleModelInfo() = default;
+ 
+-void SimpleModelInfo::setupBigBuilding(const ModelInfoTable& models) {
++void SimpleModelInfo::setupBigBuilding(const RelatedModels& models) {
+     if (loddistances_[0] > 300.f && atomics_[2] == nullptr) {
+         isbigbuilding_ = true;
+         findRelatedModel(models);
+@@ -23,18 +23,31 @@ void SimpleModelInfo::setupBigBuilding(const ModelInfoTable& models) {
+     }
+ }
+ 
+-void SimpleModelInfo::findRelatedModel(const ModelInfoTable& models) {
+-    for (const auto& model : models) {
+-        if (model.second.get() == this) continue;
+-        const auto& othername = model.second->name;
+-        if (othername.size() <= 3 || name.size() <= 3) continue;
+-        if (othername.substr(3) == name.substr(3)) {
+-            related_ = static_cast<SimpleModelInfo*>(model.second.get());
+-            break;
++void SimpleModelInfo::findRelatedModel(const RelatedModels& models) {
++    if (auto model = models.find(*this)) {
++        related_ = static_cast<SimpleModelInfo*>(model);
++    }
++}
++
++RelatedModels::RelatedModels(const ModelInfoTable& models) {
++    for (const auto& [id, model] : models) {
++        if (model->name.size() <= 3) continue;
++        auto& two = models_[std::string_view(model->name).substr(3)];
++        if (!two[0]) {
++            two[0] = model.get();
++        } else if (!two[1]) {
++            two[1] = model.get();
+         }
+     }
+ }
+ 
++BaseModelInfo* RelatedModels::find(const BaseModelInfo& of) const {
++    if (of.name.size() <= 3) return nullptr;
++    const auto it = models_.find(std::string_view(of.name).substr(3));
++    if (it == models_.end()) return nullptr;
++    return it->second[it->second[0] == &of ? 1 : 0];
++}
++
+ BaseModelInfo::BaseModelInfo(ModelDataType type) : type_(type) {
+ }
+ 
+diff --git a/rwengine/src/data/ModelData.hpp b/rwengine/src/data/ModelData.hpp
+index ba55c8a4..155ff06d 100644
+--- a/rwengine/src/data/ModelData.hpp
++++ b/rwengine/src/data/ModelData.hpp
+@@ -12,6 +12,7 @@
+ #include <cstdint>
+ #include <memory>
+ #include <string>
++#include <string_view>
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <utility>
+@@ -112,6 +113,17 @@ private:
+ using ModelInfoTable =
+     std::unordered_map<ModelID, std::unique_ptr<BaseModelInfo>>;
+ 
++/// The first two models for each name without its first three letters: a
++/// building and its simple version for far away differ only there.
++class RelatedModels {
++public:
++    explicit RelatedModels(const ModelInfoTable& models);
++    BaseModelInfo* find(const BaseModelInfo& of) const;
++
++private:
++    std::unordered_map<std::string_view, std::array<BaseModelInfo*, 2>> models_;
++};
++
+ /// Models of doors and garage doors. Plain names in one function, not a
+ /// static set in this header: each file that included it built its own copy
+ /// of the set at start-up.
+@@ -242,12 +254,12 @@ public:
+     };
+ 
+     // Set up data for big building objects
+-    void setupBigBuilding(const ModelInfoTable& models);
++    void setupBigBuilding(const RelatedModels& models);
+     bool isBigBuilding() const {
+         return isbigbuilding_;
+     }
+ 
+-    void findRelatedModel(const ModelInfoTable& models);
++    void findRelatedModel(const RelatedModels& models);
+ 
+     float getLargestLodDistance() const {
+         return furthest_ != 0 ? loddistances_[furthest_ - 1]
+diff --git a/rwengine/src/engine/GameData.cpp b/rwengine/src/engine/GameData.cpp
+index 0e5d0020..4bf35e8d 100644
+--- a/rwengine/src/engine/GameData.cpp
++++ b/rwengine/src/engine/GameData.cpp
+@@ -41,6 +41,14 @@ bool iequalsAscii(const std::string& a, const std::string& b) {
+                       std::tolower(static_cast<unsigned char>(y));
+            });
+ }
++
++uint32_t hashLowerCase(const std::string& text) {
++    uint32_t hash = 2166136261u;  // FNV-1a
++    for (const char c : text) {
++        hash = (hash ^ uint32_t(std::tolower(static_cast<unsigned char>(c)))) * 16777619u;
++    }
++    return hash;
++}
+ }  // namespace
+ 
+ GameData::GameData(Logger* log, const std::filesystem::path& path)
+@@ -143,10 +151,11 @@ void GameData::loadLevelFile(const std::string& path) {
+         }
+     }
+ 
++    const RelatedModels related(modelinfo);
+     for (const auto& model : modelinfo) {
+         if (model.second->type() == ModelDataType::SimpleInfo) {
+             auto simple = static_cast<SimpleModelInfo*>(model.second.get());
+-            simple->setupBigBuilding(modelinfo);
++            simple->setupBigBuilding(related);
+         }
+     }
+ }
+@@ -164,11 +173,22 @@ void GameData::loadIDE(const std::string& path) {
+ }
+ 
+ uint16_t GameData::findModelObject(const std::string model) {
+-    auto defit = std::find_if(modelinfo.begin(), modelinfo.end(),
+-                              [&](const decltype(modelinfo)::value_type& d) {
+-                                  return iequalsAscii(d.second->name, model);
+-                              });
+-    if (defit != modelinfo.end()) return defit->first;
++    using Entry = std::pair<uint32_t, ModelID>;
++    auto before = [](const Entry& a, const Entry& b) { return a.first < b.first; };
++    if (modelNames.size() != modelinfo.size()) {
++        modelNames.clear();
++        modelNames.reserve(modelinfo.size());
++        for (const auto& [id, info] : modelinfo) {
++            modelNames.emplace_back(hashLowerCase(info->name), id);
++        }
++        // Stable: of two with one name, the first in the table counts.
++        std::stable_sort(modelNames.begin(), modelNames.end(), before);
++    }
++    const Entry wanted(hashLowerCase(model), 0);
++    for (auto it = std::lower_bound(modelNames.begin(), modelNames.end(), wanted, before);
++         it != modelNames.end() && it->first == wanted.first; ++it) {
++        if (iequalsAscii(modelinfo.at(it->second)->name, model)) return it->second;
++    }
+     return -1;
+ }
+ 
+diff --git a/rwengine/src/engine/GameData.hpp b/rwengine/src/engine/GameData.hpp
+index 73093264..c6d845c0 100644
+--- a/rwengine/src/engine/GameData.hpp
++++ b/rwengine/src/engine/GameData.hpp
+@@ -227,6 +227,9 @@ public:
+ 
+     uint16_t findModelObject(const std::string model);
+ 
++    /// For findModelObject(): hash of the lower-case name and ID, sorted.
++    std::vector<std::pair<uint32_t, ModelID>> modelNames;
++
+     template <class T>
+     T* findModelInfo(ModelID id) {
+         auto f = modelinfo.find(id);
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index 51f7011b..e4902a1c 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -465,12 +465,12 @@ Payphone* GameWorld::createPayphone(const glm::vec2 coord) {
+ void GameWorld::ObjectPool::insert(std::unique_ptr<GameObject> object) {
+     if (object->getGameObjectID() == 0) {
+         // Find the lowest free GameObjectID.
+-        GameObjectID availID = 1;
+-        for (auto& [id, objectPtr] : objects) {
+-            if (id == availID) availID++;
++        for (auto it = objects.lower_bound(firstFree);
++             it != objects.end() && it->first == firstFree; ++it) {
++            ++firstFree;
+         }
+ 
+-        object->setGameObjectID(availID);
++        object->setGameObjectID(firstFree);
+     }
+     objects[object->getGameObjectID()] = std::move(object);
+ }
+@@ -484,13 +484,15 @@ void GameWorld::ObjectPool::remove(GameObject* object) {
+     if (object) {
+         auto it = objects.find(object->getGameObjectID());
+         if (it != objects.end()) {
+-            it = objects.erase(it);
++            firstFree = std::min(firstFree, it->first);
++            objects.erase(it);
+         }
+     }
+ }
+ 
+ void GameWorld::ObjectPool::clear() {
+     objects.clear();
++    firstFree = 1;
+ }
+ 
+ GameWorld::ObjectPool& GameWorld::getTypeObjectPool(GameObject* object) {
+diff --git a/rwengine/src/engine/GameWorld.hpp b/rwengine/src/engine/GameWorld.hpp
+index a78d02f4..1b21c370 100644
+--- a/rwengine/src/engine/GameWorld.hpp
++++ b/rwengine/src/engine/GameWorld.hpp
+@@ -259,6 +259,8 @@ public:
+      */
+     struct ObjectPool {
+         std::map<GameObjectID, std::unique_ptr<GameObject>> objects;
++        /// Every ID below this one is taken.
++        GameObjectID firstFree = 1;
+ 
+         /**
+          * Allocates the game object a GameObjectID and inserts it into
+-- 
+2.56.1
+

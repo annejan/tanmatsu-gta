@@ -1,7 +1,7 @@
 From fe6b6bf81f8c1d1654abadedb87a944e24595ebd Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 04:03:37 +0100
-Subject: [PATCH 40/42] Soft renderer: light a vertex only when its triangle
+Subject: [PATCH 40/43] Soft renderer: light a vertex only when its triangle
  has a pixel
 
 Positions and reject codes come first; light, fog and texture coordinates wait until a triangle with the vertex covers a pixel that is not known to be hidden. 9% fewer instructions for a whole frame. The badge looks for the autoplay file in the folder of its logs.
