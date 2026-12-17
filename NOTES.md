@@ -167,6 +167,20 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 - JTAG on build 3's hang (broker, 01:10): cpu0 at _panic_handler, mcause 0x30000007 (store access fault), sp 0x4feffc10, below RAM (0x4ff00000); IRAM at esp_restart_noos overwritten; cpu1 still in the ROM after call_start_cpu1. My reading: a panic handler that faults on its own stack save moves sp down on every new entry, through RAM and IRAM, so sp and IRAM are results, not the cause. No function in the image has a frame above 2 KB (objdump scan). The first fault is still unknown. The broker got the badge back without a cold start: cleared the launcher's start selection (0x5010800c), gave cpu0 a stack and jumped to the ROM's software_reset.
 - Reading of builds 2 and 3: both died at a flash access early in start-up. The panic handler (flash, with cache512) and tpk_crashlog's `__wrap_esp_panic_handler` (flash, no IRAM_ATTR: port-kit src/tpk_crashlog.c:67) then panic again, which skips the wrapper's own loop guard. Not proven on the badge.
 
+- Build 13 (2026-12-17, 2,172,016 bytes, 34 pages): 320x192 picture (RW_SOFTSIZE, PPA times 2.5), hidden test on blocks of 16x16 pixels, the sea drawn last, cars spawn only on loaded ground (481 of them fell through the world in a minute before).
+- Build 13 run (01:55, the human watched): about 5 minutes, no crash. 4 to 7.8 fps; render 65 to 147 ms, one physics step 8 to 19 ms, three steps a frame. The human: "this looks a lot better", "the sound is perfect" (volume 10), "in later scenes the audio is gone". Cause: a scene advanced at most 0.1 s a frame, so at 5 fps it took twice as long as its sound.
+- Build 14 (2,173,168 bytes): cutscenes follow the music's time, scripts, characters and objects step once a frame instead of once per physics step, AutoPlay (host: RW_AUTOPLAY=1; badge: a file /sd/openrw/autoplay, build 14 itself looked in the wrong folder).
+- Build 14 run (02:30, the human drove a bit and quit from the menu): no crash. The human: "sound is going all the way now, great". Standing in the first mission 7.0 fps, driving 3.5 to 4.7 (physics 10 to 26 ms a step, three steps; stream 11 to 45 ms; render 103 to 145).
+- Build 15 (2,226,416 bytes): all code and constants of OpenRW, Bullet and libm run from PSRAM (main/psram_code/). Returned to the launcher before app_main, with no log: the copy ran as constructor(101), after libstdc++'s constructor for cin, which calls ctype<char>::do_widen(), an inline function that the linker had taken from OpenRW.
+- Build 16 (the same, the copy first of all constructors) run (02:59, nobody there): no crash, 5 minutes. Standing 8.2 fps (build 14: 7.0), a physics step 6.5 ms (10), cutscenes up to 11 fps, list 4 ms (6 to 9). Costs 1.06 MB of PSRAM.
+- Build 17 (2,227,664 bytes): rasteriser sets up a triangle only when a pixel shows, vertices are lit only then too. Host, test location, 500 frames: 47.5 to 37.6 million instructions a frame. ASan and UBSan clean.
+
+### How builds are compared without a person
+
+- Host: `RW_FRAMES=500 RW_FRAMETIME=0.1 RW_AUTOPLAY=1 RW_SOFTSIZE=320x192 tools/profile_host.sh OUT 900 -t`. Without the fixed number of frames two runs end at different places and cannot be compared: a rasteriser that cost 20 % more looked about equal.
+- Pictures: the same variables with `RW_SHOTS=dir` write every 20th frame, so two builds give the same frames. At the test location (-t) parked cars get random colours; in a new game (-n) the first 800 frames are the same in every run.
+- 20 physics steps a second instead of 30: cars jitter. It stays at 30.
+
 ## Badge protocol
 
 (not yet: no badge work so far)
@@ -214,3 +228,7 @@ Left in the heap after streaming (benchmark): textures 7.7 MB, Bullet 5.2 (4.2 o
 - Compare an inexact renderer change inside the real game: link a scratch build that draws each scene with the old and the new rasteriser and prints the PSNR. Source: build 11. Badge: no. Belongs: diagnostics.md, "Test on the host first".
 - __builtin_ctz is a library call (__ctzsi2) on the ESP32-P4: work out a texture's shift once, not per row. Source: objdump of build 11's first try. Badge: build only. Belongs: scaffold/toolchain.md.
 - A depth-tested span loop should skip hidden pixels on depth alone and set up the rest at the first visible one. Source: SoftRasterizer.cpp (build 10). Badge: no. Belongs: symptoms/6-slow.md.
+- With a whole C++ engine linked to run from PSRAM, the copy has to be the very first constructor: a function pointer in section ".init_array.00010". constructor(101) runs after libstdc++'s own (priority 90), and the linker may have taken inline functions that those call from the engine's objects. Check the _ZTV* tables in flash for PSRAM addresses. Source: main/psram_code/psram_code.c, build 15. Badge: yes. Belongs: symptoms/6-slow.md.
+- Cutscenes with their own sound file: let the scene's time follow the sound, not the sum of clamped frame times. A clamp of 0.1 s made scenes last twice as long as their sound at 5 fps, and the second half was silent. Source: RWGame::tickWorld, build 14. Badge: yes. Belongs: audio.md.
+- A software rasteriser that collects triangles: count how many of them draw a pixel before you optimise the pixel loop. Here 4,000 of 17,800; setting up only those saved more than a faster loop. Source: SoftRasterizer.cpp, build 17. Badge: not yet. Belongs: symptoms/6-slow.md.
+- Compare builds over a fixed number of frames with a fixed frame time, with a script that presses the keys. Source: RW_FRAMES, RW_FRAMETIME, rwgame/AutoPlay.cpp. Badge: yes (AutoPlay). Belongs: diagnostics.md, "Test on the host first".
