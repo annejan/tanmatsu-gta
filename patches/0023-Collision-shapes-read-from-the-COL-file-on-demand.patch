@@ -1,7 +1,7 @@
 From 38ae728129270f58cd07a66e2442923ddf72f2a9 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 02:14:09 +0100
-Subject: [PATCH 23/49] Collision shapes: read from the COL file on demand
+Subject: [PATCH 23/50] Collision shapes: read from the COL file on demand
 
 The COL files' spheres, boxes and meshes of the whole map took 3 MB, and
 the Bullet BVH of every model ever used stayed. Now a CollisionModel keeps

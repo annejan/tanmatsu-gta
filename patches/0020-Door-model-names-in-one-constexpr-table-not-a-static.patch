@@ -1,7 +1,7 @@
 From 256ad2997ef86adf3673c281f4e4cd77a8a630cd Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 13:33:59 +0100
-Subject: [PATCH 20/49] Door model names in one constexpr table, not a static
+Subject: [PATCH 20/50] Door model names in one constexpr table, not a static
  set in a header
 
 ModelData.hpp defined a static std::unordered_set of 33 strings, so each of

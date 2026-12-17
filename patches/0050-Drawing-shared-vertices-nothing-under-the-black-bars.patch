@@ -1,0 +1,905 @@
+From cb272595f8ffbd5032ef9099d3843c18386f2473 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 14:22:00 +0100
+Subject: [PATCH 50/50] Drawing: shared vertices, nothing under the black bars,
+ solid textures as solid
+
+A batch keeps each vertex once and a triangle as three numbers: a third less
+traffic to PSRAM. Rows that a cutscene's bars cover take no pixels. Textures
+whose alpha is all or nothing are drawn without mixing.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/gl/DrawBuffer.hpp               |   1 +
+ rwcore/gl/TextureData.hpp              |   5 +
+ rwcore/loaders/LoaderDFF.cpp           |   1 +
+ rwcore/loaders/LoaderTXD.cpp           |  23 ++++
+ rwengine/src/render/GameRenderer.cpp   |  12 +-
+ rwengine/src/render/ObjectRenderer.cpp |   9 ++
+ rwengine/src/render/OpenGLRenderer.hpp |   2 +
+ rwengine/src/render/SoftRasterizer.cpp | 159 +++++++++++++++----------
+ rwengine/src/render/SoftRasterizer.hpp |  83 ++++++++++---
+ rwengine/src/render/SoftRenderer.cpp   |  77 ++++++------
+ rwengine/src/render/SoftRenderer.hpp   |  14 +--
+ 11 files changed, 260 insertions(+), 126 deletions(-)
+
+diff --git a/rwcore/gl/DrawBuffer.hpp b/rwcore/gl/DrawBuffer.hpp
+index 52cbe353..f05eef89 100644
+--- a/rwcore/gl/DrawBuffer.hpp
++++ b/rwcore/gl/DrawBuffer.hpp
+@@ -72,6 +72,7 @@ public:
+         float origin[3] = {0.f, 0.f, 0.f};
+         float posScale = 1.f;  ///< position = origin + q * posScale
+         float uvScale = 1.f;   ///< uv = q * uvScale
++        bool faded = false;    ///< a vertex has an alpha below 255
+ 
+         std::size_t bytes() const {
+             return vertices.size() * sizeof(SoftVertex) +
+diff --git a/rwcore/gl/TextureData.hpp b/rwcore/gl/TextureData.hpp
+index c376e432..a0f1b600 100644
+--- a/rwcore/gl/TextureData.hpp
++++ b/rwcore/gl/TextureData.hpp
+@@ -61,6 +61,11 @@ public:
+         return hasAlpha;
+     }
+ 
++    /// What the alpha of the CPU texels comes to. Many textures that have room
++    /// for alpha are solid; others only have holes.
++    enum class Alpha : uint8_t { Solid, Holes, Graded };
++    Alpha alpha = Alpha::Graded;
++
+     static auto create(GLuint name, const glm::ivec2& size,
+                          bool transparent) {
+         return std::make_unique<TextureData>(name, size, transparent);
+diff --git a/rwcore/loaders/LoaderDFF.cpp b/rwcore/loaders/LoaderDFF.cpp
+index e0df5513..c2beb07a 100644
+--- a/rwcore/loaders/LoaderDFF.cpp
++++ b/rwcore/loaders/LoaderDFF.cpp
+@@ -372,6 +372,7 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
+             s.g = v.colour.g;
+             s.b = v.colour.b;
+             s.a = v.colour.a;
++            soft.faded |= v.colour.a != 255;
+         }
+         soft.indices.assign(icount, 0u);
+         for (auto &sg : geom->subgeom) {
+diff --git a/rwcore/loaders/LoaderTXD.cpp b/rwcore/loaders/LoaderTXD.cpp
+index c9bb8f17..d9921eaf 100644
+--- a/rwcore/loaders/LoaderTXD.cpp
++++ b/rwcore/loaders/LoaderTXD.cpp
+@@ -1,6 +1,7 @@
+ #include "loaders/LoaderTXD.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cctype>
+ #include <cstddef>
+ #include <cstdint>
+@@ -77,6 +78,27 @@ void processPalette(uint32_t* fullColor, RW::BinaryStreamSection& rootSection) {
+ }
+ #endif
+ 
++static TextureData::Alpha alphaOf(const TextureData::CpuTexels& cpu) {
++    bool holes = false, graded = false;
++    auto look = [&](uint32_t colour) {
++        // Less than 2 is not drawn, and 252 is all there for the renderer.
++        const uint32_t alpha = colour >> 24;
++        holes |= alpha < 2;
++        graded |= alpha >= 2 && alpha < 252;
++    };
++    if (!cpu.indices.empty()) {
++        std::array<bool, 256> used{};
++        for (const uint8_t i : cpu.indices) used[i] = true;
++        for (size_t i = 0; i < cpu.palette.size(); ++i) {
++            if (used[i]) look(cpu.palette[i]);
++        }
++    } else {
++        for (const uint32_t colour : cpu.pixels) look(colour);
++    }
++    return graded ? TextureData::Alpha::Graded
++                  : holes ? TextureData::Alpha::Holes : TextureData::Alpha::Solid;
++}
++
+ static std::unique_ptr<TextureData> createTexture(
+     RW::BSTextureNative& texNative, RW::BinaryStreamSection& rootSection) {
+     // TODO: Exception handling.
+@@ -249,6 +271,7 @@ static std::unique_ptr<TextureData> createTexture(
+     auto texture = TextureData::create(
+         textureName, {texNative.width, texNative.height}, transparent);
+     texture->cpu = std::move(cpu);
++    texture->alpha = alphaOf(texture->cpu);
+     return texture;
+ }
+ 
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 9b57ce8a..3b01ec5d 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -32,6 +32,8 @@
+ #include "render/VisualFX.hpp"
+ 
+ constexpr size_t skydomeSegments = 8, skydomeRows = 10;
++/// The part of the height that each black bar of a cutscene covers.
++constexpr float cinematicExperienceSize = 0.15f;
+ 
+ /// @todo collapse all of these into "VertPNC" etc.
+ struct ParticleVert {
+@@ -268,13 +270,16 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
+         const auto t0 = std::chrono::steady_clock::now();
+         RenderList renderList = createObjectRenderList(world);
+         // GL draws opaque far to near. Near to far lets the depth test
+-        // reject hidden pixels before their texel is read.
++        // reject hidden pixels before their texel is read. Things with holes
++        // come after the solid ones, so where both lie in one plane (a fence
++        // on a wall) the solid one stays first.
+         std::sort(renderList.begin(), renderList.end(),
+                   [](const Renderer::RenderInstruction& a,
+                      const Renderer::RenderInstruction& b) {
+                       const bool ao = a.drawInfo.blendMode == BlendMode::BLEND_NONE;
+                       const bool bo = b.drawInfo.blendMode == BlendMode::BLEND_NONE;
+                       if (ao != bo) return ao;
++                      if (ao && a.drawInfo.holes != b.drawInfo.holes) return b.drawInfo.holes;
+                       return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
+                   });
+         SoftRenderer::World queued;
+@@ -292,6 +297,10 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
+             });
+         queued.opaque = std::size_t(blended - first);
+         queued.list = std::move(renderList);
++        if ((world->state->isCinematic || world->state->currentCutscene) &&
++            !world->isPaused()) {
++            queued.bars = cinematicExperienceSize;
++        }
+         queued.waterHeights = world->data->waterHeights;
+         queued.waterTiles = world->data->realWater;
+         queued.waterTexture = world->data->findSlotTexture("particle", "water_old");
+@@ -700,7 +709,6 @@ void GameRenderer::drawRect(const glm::vec4& colour, TextureData* texture, glm::
+ }
+ 
+ void GameRenderer::renderLetterbox() {
+-    constexpr float cinematicExperienceSize = 0.15f;
+     if (auto* soft = soft2D()) {
+         const auto vp = glm::vec2(renderer->getViewport());
+         const float bar = vp.y * cinematicExperienceSize;
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index 3d44be0e..8635eacf 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -75,7 +75,16 @@ void ObjectRenderer::renderGeometry(Geometry* geom,
+                 auto tex = mat.textures[0].texture;
+                 if (tex) {
+                     if (tex->isTransparent()) {
++#ifdef RW_NO_GL
++                        // Solid things need no mixing, and what lies behind
++                        // them is left out. Pixels in holes are, too.
++                        using Alpha = TextureData::Alpha;
++                        isTransparent = tex->alpha == Alpha::Graded ||
++                                        geom->dbuff.soft.faded || !dp.depthWrite;
++                        dp.holes = !isTransparent && tex->alpha == Alpha::Holes;
++#else
+                         isTransparent = true;
++#endif
+                     }
+                     dp.textures = {{tex->getName()}};
+                 }
+diff --git a/rwengine/src/render/OpenGLRenderer.hpp b/rwengine/src/render/OpenGLRenderer.hpp
+index c5960abd..4b63229d 100644
+--- a/rwengine/src/render/OpenGLRenderer.hpp
++++ b/rwengine/src/render/OpenGLRenderer.hpp
+@@ -94,6 +94,8 @@ public:
+         Textures textures{};
+         /// Blending mode
+         BlendMode blendMode = BlendMode::BLEND_NONE;
++        /// Solid but for the holes in its texture (software renderer).
++        bool holes = false;
+         /// Depth
+         DepthMode depthMode = DepthMode::LESS;
+         /// Depth writing state
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index b7c47361..eb87f1f0 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -13,8 +13,8 @@
+ namespace soft {
+ 
+ namespace {
+-void attributes(const Vertex& v, float* out) {
+-    out[0] = v.invW;
++void attributes(const Point& p, const Shade& v, float* out) {
++    out[0] = p.invW;
+     out[1] = v.uOverW;
+     out[2] = v.vOverW;
+     out[3] = v.r;
+@@ -71,6 +71,9 @@ constexpr int kLightStep = 14;
+ constexpr float kFlat = float(1 << 20) / 32.f;
+ constexpr uint32_t kLightOne = 1u << (20 - kLightStep);
+ 
++/// A depth in front of everything.
++constexpr float kCovered = 1e30f;
++
+ // What drawBands() hands out. Static, so it sits in internal RAM on the
+ // badge; only one flush() runs at a time.
+ std::atomic<int> nextBand;
+@@ -130,6 +133,7 @@ void Batch::clear() {
+         return;
+     }
+     count = 0;
++    vertexCount = 0;
+     for (auto& bin : bins) bin.clear();
+     states.erase(states.begin(), states.end() - 1);
+ }
+@@ -142,6 +146,17 @@ void Batch::grow() {
+     capacity = more;
+ }
+ 
++void Batch::growVertices() {
++    const std::size_t more = std::min(kMaxVertices, std::max<std::size_t>(1024, vertexCapacity * 2));
++    std::unique_ptr<Point[]> morePoints(new Point[more]);
++    std::unique_ptr<Shade[]> moreShades(new Shade[more]);
++    std::copy(points.get(), points.get() + vertexCount, morePoints.get());
++    std::copy(shades.get(), shades.get() + vertexCount, moreShades.get());
++    points = std::move(morePoints);
++    shades = std::move(moreShades);
++    vertexCapacity = more;
++}
++
+ void Batch::setState(const State& st) {
+     WaitingState s;
+     s.st = st;
+@@ -207,11 +222,18 @@ Rasterizer::Rasterizer(int width, int height)
+     , clearColours(size_t(height)) {
+ }
+ 
+-void Rasterizer::clearRows(const uint16_t* rowColours) {
++void Rasterizer::clearRows(const uint16_t* rowColours, int coveredRows) {
+     std::copy(rowColours, rowColours + h, clearColours.begin());
+     clearWaiting = true;
+     // At once, not with the bands: maybeVisible() may come first.
+     std::fill(blocks.begin(), blocks.end(), Block{});
++    covered = coveredRows;
++    for (std::size_t i = 0; i < blocks.size(); ++i) {
++        const int top = int(i) / blocksPerBand * kBandRows;
++        if (std::min(h, top + kBandRows) <= covered || top >= h - covered) {
++            blocks[i].farthest = kCovered;
++        }
++    }
+     own.clear();
+ }
+ 
+@@ -316,11 +338,12 @@ bool Rasterizer::rescanHides(Block& block, int b, int band, float nearest) const
+     return true;
+ }
+ 
+-RW_ALWAYS_INLINE inline bool Rasterizer::bandHidden(const Waiting& t, int band, int b0,
++RW_ALWAYS_INLINE inline bool Rasterizer::bandHidden(const Point& a, const Point& b,
++                                                    const Point& c, int band, int b0,
+                                                     int b1) const {
+     // None of the triangle is nearer than its nearest corner. A little
+     // nearer, for the rounding in the rows.
+-    const float nearest = most(t.a.invW, t.b.invW, t.c.invW) * 1.001f;
++    const float nearest = most(a.invW, b.invW, c.invW) * 1.001f;
+     for (int b = b0; b <= b1; ++b) {
+         if (!blockHidden(blocks[size_t(band * blocksPerBand + b)], b, band, nearest)) {
+             return false;
+@@ -336,26 +359,34 @@ uint64_t Rasterizer::drawBand(int band, LitPalettes& palettes) const {
+             fillRow(fb.data() + size_t(y) * w, w, clearColours[size_t(y)]);
+         }
+         std::fill_n(zb.begin() + size_t(top) * w, size_t(bottom - top) * w, 0.f);
++        for (int y = top; y < bottom; ++y) {
++            if (y < covered || y >= h - covered) {
++                std::fill_n(zb.begin() + size_t(y) * w, w, kCovered);
++            }
++        }
+     }
+     uint64_t drawn = 0;
+     for (const Batch* batch : drawing) {
+         int current = -1;
+         WaitingState state;
++        const Point* const points = batch->points.get();
+         for (const uint16_t i : batch->bins[size_t(band)]) {
+-            const Waiting& t = batch->waiting[i];
+-            if (t.state != current) {
+-                current = t.state;
+-                state = batch->states[t.state];
++            const Waiting& waiting = batch->waiting[i];
++            const Point &a = points[waiting.a], &b = points[waiting.b], &c = points[waiting.c];
++            const int b0 = blockAt(least(a.x, b.x, c.x));
++            const int b1 = blockAt(most(a.x, b.x, c.x));
++            if (waiting.state != current) {
++                current = waiting.state;
++                state = batch->states[waiting.state];
+                 state.st.texture = &state.texture;
+             }
+-            const int b0 = blockAt(least(t.a.x, t.b.x, t.c.x));
+-            const int b1 = blockAt(most(t.a.x, t.b.x, t.c.x));
+-            if (state.st.depthTest && bandHidden(t, band, b0, b1)) {
++            if (state.st.depthTest && bandHidden(a, b, c, band, b0, b1)) {
+                 continue;
+             }
++            const Corners t{a, b, c, waiting, batch->shades.get()};
+             Triangle triangle(t);
+-            int yStart = std::max(top, firstRow(t.a.y));
+-            const int yEnd = std::min(bottom, firstRow(t.c.y));
++            int yStart = std::max(top, firstRow(a.y));
++            const int yEnd = std::min(bottom, firstRow(c.y));
+             if (state.st.depthTest) {
+                 // The plane tells more than the corners when it is large.
+                 if (b0 != b1 && bandHidden(triangle, band, b0, b1)) {
+@@ -390,7 +421,7 @@ uint64_t Rasterizer::drawBand(int band, LitPalettes& palettes) const {
+ }
+ 
+ bool Rasterizer::bandHidden(const Triangle& t, int band, int b0, int b1) const {
+-    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
++    const Point &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
+     const float corners = most(a.invW, b.invW, c.invW);
+     // And none is nearer than the plane at the block's nearest corner.
+     const float dzdx = t.dfdx[0], dzdy = t.dfdy[0];
+@@ -598,29 +629,24 @@ bool Batch::mayCover(const Point& v0, const Point& v1, const Point& v2) const {
+     return std::fabs(area) >= 1e-6f;
+ }
+ 
+-void Batch::add(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+-    const Vertex* a = &v0;
+-    const Vertex* b = &v1;
+-    const Vertex* c = &v2;
+-    if (a->y > b->y) std::swap(a, b);
+-    if (b->y > c->y) std::swap(b, c);
+-    if (a->y > b->y) std::swap(a, b);
++void Batch::add(uint16_t v0, uint16_t v1, uint16_t v2) {
++    uint16_t a = v0, b = v1, c = v2;
++    float ay = points[a].y, by = points[b].y, cy = points[c].y;
++    if (ay > by) std::swap(a, b), std::swap(ay, by);
++    if (by > cy) std::swap(b, c), std::swap(by, cy);
++    if (ay > by) std::swap(a, b), std::swap(ay, by);
+ 
+     // Rows whose centre lies in [a.y, c.y).
+-    const int yStart = std::max(0, firstRow(a->y));
+-    const int yEnd = std::min(h, firstRow(c->y));
+-    if (count >= capacity) {
+-        if (count >= kMaxTriangles) {
+-            return;  // the caller keeps batches far below this
+-        }
+-        grow();
+-    }
++    const int yStart = std::max(0, firstRow(ay));
++    const int yEnd = std::min(h, firstRow(cy));
++    if (count == capacity) grow();
+ 
+     const uint16_t index = uint16_t(count++);
+     Waiting& t = waiting[index];
+-    t.a = *a, t.b = *b, t.c = *c;
++    t.a = a, t.b = b, t.c = c;
+     t.state = uint16_t(states.size() - 1);
+-    t.alpha = v0.a == v1.a && v0.a == v2.a ? int16_t(clampByte(v0.a)) : int16_t(-1);
++    const float alpha = shades[a].a;
++    t.alpha = alpha == shades[b].a && alpha == shades[c].a ? int16_t(clampByte(alpha)) : int16_t(-1);
+ 
+     for (int band = yStart / kBandRows; band <= (yEnd - 1) / kBandRows; ++band) {
+         bins[size_t(band)].push_back(index);
+@@ -631,19 +657,20 @@ void Batch::add(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+ // planes. Float: the state, or the light, needs more than integerRows() does.
+ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+                                              const WaitingState& s) const {
+-    const int alpha = t.corners.alpha;
++    const int alpha = t.corners.alpha();
+     if (!s.plain || (s.st.blend == Blend::None ? alpha != 255 : alpha < 0)) {
+         return Planes::Float;
+     }
+-    const Vertex &v0 = t.corners.a, &v1 = t.corners.b, &v2 = t.corners.c;
++    const Point &v0 = t.corners.a, &v1 = t.corners.b, &v2 = t.corners.c;
++    const Shade &s0 = t.corners.shadeA(), &s1 = t.corners.shadeB(), &s2 = t.corners.shadeC();
+     const float inv = t.inv;
+     const float highest =
+-        most(most(v0.r, v0.g, v0.b), most(v1.r, v1.g, v1.b), most(v2.r, v2.g, v2.b));
++        most(most(s0.r, s0.g, s0.b), most(s1.r, s1.g, s1.b), most(s2.r, s2.g, s2.b));
+     const float change =
+-        most(most(std::fabs(v1.r - v0.r), std::fabs(v1.g - v0.g), std::fabs(v1.b - v0.b)),
+-             most(std::fabs(v2.r - v0.r), std::fabs(v2.g - v0.g), std::fabs(v2.b - v0.b)));
+-    const float fogMost = most(v0.fog, v1.fog, v2.fog);
+-    const float fogChange = fogMost - least(v0.fog, v1.fog, v2.fog);
++        most(most(std::fabs(s1.r - s0.r), std::fabs(s1.g - s0.g), std::fabs(s1.b - s0.b)),
++             most(std::fabs(s2.r - s0.r), std::fabs(s2.g - s0.g), std::fabs(s2.b - s0.b)));
++    const float fogMost = most(s0.fog, s1.fog, s2.fog);
++    const float fogChange = fogMost - least(s0.fog, s1.fog, s2.fog);
+     t.bright = highest > 255.f;
+     // Colour times 1 - fog is off by a quarter of this between the corners,
+     // and the limit for bright light holds for one amount of fog.
+@@ -678,15 +705,15 @@ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+     };
+ 
+     constexpr float kOne = float(1 << 20);
+-    const float clear0 = (1.f - v0.fog) * (kOne / 255.f);
+-    const float clear1 = (1.f - v1.fog) * (kOne / 255.f);
+-    const float clear2 = (1.f - v2.fog) * (kOne / 255.f);
++    const float clear0 = (1.f - s0.fog) * (kOne / 255.f);
++    const float clear1 = (1.f - s1.fog) * (kOne / 255.f);
++    const float clear2 = (1.f - s2.fog) * (kOne / 255.f);
+     constexpr float kSteep = float(1 << 26);
+     // A little up: rounding must not take a factor below 0.
+-    if (!plane(3, v0.r * clear0 + 1024.f, v1.r * clear1 + 1024.f, v2.r * clear2 + 1024.f, kSteep) ||
+-        !plane(4, v0.g * clear0 + 1024.f, v1.g * clear1 + 1024.f, v2.g * clear2 + 1024.f, kSteep) ||
+-        !plane(5, v0.b * clear0 + 1024.f, v1.b * clear1 + 1024.f, v2.b * clear2 + 1024.f, kSteep) ||
+-        !plane(7, v0.fog * kOne, v1.fog * kOne, v2.fog * kOne, kSteep)) {
++    if (!plane(3, s0.r * clear0 + 1024.f, s1.r * clear1 + 1024.f, s2.r * clear2 + 1024.f, kSteep) ||
++        !plane(4, s0.g * clear0 + 1024.f, s1.g * clear1 + 1024.f, s2.g * clear2 + 1024.f, kSteep) ||
++        !plane(5, s0.b * clear0 + 1024.f, s1.b * clear1 + 1024.f, s2.b * clear2 + 1024.f, kSteep) ||
++        !plane(7, s0.fog * kOne, s1.fog * kOne, s2.fog * kOne, kSteep)) {
+         return Planes::Float;
+     }
+     t.i0[6] = int32_t(255.f * (1.f - fogMost) * kOne);
+@@ -717,8 +744,8 @@ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+         return plane(slot, (c0 - whole) * scale, (c1 - whole) * scale, (c2 - whole) * scale,
+                      float(1 << 29));
+     };
+-    if (!texture(1, v0.uOverW * w0, v1.uOverW * w1, v2.uOverW * w2, float(s.texture.width)) ||
+-        !texture(2, v0.vOverW * w0, v1.vOverW * w1, v2.vOverW * w2, float(s.texture.height))) {
++    if (!texture(1, s0.uOverW * w0, s1.uOverW * w1, s2.uOverW * w2, float(s.texture.width)) ||
++        !texture(2, s0.vOverW * w0, s1.vOverW * w1, s2.vOverW * w2, float(s.texture.height))) {
+         return Planes::Light;
+     }
+     return Planes::All;
+@@ -729,17 +756,18 @@ void Rasterizer::setUp(Triangle& t, const WaitingState& state) const {
+     if (t.planes == Planes::All) {
+         return;
+     }
+-    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
++    const Point &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
++    const Shade &sa = t.corners.shadeA(), &sb = t.corners.shadeB(), &sc = t.corners.shadeC();
+     const float x1 = b.x - a.x, y1 = b.y - a.y, x2 = c.x - a.x, y2 = c.y - a.y;
+     float f1[kAttributes], f2[kAttributes];
+     int planes = kAttributes;
+     if (t.planes == Planes::Float) {
+-        attributes(a, t.f0);
+-        attributes(b, f1);
+-        attributes(c, f2);
++        attributes(a, sa, t.f0);
++        attributes(b, sb, f1);
++        attributes(c, sc, f2);
+     } else {
+-        t.f0[1] = a.uOverW, f1[1] = b.uOverW, f2[1] = c.uOverW;
+-        t.f0[2] = a.vOverW, f1[2] = b.vOverW, f2[2] = c.vOverW;
++        t.f0[1] = sa.uOverW, f1[1] = sb.uOverW, f2[1] = sc.uOverW;
++        t.f0[2] = sa.vOverW, f1[2] = sb.vOverW, f2[2] = sc.vOverW;
+         planes = 3;
+     }
+     for (int i = 1; i < planes; ++i) {
+@@ -750,8 +778,8 @@ void Rasterizer::setUp(Triangle& t, const WaitingState& state) const {
+     }
+ }
+ 
+-Rasterizer::Triangle::Triangle(const Waiting& t) : corners(t) {
+-    const Vertex &a = t.a, &b = t.b, &c = t.c;
++Rasterizer::Triangle::Triangle(const Corners& t) : corners(t) {
++    const Point &a = t.a, &b = t.b, &c = t.c;
+     const float x1 = b.x - a.x, y1 = b.y - a.y, x2 = c.x - a.x, y2 = c.y - a.y;
+     const float area = x1 * y2 - x2 * y1;  // Batch leaves out the tiny ones
+     inv = area == 0.f ? 0.f : 1.f / area;
+@@ -769,7 +797,7 @@ Rasterizer::Triangle::Triangle(const Waiting& t) : corners(t) {
+ 
+ template <class Row>
+ RW_ALWAYS_INLINE inline void Rasterizer::eachRow(const Triangle& t, int yStart, int yEnd, Row&& row) const {
+-    const Vertex &a = t.corners.a, &b = t.corners.b;
++    const Point &a = t.corners.a, &b = t.corners.b;
+     // Corner b, and with it both short edges, is on one side of the long one.
+     const bool longLeft = a.x + t.longSlope * (b.y - a.y) < b.x;
+     const float limit = float(w);
+@@ -790,7 +818,7 @@ RW_ALWAYS_INLINE inline void Rasterizer::eachRow(const Triangle& t, int yStart,
+ }
+ 
+ int Rasterizer::firstVisibleRow(const Triangle& t, int yStart, int yEnd) const {
+-    const Vertex& a = t.corners.a;
++    const Point& a = t.corners.a;
+     const float dz = t.dfdx[0];
+     int first = yEnd;
+     eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) {
+@@ -823,7 +851,6 @@ int Rasterizer::firstVisibleRow(const Triangle& t, int yStart, int yEnd) const {
+ template <bool Paletted, bool Blended, bool Bright>
+ uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
+                                  int yStart, int yEnd) const {
+-    constexpr int kRun = 16;
+     const Texture& tex = state.texture;
+     const uint32_t* const texels = Paletted ? tex.palette : tex.texels;
+     const uint8_t* const indices = tex.indices;
+@@ -833,7 +860,7 @@ uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
+     const float scaleU = float(tex.width) * 65536.f;
+     const float scaleV = float(tex.height) * 65536.f;
+     const bool exact = t.planes != Planes::All;
+-    uint32_t alpha = uint32_t(t.corners.alpha);
++    uint32_t alpha = uint32_t(t.corners.alpha());
+     alpha += alpha >> 7;  // 0..256
+     const float originX = t.corners.a.x, originY = t.corners.a.y;
+     const int pixelX = t.pixelX;
+@@ -1085,7 +1112,7 @@ uint64_t Rasterizer::litRows(const WaitingState& state, const Triangle& t,
+ 
+ bool Rasterizer::flatRows(const WaitingState& state, const Triangle& t, int yStart,
+                           int yEnd, LitPalettes& palettes, uint64_t& drawn) const {
+-    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
++    const Point &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
+     const float x0 = most(least(a.x, b.x, c.x), 0.f);
+     const float x1 = least(most(a.x, b.x, c.x), float(w));
+     const float wide = x1 - x0, high = float(yEnd - yStart);
+@@ -1118,7 +1145,7 @@ bool Rasterizer::flatRows(const WaitingState& state, const Triangle& t, int ySta
+                    fogB = uint32_t(clampByte(state.st.fogB));
+     const LitPalettes::Key key = {state.texture.palette, mr << 20 | mg << 10 | mb,
+                                   fog << 24 | fogR << 16 | fogG << 8 | fogB,
+-                                  blended ? uint32_t(t.corners.alpha) : LitPalettes::kOpaque};
++                                  blended ? uint32_t(t.corners.alpha()) : LitPalettes::kOpaque};
+     unsigned entry = 0;
+     while (entry < LitPalettes::kEntries && !(palettes.keys[entry] == key)) ++entry;
+     if (entry == LitPalettes::kEntries) {
+@@ -1172,11 +1199,11 @@ uint64_t Rasterizer::rows(const WaitingState& state, const Triangle& t,
+     uint64_t drawn = 0;
+ 
+     // One colour, nothing under it counts: the bars of a cutscene, menus.
+-    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
+-    auto same = [&](float Vertex::*m) { return a.*m == b.*m && a.*m == c.*m; };
++    const Shade &a = t.corners.shadeA(), &b = t.corners.shadeB(), &c = t.corners.shadeC();
++    auto same = [&](float Shade::*m) { return a.*m == b.*m && a.*m == c.*m; };
+     if (!textured && st.blend == Blend::None && !st.depthTest && !st.depthWrite &&
+-        t.corners.alpha > 1 && a.fog <= 0.f && same(&Vertex::fog) && same(&Vertex::r) &&
+-        same(&Vertex::g) && same(&Vertex::b)) {
++        t.corners.alpha() > 1 && a.fog <= 0.f && same(&Shade::fog) && same(&Shade::r) &&
++        same(&Shade::g) && same(&Shade::b)) {
+         const uint16_t colour = pack565(clampByte(a.r), clampByte(a.g), clampByte(a.b));
+         eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) RW_ALWAYS_INLINE {
+             fillRow(fb.data() + size_t(y) * w + xStart, xEnd - xStart, colour);
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index 3db4e2ac..220416ee 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -53,13 +53,16 @@ struct Point {
+     float invW;          ///< 1/w
+ };
+ 
+-/// A vertex after projection to the screen.
+-struct Vertex : Point {
++/// How a vertex looks.
++struct Shade {
+     float uOverW, vOverW;
+     float r, g, b, a;    ///< 0..255, before the texture
+     float fog;           ///< 0 (none) .. 1 (fog colour only)
+ };
+ 
++/// A vertex after projection to the screen.
++struct Vertex : Point, Shade {};
++
+ /// Triangles that wait to be drawn. Different batches can be filled on
+ /// different cores at the same time.
+ class Batch {
+@@ -71,13 +74,35 @@ public:
+     void setState(const State& state);
+ 
+     void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+-        if (mayCover(v0, v1, v2)) add(v0, v1, v2);
++        if (mayCover(v0, v1, v2) && hasRoom()) {
++            const uint16_t a = vertex(v0), b = vertex(v1), c = vertex(v2);
++            add(a, b, c);
++        }
+     }
+ 
+     /// False when the triangle has no pixel on the screen; many are far away
+-    /// and tiny. The rest of the vertices can wait until it says true. Then add() the triangle.
++    /// and tiny. The rest of the vertices can wait until it says true.
+     bool mayCover(const Point& v0, const Point& v1, const Point& v2) const;
+-    void add(const Vertex& v0, const Vertex& v1, const Vertex& v2);
++    /// Adds such a triangle in two steps, so that triangles can share a vertex:
++    /// its vertices, then it. Ask hasRoom() first.
++    uint16_t vertex(const Vertex& v) {
++        Shade* shade;
++        const uint16_t i = vertex(v, shade);
++        *shade = v;
++        return i;
++    }
++    /// The caller writes the shade, before it adds anything else.
++    uint16_t vertex(const Point& p, Shade*& shade) {
++        if (vertexCount == vertexCapacity) growVertices();
++        points[vertexCount] = p;
++        shade = &shades[vertexCount];
++        return uint16_t(vertexCount++);
++    }
++    void add(uint16_t v0, uint16_t v1, uint16_t v2);
++    /// For one more triangle. Callers keep batches far below this.
++    bool hasRoom() const {
++        return count < kMaxTriangles && vertexCount + 3 <= kMaxVertices;
++    }
+ 
+     std::size_t size() const {
+         return count;
+@@ -85,16 +110,16 @@ public:
+     void clear();
+ 
+     static constexpr int kBandRows = 16;
+-    static constexpr std::size_t kMaxTriangles = 0xFFFF;
++    static constexpr std::size_t kMaxTriangles = 0xFFFF, kMaxVertices = 0xFFFF;
+ 
+ private:
+     friend class Rasterizer;
+ 
+-    /// A triangle that waits: its corners from top to bottom. One cache line
+-    /// of the ESP32-P4. Most triangles turn out to be hidden, so nothing
+-    /// more is worked out before a pixel of it shows.
+-    struct alignas(128) Waiting {
+-        Vertex a, b, c;
++    /// A triangle that waits: its corners from top to bottom. Most triangles
++    /// turn out to be hidden. To see that takes this and three Points; the
++    /// Shades stay in slow memory until a pixel of it shows.
++    struct Waiting {
++        uint16_t a, b, c;
+         uint16_t state;
+         int16_t alpha;  ///< 0..255 when all corners have the same, else -1
+     };
+@@ -109,9 +134,13 @@ private:
+     };
+ 
+     void grow();
++    void growVertices();
+     int w, h;
+     std::unique_ptr<Waiting[]> waiting;  ///< not cleared
+     std::size_t count = 0, capacity = 0;
++    std::unique_ptr<Point[]> points;  ///< of the vertices; not cleared
++    std::unique_ptr<Shade[]> shades;
++    std::size_t vertexCount = 0, vertexCapacity = 0;
+     std::vector<WaitingState> states;
+     std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
+ };
+@@ -137,8 +166,10 @@ public:
+     }
+ 
+     /// Fill each row with its own colour (565) and reset depth. Triangles
+-    /// that still wait are dropped: they would be painted over.
+-    void clearRows(const uint16_t* rowColours);
++    /// that still wait are dropped: they would be painted over. So many rows
++    /// at the top and at the bottom take nothing that is depth tested: there
++    /// something else will cover them.
++    void clearRows(const uint16_t* rowColours, int coveredRows = 0);
+ 
+     /// As Batch, in a batch of the rasteriser's own.
+     void setState(const State& state);
+@@ -188,6 +219,24 @@ private:
+         uint32_t changed = 0;
+     };
+ 
++    struct Corners {
++        const Point &a, &b, &c;
++        const Waiting& waiting;
++        const Shade* shades;
++        const Shade& shadeA() const {
++            return shades[waiting.a];
++        }
++        const Shade& shadeB() const {
++            return shades[waiting.b];
++        }
++        const Shade& shadeC() const {
++            return shades[waiting.c];
++        }
++        int alpha() const {
++            return waiting.alpha;
++        }
++    };
++
+     /// What drawBand() works out for a triangle: its edges and the plane of
+     /// its depth, and, from setUp() on, the planes of the other attributes.
+     /// Their first value is at corner a. From Planes::Light on, the last five
+@@ -197,9 +246,9 @@ private:
+     /// factor may have. With Planes::All u and v too, in texels (16.16).
+     enum class Planes : uint8_t { Float, Light, All };
+     struct Triangle {
+-        explicit Triangle(const Waiting& t);
++        explicit Triangle(const Corners& t);
+ 
+-        const Waiting& corners;
++        const Corners& corners;
+         float longSlope, topSlope, bottomSlope;
+         float inv;  ///< 1 / (twice the area)
+         union {
+@@ -219,7 +268,8 @@ private:
+     uint64_t drawBand(int band, LitPalettes& palettes) const;
+     /// True when no pixel of the triangle in this band can pass the depth
+     /// test. b0 and b1: the blocks it touches.
+-    bool bandHidden(const Waiting& t, int band, int b0, int b1) const;
++    bool bandHidden(const Point& a, const Point& b, const Point& c, int band, int b0,
++                    int b1) const;
+     bool bandHidden(const Triangle& t, int band, int b0, int b1) const;
+     bool blockHidden(Block& block, int b, int band, float nearest) const;
+     bool rescanHides(Block& block, int b, int band, float nearest) const;
+@@ -265,6 +315,7 @@ private:
+     std::vector<Batch*> drawing;         ///< what drawBands() draws
+     std::vector<uint16_t> clearColours;  ///< per row
+     bool clearWaiting = false;
++    int covered = 0;  ///< rows at the top and at the bottom, see clearRows()
+ };
+ 
+ }  // namespace soft
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 5459933d..de97baf5 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -152,7 +152,12 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
+             int(glm::clamp(c.r, 0.f, 255.f)), int(glm::clamp(c.g, 0.f, 255.f)),
+             int(glm::clamp(c.b, 0.f, 255.f)));
+     }
+-    rasterizer.clearRows(skyRows.data());
++    // As many rows as quad2D() fills. Black already: if the bars are gone when
++    // this picture is shown, they were there in the one before.
++    const int covered = int(float(h) * world.bars + 0.5f);
++    std::fill_n(skyRows.begin(), covered, uint16_t(0));
++    std::fill_n(skyRows.end() - covered, covered, uint16_t(0));
++    rasterizer.clearRows(skyRows.data(), covered);
+ }
+ 
+ void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
+@@ -267,7 +272,6 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+ 
+     if (++worker.drawNumber == 1u << 10) {
+         for (Placed& m : cache.placed) m.key = 0;
+-        for (Shaded& m : cache.shaded) m.key = 0;
+         worker.drawNumber = 1;
+     }
+     const uint32_t drawKey = worker.drawNumber << 22;
+@@ -322,7 +326,8 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+         return glm::vec4(row(0), row(1), row(2), row(3));
+     };
+     auto place = [&](uint32_t i) -> const Placed& {
+-        Placed& m = cache.placed[i % VertexCache::kPlaced];
++        const uint32_t slot = i % VertexCache::kSize;
++        Placed& m = cache.placed[slot];
+         if ((m.key & ~kOutside) == (drawKey | i)) {
+             return m;
+         }
+@@ -332,6 +337,7 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+                                  (y > w ? kTop : kIn) | (-y > w ? kBottom : kIn) |
+                                  (z > w ? kFar : kIn) | (z + w >= 0.f ? kIn : kNear);
+         m.key = drawKey | outside << 16 | i;
++        cache.inBatch[slot] = kNotYet;
+         if (!(outside & kNear)) {
+             const float invW = 1.f / w;
+             m.screen.x = x * invW * halfW + halfW;
+@@ -340,10 +346,10 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+         }
+         return m;
+     };
+-    auto shade = [&](soft::Vertex& out, uint32_t i) {
++    auto shade = [&](soft::Shade& out, float invW, uint32_t i) {
+         const DrawBuffer::SoftVertex& v = vertices[i];
+-        out.uOverW = float(v.u) * mesh.uvScale * out.invW;
+-        out.vOverW = float(v.v) * mesh.uvScale * out.invW;
++        out.uOverW = float(v.u) * mesh.uvScale * invW;
++        out.vOverW = float(v.v) * mesh.uvScale * invW;
+         out.r = (float(v.r) + light.x) * material.x;
+         out.g = (float(v.g) + light.y) * material.y;
+         out.b = (float(v.b) + light.z) * material.z;
+@@ -358,21 +364,23 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+         const float fog = 1.f - (scene.fogEnd - std::sqrt(square)) * perFog;
+         out.fog = fog < 0.f ? 0.f : (fog > 1.f ? 1.f : fog);
+     };
+-    auto shaded = [&](const Placed& m) -> const soft::Vertex& {
+-        const uint32_t i = m.key & 0xFFFF;
+-        Shaded& s = cache.shaded[i % VertexCache::kShaded];
+-        if (s.key != (drawKey | i)) {
+-            s.key = drawKey | i;
+-            static_cast<soft::Point&>(s.vertex) = m.screen;
+-            shade(s.vertex, i);
++    auto addVertex = [&](const Placed& m) {
++        soft::Shade* look;
++        const uint16_t index = worker.out->vertex(m.screen, look);
++        shade(*look, m.screen.invW, m.key & 0xFFFF);
++        return index;
++    };
++    auto inBatch = [&](const Placed& m) {
++        uint16_t& index = cache.inBatch[&m - cache.placed];
++        if (index == kNotYet) {
++            index = addVertex(m);
+         }
+-        return s.vertex;
++        return index;
+     };
+     // For a triangle that the near plane cuts.
+     auto clipVertex = [&](uint32_t i) {
+-        soft::Vertex v{};
+-        v.invW = 1.f;  // for u and v that are not divided
+-        shade(v, i);
++        soft::Shade v;
++        shade(v, 1.f, i);  // u and v are not divided
+         ClipVertex c;
+         c.clip = toScreen(i);
+         c.uv = {v.uOverW, v.vOverW};
+@@ -387,39 +395,38 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+             int(std::max({a.x, b.x, c.x})) + 1, int(std::max({a.y, b.y, c.y})) + 1,
+             std::max({a.invW, b.invW, c.invW}));
+     };
+-    auto drawPlaced = [&](const Placed& a, const Placed& b, const Placed& c) {
++    // True when the triangle itself is to be added.
++    auto isSeen = [&](const Placed& a, const Placed& b, const Placed& c) {
+         if (a.key & b.key & c.key & kOutside) {
+-            return;
++            return false;
+         }
+         if ((a.key | b.key | c.key) & kNear << 16) {
+             triangle(*worker.out, stats, clipVertex(a.key & 0xFFFF),
+                      clipVertex(b.key & 0xFFFF), clipVertex(c.key & 0xFFFF));
+-            return;
+-        }
+-        if (worker.out->mayCover(a.screen, b.screen, c.screen) &&
+-            (!st.depthTest || !behind(a.screen, b.screen, c.screen))) {
+-            stats.trianglesDrawn++;
+-            worker.out->add(shaded(a), shaded(b), shaded(c));
++            return false;
+         }
++        return worker.out->mayCover(a.screen, b.screen, c.screen) &&
++               (!st.depthTest || !behind(a.screen, b.screen, c.screen)) &&
++               worker.out->hasRoom();
+     };
+     auto draw = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+         stats.trianglesIn++;
+-        auto apart = [](uint32_t i, uint32_t j) { return (i ^ j) % VertexCache::kShaded != 0; };
++        auto apart = [](uint32_t i, uint32_t j) { return (i ^ j) % VertexCache::kSize != 0; };
+         if (apart(i0, i1) && apart(i1, i2) && apart(i0, i2)) {
+-            drawPlaced(place(i0), place(i1), place(i2));
++            const Placed &a = place(i0), &b = place(i1), &c = place(i2);
++            if (isSeen(a, b, c)) {
++                stats.trianglesDrawn++;
++                const uint16_t v0 = inBatch(a), v1 = inBatch(b), v2 = inBatch(c);
++                worker.out->add(v0, v1, v2);
++            }
+             return;
+         }
+         // Two of them have the same place in the cache.
+         const Placed a = place(i0), b = place(i1), c = place(i2);
+-        if (a.key & b.key & c.key & kOutside) {
+-            return;
+-        }
+-        if ((a.key | b.key | c.key) & kNear << 16) {
+-            drawPlaced(a, b, c);
+-        } else if (worker.out->mayCover(a.screen, b.screen, c.screen)) {
++        if (isSeen(a, b, c)) {
+             stats.trianglesDrawn++;
+-            const soft::Vertex va = shaded(a), vb = shaded(b), vc = shaded(c);
+-            worker.out->add(va, vb, vc);
++            const uint16_t v0 = addVertex(a), v1 = addVertex(b), v2 = addVertex(c);
++            worker.out->add(v0, v1, v2);
+         }
+     };
+     // The planes of the screen, in the mesh's units: a point is outside where
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index 6ee35963..65078b24 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -40,6 +40,9 @@ public:
+         const uint8_t* waterTiles = nullptr;
+         const TextureData* waterTexture = nullptr;
+         uint64_t listUs = 0;  ///< building and sorting the list
++        /// The part of the height, at the top and at the bottom, that black
++        /// bars will cover.
++        float bars = 0.f;
+     };
+     /// The world to draw next. The one before may still be drawn.
+     void queue(World&& world);
+@@ -131,10 +134,6 @@ private:
+         /// outside of, and from bit 22 on the number of the draw.
+         uint32_t key;
+     };
+-    struct Shaded {
+-        soft::Vertex vertex;
+-        uint32_t key;  ///< as Placed, without the planes
+-    };
+     /// What one core needs to turn meshes into triangles.
+     enum : uint32_t { kIn = 0, kRight = 1, kLeft = 2, kTop = 4, kBottom = 8, kFar = 16, kNear = 32 };
+     struct Worker {
+@@ -153,10 +152,11 @@ private:
+     /// The last vertices, by the low bits of their number. Triangles that share
+     /// one mostly follow each other.
+     struct VertexCache {
+-        static constexpr uint32_t kPlaced = 512, kShaded = 128;
+-        Placed placed[kPlaced];
+-        Shaded shaded[kShaded];
++        static constexpr uint32_t kSize = 512;
++        Placed placed[kSize];
++        uint16_t inBatch[kSize];  ///< where the batch has it, or kNotYet
+     };
++    static constexpr uint16_t kNotYet = 0xFFFF;
+     static VertexCache vertexCache[2];
+ 
+     void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,
+-- 
+2.56.1
+

@@ -90,6 +90,7 @@ extern "C" void replay(const uint32_t* in, uint32_t) {
             const uint32_t* const st = in;
             in += states * 5;
             uint32_t current = ~0u;
+            std::vector<std::pair<soft::Vertex, uint16_t>> recent;
             for (uint32_t i = 0; i < triangles; ++i) {
                 soft::Vertex v[3];
                 std::memcpy(v, in, sizeof(v));
@@ -106,7 +107,20 @@ extern "C" void replay(const uint32_t* in, uint32_t) {
                     std::memcpy(&state.fogR, q + 2, 12);
                     batch->setState(state);
                 }
-                batch->add(v[0], v[1], v[2]);
+                // The game's triangles share their vertices.
+                uint16_t index[3];
+                for (int k = 0; k < 3; ++k) {
+                    int j = int(recent.size()) - 1;
+                    const int first = std::max(0, j - 63);
+                    while (j >= first && std::memcmp(&recent[size_t(j)].first, &v[k], sizeof(v[k]))) --j;
+                    if (j >= first) {
+                        index[k] = recent[size_t(j)].second;
+                    } else {
+                        index[k] = batch->vertex(v[k]);
+                        recent.emplace_back(v[k], index[k]);
+                    }
+                }
+                batch->add(index[0], index[1], index[2]);
             }
             batches.push_back(batch);
         } else {
