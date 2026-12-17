@@ -86,7 +86,7 @@ private:
         float ax, ay, bx, by, cx, cy;
         uint16_t state;
         uint8_t origin;  ///< the corner that f0 belongs to: 0 a, 1 b, 2 c
-        bool opaque;     ///< alpha is 255 at all corners
+        int16_t alpha;   ///< 0..255 when all corners have the same, else -1
     };
     struct WaitingState {
         State st;
@@ -94,7 +94,7 @@ private:
         bool textured;
         bool powerOfTwo;
         uint8_t shiftW;  ///< log2 of the texture's width, with powerOfTwo
-        /// Nothing but texture, colour and fog: no blending, depth on.
+        /// Texture, colour and fog, opaque or blended by alpha, depth on.
         bool plain;
     };
 
@@ -179,9 +179,10 @@ private:
     static uint64_t span(const WaitingState& state, const float* f,
                          const float* dfdx, int x, int xEnd, uint16_t* crow,
                          float* zrow);
-    /// One row with a plain state and full vertex alpha; dy is the distance
-    /// of the row from the corner that t.f0 belongs to.
-    template <bool Paletted>
+    /// One row with a plain state and the same alpha everywhere (Blended:
+    /// in a state that blends); dy is the distance of the row from the
+    /// corner that t.f0 belongs to.
+    template <bool Paletted, bool Blended>
     static uint64_t plainSpan(const WaitingState& state, const Waiting& t,
                               float dy, float originX, int x, int xEnd,
                               uint16_t* crow, float* zrow);
