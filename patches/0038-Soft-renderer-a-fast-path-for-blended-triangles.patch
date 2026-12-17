@@ -1,7 +1,7 @@
 From a3af21fb1839d5d641cfce08fffe6ce594316523 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 02:52:46 +0100
-Subject: [PATCH 38/51] Soft renderer: a fast path for blended triangles
+Subject: [PATCH 38/52] Soft renderer: a fast path for blended triangles
 
 Triangles with one alpha at all corners (glass, trees, fences) now take the plain row loop and blend in RGB565 with 33 steps. Against the general path: 51 dB over 8400 frames of a new game, 14% fewer instructions for those rows.
 

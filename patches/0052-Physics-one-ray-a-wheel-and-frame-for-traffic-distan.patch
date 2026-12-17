@@ -1,0 +1,446 @@
+From 842a295a4f150b874413212a921e701fb521f6b6 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 15:08:13 +0100
+Subject: [PATCH 52/52] Physics: one ray a wheel and frame for traffic, distant
+ characters every second frame; a cheaper radar
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/engine/GameWorld.hpp        |   5 +
+ rwengine/src/objects/CharacterObject.cpp |  18 ++-
+ rwengine/src/objects/VehicleObject.cpp   |  63 ++++++++-
+ rwengine/src/render/MapRenderer.cpp      | 164 ++++++++++++++---------
+ rwengine/src/render/MapRenderer.hpp      |  16 +++
+ rwgame/RWGame.cpp                        |   3 +
+ 6 files changed, 199 insertions(+), 70 deletions(-)
+
+diff --git a/rwengine/src/engine/GameWorld.hpp b/rwengine/src/engine/GameWorld.hpp
+index 479ed10c..c050f0e1 100644
+--- a/rwengine/src/engine/GameWorld.hpp
++++ b/rwengine/src/engine/GameWorld.hpp
+@@ -352,6 +352,11 @@ public:
+     std::unique_ptr<btDiscreteDynamicsWorld> dynamicsWorld;
+     /// The next physics step is the last one before a picture.
+     bool lastStepOfFrame = true;
++    bool firstStepOfFrame = true;
++    /// Counts the frames that step the physics.
++    unsigned physicsFrame = 0;
++    /// Where the camera is in this frame.
++    glm::vec3 eye{0.f};
+ 
+     /// Streams IPL map instances around the player (null with RW_STREAM=0).
+     std::unique_ptr<Streamer> streamer;
+diff --git a/rwengine/src/objects/CharacterObject.cpp b/rwengine/src/objects/CharacterObject.cpp
+index e2a4db9a..474d4c71 100644
+--- a/rwengine/src/objects/CharacterObject.cpp
++++ b/rwengine/src/objects/CharacterObject.cpp
+@@ -41,8 +41,9 @@ const float CharacterObject::DefaultJumpSpeed = 2.f;
+ namespace {
+ /// A step of a character sweeps its capsule up, forward and down. So one that
+ /// is not the player takes a single step a frame, for all the physics steps of
+-/// that frame: nobody sees the others. And when it stands still on the ground
+-/// it looks for that ground only on every fourth frame.
++/// that frame: nobody sees the others. Far from the camera it takes one for
++/// every two frames. And when it stands still on the ground it looks for that
++/// ground only on every fourth frame.
+ class SparingCharacter final : public btKinematicCharacterController {
+ public:
+     SparingCharacter(btPairCachingGhostObject* ghost, btConvexShape* shape,
+@@ -68,6 +69,11 @@ public:
+         rested = 0;
+         owed += step;
+         if (!world.lastStepOfFrame) return;
++        if (!isTurn && isFar()) {
++            isTurn = true;
++            return;
++        }
++        isTurn = false;
+         // The walk direction is the way to go in one physics step.
+         const btVector3 oneStep = m_walkDirection;
+         m_walkDirection *= owed / step;
+@@ -86,7 +92,15 @@ public:
+     bool isPlayer = false;
+ 
+ private:
++    bool isFar() const {
++        constexpr btScalar kFar = 35.f;
++        const btVector3 eye(world.eye.x, world.eye.y, world.eye.z);
++        return (m_ghostObject->getWorldTransform().getOrigin() - eye).length2() >
++               kFar * kFar;
++    }
++
+     bool isHeld = false;
++    bool isTurn = false;  ///< far away: the last frame was left out
+     void take(btCollisionWorld* collisionWorld, btScalar time) {
+         CharacterObject::isStepping = true;
+         btKinematicCharacterController::updateAction(collisionWorld, time);
+diff --git a/rwengine/src/objects/VehicleObject.cpp b/rwengine/src/objects/VehicleObject.cpp
+index 51e7f9a3..8f26fe25 100644
+--- a/rwengine/src/objects/VehicleObject.cpp
++++ b/rwengine/src/objects/VehicleObject.cpp
+@@ -1,6 +1,7 @@
+ #include "objects/VehicleObject.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cmath>
+ #include <cstdlib>
+ #include <limits>
+@@ -41,11 +42,26 @@ public:
+         : _world(world), _vehicle(vehicle) {
+     }
+ 
++    /// Before the rays of a step, which come in the order of the wheels.
++    void startStep() {
++        wheel = 0;
++        const GameWorld& world = *_vehicle->engine;
++        auto driver = _vehicle->getDriver();
++        mayReuse = !world.firstStepOfFrame && !(driver && driver->isPlayer());
++    }
++
+     void* castRay(const btVector3& from, const btVector3& to,
+                   btVehicleRaycasterResult& result) override {
++        Ground* ground = wheel < grounds.size() ? &grounds[wheel++] : nullptr;
++        const unsigned frame = _vehicle->engine->physicsFrame;
++        if (ground && mayReuse && ground->isKnown && ground->frame == frame) {
++            return meet(*ground, from, to, result);
++        }
++
+         ClosestNotMeRayResultCallback rayCallback(
+             _vehicle->collision->getBulletBody(), from, to);
+         void* res = nullptr;
++        if (ground) ground->isKnown = false;
+ 
+         _world->rayTest(from, to, rayCallback);
+ 
+@@ -59,23 +75,63 @@ public:
+                 result.m_hitNormalInWorld.normalize();
+                 result.m_distFraction = rayCallback.m_closestHitFraction;
+                 res = body;
++                if (ground && body->isStaticObject()) {
++                    *ground = {result.m_hitPointInWorld,
++                               result.m_hitNormalInWorld, frame, true};
++                }
+             }
+         }
+ 
+         return reinterpret_cast<void*>(res);
+     }
++
++private:
++    /// What a wheel stood on: a plane.
++    struct Ground {
++        btVector3 point{0.f, 0.f, 0.f};
++        btVector3 normal{0.f, 0.f, 1.f};
++        unsigned frame = 0;
++        bool isKnown = false;
++    };
++
++    /// The ray against the plane that the wheel's last ray found. The vehicle
++    /// asks only whether the answer is null.
++    void* meet(const Ground& ground, const btVector3& from,
++               const btVector3& to, btVehicleRaycasterResult& result) {
++        const btScalar height = ground.normal.dot(from - ground.point);
++        const btScalar fall = ground.normal.dot(from - to);
++        if (height < 0.f || height >= fall) return nullptr;
++        result.m_distFraction = height / fall;
++        result.m_hitPointInWorld = from + (to - from) * result.m_distFraction;
++        result.m_hitNormalInWorld = ground.normal;
++        return this;
++    }
++
++    std::array<Ground, 6> grounds;
++    size_t wheel = 0;
++    bool mayReuse = false;
+ };
+ 
+-/// A vehicle whose wheels rest while its body sleeps: no ray casts then.
++/// A vehicle whose wheels rest while its body sleeps: no ray casts then. With
++/// several physics steps in a frame, the wheels look for the ground in the
++/// first one and stay on the plane that they found in the others, except
++/// those of the player's vehicle.
+ class SleepingVehicle final : public btRaycastVehicle {
+ public:
+-    using btRaycastVehicle::btRaycastVehicle;
++    SleepingVehicle(const btVehicleTuning& tuning, btRigidBody* chassis,
++                    VehicleRaycaster* raycaster)
++        : btRaycastVehicle(tuning, chassis, raycaster), raycaster(raycaster) {
++    }
+ 
+     void updateAction(btCollisionWorld* world, btScalar step) override {
+         if (getRigidBody()->isActive()) {
++            raycaster->startStep();
+             btRaycastVehicle::updateAction(world, step);
+         }
+     }
++
++private:
++    VehicleRaycaster* raycaster;
+ };
+ 
+ class VehiclePartMotionState final : public btMotionState {
+@@ -141,7 +197,8 @@ VehicleObject::VehicleObject(GameWorld* engine, const glm::vec3& pos,
+     tuning.m_maxSuspensionTravelCm = travel * 100.f;
+ 
+     physVehicle = std::make_unique<SleepingVehicle>(
+-        tuning, collision->getBulletBody(), physRaycaster.get());
++        tuning, collision->getBulletBody(),
++        static_cast<VehicleRaycaster*>(physRaycaster.get()));
+     physVehicle->setCoordinateSystem(0, 2, 1);
+     engine->dynamicsWorld->addAction(physVehicle.get());
+ 
+diff --git a/rwengine/src/render/MapRenderer.cpp b/rwengine/src/render/MapRenderer.cpp
+index 11cde8ce..70215bb6 100644
+--- a/rwengine/src/render/MapRenderer.cpp
++++ b/rwengine/src/render/MapRenderer.cpp
+@@ -327,19 +327,45 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
+         view, glm::vec3(glm::vec2(-1.f, 1.f) * mi.worldCenter, 0.f));
+     const glm::mat4 inverse = glm::inverse(view);
+ 
+-    // Only the tiles that are on the screen are looked up: four at most for
+-    // the radar.
+-    soft::Texture tiles[MAP_BLOCK_SIZE];
+-    bool isKnown[MAP_BLOCK_SIZE]{};
+-    auto tileAt = [&](int index) -> const soft::Texture& {
+-        if (!isKnown[index]) {
+-            isKnown[index] = true;
+-            const std::string name = std::string("radar") + (index < 10 ? "0" : "") +
+-                                     std::to_string(index);
+-            SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name),
+-                                        tiles[index]);
++    // A colour spread so that its three channels can be scaled at once.
++    constexpr uint32_t kSpread = 0x07E0F81F;
++    auto spread = [](uint32_t c) { return (c | (c << 16)) & kSpread; };
++    auto joined = [](uint32_t s) { return uint16_t(s | (s >> 16)); };
++
++    // A tile never changes, so the last ones stay ready: four for the radar,
++    // which never shows more, and two rows of them for the whole map.
++    const size_t slots = mi.clipToSize ? 4 : 16;
++    if (readyTiles.size() != slots) {
++        readyTiles.clear();
++        readyTiles.resize(slots);
++        readyTiles.shrink_to_fit();
++    }
++    auto tileAt = [&](int tx, int ty) -> const ReadyTile& {
++        const int index = tx + ty * 8;
++        ReadyTile& tile = readyTiles[mi.clipToSize ? size_t((tx & 1) + (ty & 1) * 2)
++                                                   : size_t(tx + (ty & 1) * 8)];
++        if (tile.index == index) return tile;
++        const std::string name = std::string("radar") + (index < 10 ? "0" : "") +
++                                 std::to_string(index);
++        soft::Texture t;
++        tile.index = -1;
++        tile.width = tile.height = 0;
++        if (!SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name), t)) {
++            return tile;
++        }
++        tile.index = index;
++        tile.width = t.width;
++        tile.height = t.height;
++        tile.texels.resize(size_t(t.width) * size_t(t.height));
++        for (size_t i = 0; i < tile.texels.size(); ++i) {
++            const uint32_t c = t.at(i);
++            const uint32_t a = ((c >> 24) * 32 + 127) / 255;
++            const uint16_t colour = soft::Rasterizer::pack565(
++                int(c & 0xFF), int((c >> 8) & 0xFF), int((c >> 16) & 0xFF));
++            tile.texels[i] = joined(((spread(colour) * a) >> 5) & kSpread) |
++                             (32 - a) << 16;
+         }
+-        return tiles[index];
++        return tile;
+     };
+ 
+     // The pixels to cover: the circle, or the whole screen for the map.
+@@ -352,8 +378,11 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
+         y1 = std::min(rh, int(std::ceil((mi.screenPosition.y + radius) * sy)));
+     }
+     // The map is flat, so a step to the next pixel is the same step over it
+-    // everywhere. In tiles, from the corner of the map.
++    // everywhere. In tiles, from the corner of the map, with 16 bits below
++    // the point.
+     const float stepX = inverse[0].x / (tileSize * sx), stepY = inverse[0].y / (tileSize * sx);
++    const int32_t fixedStepX = int32_t(std::lround(stepX * 65536.f));
++    const int32_t fixedStepY = int32_t(std::lround(stepY * 65536.f));
+     for (int y = y0; y < y1; ++y) {
+         const float wy = (float(y) + .5f) / sy;
+         int from = x0, to = x1;
+@@ -366,68 +395,73 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
+             to = std::min(x1, int(std::floor((mi.screenPosition.x + half) * sx - .5f)) + 1);
+         }
+         const glm::vec4 start = inverse * glm::vec4(.5f / sx, wy, 0.f, 1.f);
+-        const float startX = start.x / tileSize + 4.f, startY = start.y / tileSize + 4.f;
++        int32_t mapX = int32_t((start.x / tileSize + 4.f + float(from) * stepX) * 65536.f);
++        int32_t mapY = int32_t((start.y / tileSize + 4.f + float(from) * stepY) * 65536.f);
+         uint16_t* row = fb + size_t(y) * size_t(rw);
+-        for (int x = from; x < to; ++x) {
+-            const float fx = startX + float(x) * stepX, fy = startY + float(x) * stepY;
+-            if (!(fx >= 0.f && fx < 8.f && fy >= 0.f && fy < 8.f)) continue;
+-            const int tx = int(fx), ty = int(fy);
+-            const int index = tx + ty * 8;
+-            if (index >= MAP_BLOCK_SIZE) continue;
+-            const soft::Texture& t = isKnown[index] ? tiles[index] : tileAt(index);
+-            if (!t.width) continue;
+-            // GL samples at TexCoord * 0.99, so never past the last texel.
+-            const int u = int((fx - float(tx)) * 0.99f * float(t.width));
+-            const int v = int((fy - float(ty)) * 0.99f * float(t.height));
+-            const uint32_t c = t.at(size_t(v) * size_t(t.width) + size_t(u));
+-            const int a = int(c >> 24);
+-            if (a == 0) continue;
+-            int r = int(c & 0xFF), g = int((c >> 8) & 0xFF), b = int((c >> 16) & 0xFF);
+-            if (a < 255) {
+-                const uint16_t d = row[x];
+-                const int dr = (d >> 11) << 3, dg = ((d >> 5) & 63) << 2, db = (d & 31) << 3;
+-                r = dr + (r - dr) * a / 255;
+-                g = dg + (g - dg) * a / 255;
+-                b = db + (b - db) * a / 255;
++        int currentX = -1, currentY = -1;
++        const ReadyTile* tile = nullptr;
++        uint32_t across = 0, down = 0;
++        for (int x = from; x < to; ++x, mapX += fixedStepX, mapY += fixedStepY) {
++            const int tx = mapX >> 16, ty = mapY >> 16;
++            if (tx != currentX || ty != currentY) {
++                currentX = tx;
++                currentY = ty;
++                const bool isOnMap = tx >= 0 && tx < 8 && ty >= 0 && ty < 8 &&
++                                     tx + ty * 8 < MAP_BLOCK_SIZE;
++                tile = isOnMap ? &tileAt(tx, ty) : nullptr;
++                if (tile && !tile->width) tile = nullptr;
++                if (tile) {
++                    // GL samples at TexCoord * 0.99, so never past the last
++                    // texel.
++                    across = uint32_t(0.99f * 64.f * float(tile->width));
++                    down = uint32_t(0.99f * 64.f * float(tile->height));
++                }
+             }
+-            row[x] = soft::Rasterizer::pack565(r, g, b);
++            if (!tile) continue;
++            const uint32_t u = ((uint32_t(mapX) & 0xFFFF) * across) >> 22;
++            const uint32_t v = ((uint32_t(mapY) & 0xFFFF) * down) >> 22;
++            const uint32_t texel = tile->texels[size_t(v) * size_t(tile->width) + u];
++            const uint32_t rest = texel >> 16;
++            uint32_t colour = texel & 0xFFFF;
++            if (rest) colour += joined(((spread(row[x]) * rest) >> 5) & kSpread);
++            row[x] = uint16_t(colour);
+         }
+     }
+ 
+     if (mi.clipToSize) {
+-        // The ring: GL multiplies the frame by the disc texture.
++        // The ring: GL multiplies the frame by the disc texture, which is
++        // grey. The pixels that it darkens stay the same from frame to frame.
+         soft::Texture disc;
+         if (SoftRenderer::toSoftTexture(data->findSlotTexture("hud", "radardisc"), disc)) {
+-            const float half = mi.screenSize * 1.07f * 0.5f;
+-            const int dx0 = std::max(0, int(std::floor((mi.screenPosition.x - half) * sx)));
+-            const int dx1 = std::min(rw, int(std::ceil((mi.screenPosition.x + half) * sx)));
+-            const int dy0 = std::max(0, int(std::floor((mi.screenPosition.y - half) * sy)));
+-            const int dy1 = std::min(rh, int(std::ceil((mi.screenPosition.y + half) * sy)));
+-            // The column of the disc for each pixel, the same in all rows.
+-            std::vector<int> columns(size_t(std::max(0, dx1 - dx0)), -1);
+-            for (int x = dx0; x < dx1; ++x) {
+-                const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
+-                if (fx >= 0.f && fx < 1.f) {
+-                    columns[size_t(x - dx0)] = int(fx * 0.99f * float(disc.width));
++            const std::array<float, 8> wanted{
++                float(rw), float(rh), sx, sy, mi.screenPosition.x,
++                mi.screenPosition.y, mi.screenSize, float(disc.width)};
++            if (ringFor != wanted) {
++                ringFor = wanted;
++                ring.clear();
++                const float half = mi.screenSize * 1.07f * 0.5f;
++                const int dx0 = std::max(0, int(std::floor((mi.screenPosition.x - half) * sx)));
++                const int dx1 = std::min(rw, int(std::ceil((mi.screenPosition.x + half) * sx)));
++                const int dy0 = std::max(0, int(std::floor((mi.screenPosition.y - half) * sy)));
++                const int dy1 = std::min(rh, int(std::ceil((mi.screenPosition.y + half) * sy)));
++                for (int y = dy0; y < dy1; ++y) {
++                    const float fy = ((float(y) + .5f) / sy - mi.screenPosition.y) / (2.f * half) + .5f;
++                    if (fy < 0.f || fy >= 1.f) continue;
++                    const int v = std::min(disc.height - 1, int(fy * 0.99f * float(disc.height)));
++                    for (int x = dx0; x < dx1; ++x) {
++                        const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
++                        if (fx < 0.f || fx >= 1.f) continue;
++                        const int u = int(fx * 0.99f * float(disc.width));
++                        const uint32_t c = disc.at(size_t(v) * size_t(disc.width) + size_t(u));
++                        const uint32_t light = (((c >> 8) & 0xFF) * 32 + 127) / 255;
++                        if (light == 32) continue;
++                        ring.push_back(uint32_t(y * rw + x) << 6 | light);
++                    }
+                 }
+             }
+-            for (int y = dy0; y < dy1; ++y) {
+-                const float fy = ((float(y) + .5f) / sy - mi.screenPosition.y) / (2.f * half) + .5f;
+-                if (fy < 0.f || fy >= 1.f) continue;
+-                const int v = std::min(disc.height - 1, int(fy * 0.99f * float(disc.height)));
+-                uint16_t* row = fb + size_t(y) * size_t(rw);
+-                const size_t line = size_t(v) * size_t(disc.width);
+-                for (int x = dx0; x < dx1; ++x) {
+-                    const int u = columns[size_t(x - dx0)];
+-                    if (u < 0) continue;
+-                    const uint32_t c = disc.at(line + size_t(u)) & 0xFFFFFF;
+-                    if (c == 0xFFFFFF) continue;
+-                    const uint16_t d = row[x];
+-                    const int r = ((d >> 11) << 3) * int(c & 0xFF) / 255;
+-                    const int g = (((d >> 5) & 63) << 2) * int((c >> 8) & 0xFF) / 255;
+-                    const int b = ((d & 31) << 3) * int((c >> 16) & 0xFF) / 255;
+-                    row[x] = soft::Rasterizer::pack565(r, g, b);
+-                }
++            for (const uint32_t pixel : ring) {
++                uint16_t& d = fb[pixel >> 6];
++                d = joined(((spread(d) * (pixel & 63)) >> 5) & kSpread);
+             }
+         }
+     }
+diff --git a/rwengine/src/render/MapRenderer.hpp b/rwengine/src/render/MapRenderer.hpp
+index 29dc6e8f..1e486db9 100644
+--- a/rwengine/src/render/MapRenderer.hpp
++++ b/rwengine/src/render/MapRenderer.hpp
+@@ -1,8 +1,11 @@
+ #ifndef _RWENGINE_MAPRENDERER_HPP_
+ #define _RWENGINE_MAPRENDERER_HPP_
+ 
++#include <array>
++#include <cstdint>
+ #include <memory>
+ #include <string>
++#include <vector>
+ 
+ #include <gl/DrawBuffer.hpp>
+ #include <gl/GeometryBuffer.hpp>
+@@ -47,6 +50,19 @@ public:
+ 
+ private:
+     void drawSoft(GameWorld* world, const MapInfo& mi);
++
++    /// A map tile, ready to mix: in each texel the RGB565 colour times its
++    /// alpha, and above it what is left of the pixel below, 0 to 32.
++    struct ReadyTile {
++        int index = -1;
++        int width = 0, height = 0;
++        std::vector<uint32_t> texels;
++    };
++    std::vector<ReadyTile> readyTiles;
++
++    /// The pixels that the ring darkens: place << 6 | 0 to 32.
++    std::vector<uint32_t> ring;
++    std::array<float, 8> ringFor{};  ///< the sizes it was made for
+     glm::vec4 blipColour(const BlipData& blip) const;
+ 
+     GameData* data;
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index e9d9ce30..a4a0bc81 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -735,7 +735,10 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime,
+         RW_SPLIT(Stream);
+         {
+             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
++            ++world->physicsFrame;
++            world->eye = currentCam.position;
+             for (int i = 0; i < steps; ++i) {
++                world->firstStepOfFrame = i == 0;
+                 world->lastStepOfFrame = i + 1 == steps;
+                 world->dynamicsWorld->stepSimulation(
+                         deltaTime * world->state->basic.timeScale,
+-- 
+2.56.1
+
