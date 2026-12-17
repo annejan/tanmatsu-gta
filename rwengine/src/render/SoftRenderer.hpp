@@ -83,11 +83,19 @@ public:
 private:
     int windowW = 0, windowH = 0;
     /// What one core needs to turn meshes into triangles.
-    struct ClipVertex;
+    /// A vertex of the mesh that is being drawn. Its place on the screen
+    /// comes first, the rest only when a triangle with it has a pixel.
+    struct MeshVertex {
+        glm::vec4 clip;
+        soft::Vertex screen;  ///< x, y and invW not with kNear
+        uint8_t outside;      ///< the planes that it lies outside of
+        bool lit;
+    };
+    enum : uint8_t { kRight = 1, kLeft = 2, kTop = 4, kBottom = 8, kFar = 16, kNear = 32 };
     struct Worker {
         soft::Batch* out = nullptr;
         Stats stats;
-        std::vector<ClipVertex> cache;
+        std::vector<MeshVertex> cache;
         std::vector<uint32_t> cacheStamp;
         uint32_t stamp = 0;
     };

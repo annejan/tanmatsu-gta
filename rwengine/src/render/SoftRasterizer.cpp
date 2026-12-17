@@ -486,12 +486,24 @@ uint64_t Rasterizer::span(const WaitingState& state, const float* f,
     return drawn;
 }
 
-void Batch::triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+bool Batch::mayCover(const Vertex& v0, const Vertex& v1, const Vertex& v2) const {
+    const float top = std::min({v0.y, v1.y, v2.y});
+    const float bottom = std::max({v0.y, v1.y, v2.y});
+    if (firstRow(top) >= firstRow(bottom) || bottom <= 0.5f || top > float(h) - 0.5f) {
+        return false;
+    }
+    const float left = std::min({v0.x, v1.x, v2.x});
+    const float right = std::max({v0.x, v1.x, v2.x});
+    if (ceilInt(left - 0.5f) >= ceilInt(right - 0.5f) || right <= 0.f ||
+        left >= float(w)) {
+        return false;
+    }
     const float area =
         (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
-    if (std::fabs(area) < 1e-6f) {
-        return;
-    }
+    return std::fabs(area) >= 1e-6f;
+}
+
+void Batch::add(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
     const Vertex* a = &v0;
     const Vertex* b = &v1;
     const Vertex* c = &v2;
@@ -502,16 +514,6 @@ void Batch::triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
     // Rows whose centre lies in [a.y, c.y).
     const int yStart = std::max(0, firstRow(a->y));
     const int yEnd = std::min(h, firstRow(c->y));
-    if (yStart >= yEnd) {
-        return;
-    }
-    // Nor any column's: many triangles are far away and tiny.
-    const float left = std::min({v0.x, v1.x, v2.x});
-    const float right = std::max({v0.x, v1.x, v2.x});
-    if (ceilInt(left - 0.5f) >= ceilInt(right - 0.5f) || right <= 0.f ||
-        left >= float(w)) {
-        return;
-    }
     if (count >= capacity) {
         if (count >= kMaxTriangles) {
             return;  // the caller keeps batches far below this

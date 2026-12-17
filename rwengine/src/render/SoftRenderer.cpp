@@ -207,31 +207,109 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
 
     worker.out->setState(st);
 
-    const glm::mat4 mvp = viewProjection * model;
+    // The vertices are integers: scale and origin go into the matrices.
+    const float scale = mesh.posScale;
+    auto forMesh = [&](glm::mat4 m) {
+        m[3] += m[0] * mesh.origin[0] + m[1] * mesh.origin[1] + m[2] * mesh.origin[2];
+        m[0] *= scale, m[1] *= scale, m[2] *= scale;
+        return m;
+    };
+    const glm::mat4 toClip = forMesh(viewProjection * model);
+    glm::mat4 fromCamera = forMesh(model);
+    fromCamera[3] -= glm::vec4(glm::vec3(scene.campos), 0.f);
     const glm::vec4 material = glm::vec4(p.colour) * (1.f / 255.f);
-    const glm::vec3 ambient = glm::vec3(scene.ambient) * p.ambient;
-    const glm::vec3 campos = glm::vec3(scene.campos);
-    const float fogRange = std::max(scene.fogEnd - scene.fogStart, 1e-3f);
+    const glm::vec3 light = glm::vec3(scene.ambient) * p.ambient * 255.f;
+    const float perFog = 1.f / std::max(scene.fogEnd - scene.fogStart, 1e-3f);
+    const float halfW = float(rasterizer.width()) * 0.5f;
+    const float halfH = float(rasterizer.height()) * 0.5f;
 
-    auto fetch = [&](uint32_t i) -> const ClipVertex& {
-        ClipVertex& cv = cache[i];
-        if (cacheStamp[i] != stamp) {
-            cacheStamp[i] = stamp;
-            const DrawBuffer::SoftVertex& v = vertices[i];
-            const glm::vec4 pos(mesh.origin[0] + float(v.x) * mesh.posScale,
-                                mesh.origin[1] + float(v.y) * mesh.posScale,
-                                mesh.origin[2] + float(v.z) * mesh.posScale, 1.f);
-            cv.clip = mvp * pos;
-            cv.uv = glm::vec2(float(v.u), float(v.v)) * mesh.uvScale;
-            glm::vec4 c = glm::vec4(v.r, v.g, v.b, v.a) * (1.f / 255.f);
-            c += glm::vec4(ambient, 0.f);
-            c *= material;
-            cv.colour = c * 255.f;
-            const glm::vec3 world = glm::vec3(model * pos);
-            const float dist = glm::length(world - campos);
-            cv.fog = 1.f - glm::clamp((scene.fogEnd - dist) / fogRange, 0.f, 1.f);
+    auto place = [&](uint32_t i) -> MeshVertex& {
+        MeshVertex& m = cache[i];
+        if (cacheStamp[i] == stamp) {
+            return m;
         }
-        return cv;
+        cacheStamp[i] = stamp;
+        const DrawBuffer::SoftVertex& v = vertices[i];
+        const float vx = v.x, vy = v.y, vz = v.z;
+        auto row = [&](int r) {
+            return toClip[0][r] * vx + toClip[1][r] * vy + toClip[2][r] * vz + toClip[3][r];
+        };
+        const float x = row(0), y = row(1), z = row(2), w = row(3);
+        m.clip = {x, y, z, w};
+        m.lit = false;
+        m.outside = uint8_t((x > w ? kRight : 0) | (-x > w ? kLeft : 0) |
+                            (y > w ? kTop : 0) | (-y > w ? kBottom : 0) |
+                            (z > w ? kFar : 0) | (z + w >= 0.f ? 0 : kNear));
+        if (!(m.outside & kNear)) {
+            const float invW = 1.f / w;
+            m.screen.x = x * invW * halfW + halfW;
+            m.screen.y = halfH - y * invW * halfH;
+            m.screen.invW = invW;
+        }
+        return m;
+    };
+    auto shade = [&](MeshVertex& m) {
+        if (m.lit) {
+            return;
+        }
+        m.lit = true;
+        const DrawBuffer::SoftVertex& v = vertices[&m - cache.data()];
+        m.screen.uOverW = float(v.u) * mesh.uvScale * m.screen.invW;
+        m.screen.vOverW = float(v.v) * mesh.uvScale * m.screen.invW;
+        m.screen.r = (float(v.r) + light.x) * material.x;
+        m.screen.g = (float(v.g) + light.y) * material.y;
+        m.screen.b = (float(v.b) + light.z) * material.z;
+        m.screen.a = float(v.a) * material.w;
+        const float vx = v.x, vy = v.y, vz = v.z;
+        float square = 0.f;
+        for (int r = 0; r < 3; ++r) {
+            const float d = fromCamera[0][r] * vx + fromCamera[1][r] * vy +
+                            fromCamera[2][r] * vz + fromCamera[3][r];
+            square += d * d;
+        }
+        const float fog = 1.f - (scene.fogEnd - std::sqrt(square)) * perFog;
+        m.screen.fog = fog < 0.f ? 0.f : (fog > 1.f ? 1.f : fog);
+    };
+    // For a triangle that the near plane cuts.
+    auto clipVertex = [&](MeshVertex& m) {
+        m.screen.invW = 1.f;  // for u and v that are not divided
+        m.lit = false;
+        shade(m);
+        m.lit = false;
+        ClipVertex c;
+        c.clip = m.clip;
+        c.uv = {m.screen.uOverW, m.screen.vOverW};
+        c.colour = {m.screen.r, m.screen.g, m.screen.b, m.screen.a};
+        c.fog = m.screen.fog;
+        if (!(m.outside & kNear)) {
+            m.screen.invW = 1.f / m.clip.w;
+        }
+        return c;
+    };
+    // Behind what the earlier parts of the list drew.
+    auto behind = [&](const soft::Vertex& a, const soft::Vertex& b,
+                      const soft::Vertex& c) {
+        return !rasterizer.maybeVisible(
+            int(std::min({a.x, b.x, c.x})), int(std::min({a.y, b.y, c.y})),
+            int(std::max({a.x, b.x, c.x})) + 1, int(std::max({a.y, b.y, c.y})) + 1,
+            std::max({a.invW, b.invW, c.invW}));
+    };
+    auto draw = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+        stats.trianglesIn++;
+        MeshVertex &a = place(i0), &b = place(i1), &c = place(i2);
+        if (a.outside & b.outside & c.outside) {
+            return;
+        }
+        if ((a.outside | b.outside | c.outside) & kNear) {
+            triangle(*worker.out, stats, clipVertex(a), clipVertex(b), clipVertex(c));
+            return;
+        }
+        if (worker.out->mayCover(a.screen, b.screen, c.screen) &&
+            (!st.depthTest || !behind(a.screen, b.screen, c.screen))) {
+            stats.trianglesDrawn++;
+            shade(a), shade(b), shade(c);
+            worker.out->add(a.screen, b.screen, c.screen);
+        }
     };
 
     const uint16_t* idx = mesh.indices.data() + p.start;
@@ -242,15 +320,13 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
             if (i0 == i1 || i1 == i2 || i0 == i2) continue;
             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
             if (i & 1) std::swap(i1, i2);
-            stats.trianglesIn++;
-            triangle(*worker.out, stats, fetch(i0), fetch(i1), fetch(i2));
+            draw(i0, i1, i2);
         }
     } else {
         for (size_t i = 0; i + 2 < p.count; i += 3) {
             const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
             if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
-            stats.trianglesIn++;
-            triangle(*worker.out, stats, fetch(i0), fetch(i1), fetch(i2));
+            draw(i0, i1, i2);
         }
     }
 }

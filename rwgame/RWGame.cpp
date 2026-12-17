@@ -529,12 +529,16 @@ int RWGame::run() {
         if (auto& soft = getRenderer().softRenderer) {
             auto& raster = soft->raster();
             getWindow().present(raster.colour(), raster.width(), raster.height());
-            // RW_SHOTS=dir: the frame as a PPM every 2 seconds, to look at
+            // RW_SHOTS=dir: the frame as a PPM every 2 seconds (with
+            // RW_FRAMETIME: every 20 frames, to compare builds), to look at
             // menus and the HUD without a person at the window.
             static const char* shots = std::getenv("RW_SHOTS");
             static auto lastShot = chrono::steady_clock::now();
             static int shot = 0;
-            if (shots && currentFrame - lastShot > chrono::seconds(2)) {
+            static unsigned shotFrames = 0;
+            if (shots && (std::getenv("RW_FRAMETIME")
+                              ? ++shotFrames % 20 == 0
+                              : currentFrame - lastShot > chrono::seconds(2))) {
                 lastShot = currentFrame;
                 char path[512];
                 std::snprintf(path, sizeof(path), "%s/shot%03d.ppm", shots, shot++);

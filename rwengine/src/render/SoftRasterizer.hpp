@@ -65,7 +65,15 @@ public:
     /// stay in place until the batch is drawn; the Texture itself is copied.
     void setState(const State& state);
 
-    void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2);
+    void triangle(const Vertex& v0, const Vertex& v1, const Vertex& v2) {
+        if (mayCover(v0, v1, v2)) add(v0, v1, v2);
+    }
+
+    /// False when the triangle has no pixel on the screen; many are far away
+    /// and tiny. It looks at x and y only, so the rest of the vertices can
+    /// wait until it says true. Then add() the triangle.
+    bool mayCover(const Vertex& v0, const Vertex& v1, const Vertex& v2) const;
+    void add(const Vertex& v0, const Vertex& v1, const Vertex& v2);
 
     std::size_t size() const {
         return count;
