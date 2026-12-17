@@ -4,7 +4,7 @@
 #include <cstddef>
 #include <memory>
 #ifdef RW_TANMATSU
-#include <cstdlib>
+#include <stdlib.h>
 #include <new>
 #endif
 
@@ -15,7 +15,7 @@ inline std::unique_ptr<char[]> makeFileBuffer(size_t size) {
     // the driver reads one sector of 512 bytes per command, seven times
     // slower. On ESP-IDF delete[] frees what aligned_alloc() gives.
     constexpr size_t kLine = 128;
-    void* memory = std::aligned_alloc(kLine, (size + kLine) & ~(kLine - 1));
+    void* memory = ::aligned_alloc(kLine, (size + kLine) & ~(kLine - 1));
     if (!memory) throw std::bad_alloc();
     return std::unique_ptr<char[]>(static_cast<char*>(memory));
 #else
