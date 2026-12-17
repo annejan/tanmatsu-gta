@@ -1,0 +1,219 @@
+From 20ae3f4ad56f21afd81a2676ae87db4e31d2b959 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 01:45:46 +0100
+Subject: [PATCH 36/36] Vehicles no longer fall out of the world where the map
+ is not loaded
+
+Traffic and parked cars spawn only on loaded ground and within the spawn radius; a vehicle whose ground is missing is held in place until it is there. Before, they fell, were removed and were built again every few seconds. RW_FRAMETIME: a fixed frame time for tests.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/ai/TrafficDirector.cpp    | 10 ++++++
+ rwengine/src/engine/GameWorld.cpp      | 19 ++++++++++++
+ rwengine/src/engine/GameWorld.hpp      |  4 +++
+ rwengine/src/objects/VehicleObject.cpp | 42 ++++++++++++++++++++++++++
+ rwengine/src/objects/VehicleObject.hpp |  9 ++++++
+ rwgame/RWGame.cpp                      |  6 ++++
+ 6 files changed, 90 insertions(+)
+
+diff --git a/rwengine/src/ai/TrafficDirector.cpp b/rwengine/src/ai/TrafficDirector.cpp
+index c6f0b84c..2f6ffe6e 100644
+--- a/rwengine/src/ai/TrafficDirector.cpp
++++ b/rwengine/src/ai/TrafficDirector.cpp
+@@ -168,6 +168,9 @@ std::vector<GameObject*> TrafficDirector::populateNearby(
+                 break;
+             }
+             counter--;
++            if (!world->hasGroundBelow(spawn->position)) {
++                continue;
++            }
+ 
+             // Spawn a pedestrian from the available pool
+             const auto pedId =
+@@ -213,6 +216,13 @@ std::vector<GameObject*> TrafficDirector::populateNearby(
+                 glm::rotate(glm::radians(90.f), glm::vec3(1, 0, 0));
+             rotMat = rotate * rotMat;
+ 
++            // Some nodes connect to one on the other side of the map.
++            const glm::vec3 middle = next->position + diff;
++            if (glm::distance2(camera2D, glm::vec2(middle)) > radius * radius ||
++                !world->hasGroundBelow(middle)) {
++                continue;
++            }
++
+             const glm::quat orientation = glm::conjugate(glm::toQuat(rotMat));
+ 
+             const glm::vec3 up = glm::vec3(0, 0, 1);
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index 42aa324b..d3958907 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -686,6 +686,22 @@ glm::vec3 GameWorld::getGroundAtPosition(const glm::vec3& pos) const {
+     return pos;
+ }
+ 
++bool GameWorld::hasGroundBelow(const glm::vec3& pos) const {
++    struct MapOnly final : btDynamicsWorld::ClosestRayResultCallback {
++        using ClosestRayResultCallback::ClosestRayResultCallback;
++        bool needsCollision(btBroadphaseProxy* proxy) const override {
++            auto object = static_cast<btCollisionObject*>(proxy->m_clientObject);
++            return object->isStaticObject() &&
++                   ClosestRayResultCallback::needsCollision(proxy);
++        }
++    };
++    const btVector3 from(pos.x, pos.y, pos.z + 2.f);
++    const btVector3 to(pos.x, pos.y, -100.f);
++    MapOnly rr(from, to);
++    dynamicsWorld->rayTest(from, to, rr);
++    return rr.hasHit();
++}
++
+ float GameWorld::getGameTime() const {
+     return state->gameTime;
+ }
+@@ -985,6 +1001,9 @@ VehicleObject* GameWorld::tryToSpawnVehicle(VehicleGenerator& gen) {
+     if (position.z < -90.f) {
+         position = getGroundAtPosition(position);
+     }
++    if (!hasGroundBelow(position)) {
++        return nullptr;  // later, when the map there is loaded
++    }
+ 
+     // Ensure there's no existing vehicles near our spawn point
+     for (auto& v : vehiclePool.objects) {
+diff --git a/rwengine/src/engine/GameWorld.hpp b/rwengine/src/engine/GameWorld.hpp
+index 0c7e1679..a78d02f4 100644
+--- a/rwengine/src/engine/GameWorld.hpp
++++ b/rwengine/src/engine/GameWorld.hpp
+@@ -227,6 +227,10 @@ public:
+ 
+     glm::vec3 getGroundAtPosition(const glm::vec3& pos) const;
+ 
++    /// True when part of the map is loaded below (or just above) pos. With a
++    /// Streamer there is none far from the player.
++    bool hasGroundBelow(const glm::vec3& pos) const;
++
+     float getGameTime() const;
+ 
+     /**
+diff --git a/rwengine/src/objects/VehicleObject.cpp b/rwengine/src/objects/VehicleObject.cpp
+index fc674e93..51e7f9a3 100644
+--- a/rwengine/src/objects/VehicleObject.cpp
++++ b/rwengine/src/objects/VehicleObject.cpp
+@@ -282,6 +282,7 @@ void VehicleObject::setupModel() {
+ 
+ void VehicleObject::setPosition(const glm::vec3& pos) {
+     GameObject::setPosition(pos);
++    lastGroundKnown = false;
+     getClump()->getFrame()->setTranslation(pos);
+     if (collision->getBulletBody()) {
+         auto bodyOrigin = btVector3(position.x, position.y, position.z);
+@@ -356,6 +357,44 @@ bool VehicleObject::mustStayAwake() const {
+     return false;
+ }
+ 
++bool VehicleObject::holdWithoutGround() {
++    auto body = collision->getBulletBody();
++    if (held) {
++        if (++heldTicks % 8 || !engine->hasGroundBelow(getPosition())) {
++            return true;
++        }
++        held = false;
++        body->forceActivationState(ACTIVE_TAG);
++        body->setDeactivationTime(0.f);
++        return false;
++    }
++    if (!body->isActive() || inWater ||
++        getVehicle()->vehicletype_ == VehicleModelInfo::BOAT) {
++        return false;
++    }
++    bool onWheels = false;
++    for (int w = 0; w < physVehicle->getNumWheels(); ++w) {
++        onWheels |= physVehicle->getWheelInfo(w).m_raycastInfo.m_isInContact;
++    }
++    if (onWheels || !lastGroundKnown) {
++        lastGround = body->getWorldTransform();
++        lastGroundKnown = true;
++    }
++    if (onWheels || body->getLinearVelocity().z() > -3.f ||
++        engine->hasGroundBelow(getPosition())) {
++        return false;
++    }
++    held = true;
++    const auto& o = lastGround.getOrigin();
++    const auto r = lastGround.getRotation();
++    setPosition({o.x(), o.y(), o.z()});
++    setRotation(glm::quat(r.w(), r.x(), r.y(), r.z()));
++    body->setLinearVelocity(btVector3(0.f, 0.f, 0.f));
++    body->setAngularVelocity(btVector3(0.f, 0.f, 0.f));
++    body->forceActivationState(DISABLE_SIMULATION);
++    return true;
++}
++
+ void VehicleObject::tickPhysics(float dt) {
+     RW_UNUSED(dt);
+ 
+@@ -365,6 +404,9 @@ void VehicleObject::tickPhysics(float dt) {
+         // A vehicle that nobody drives may fall asleep: Bullet does that when it has
+         // stood still for two seconds, and wakes it when something hits it.
+         auto body = collision->getBulletBody();
++        if (holdWithoutGround()) {
++            return;
++        }
+         if (mustStayAwake()) {
+             if (body->getActivationState() != DISABLE_DEACTIVATION) {
+                 body->activate(true);
+diff --git a/rwengine/src/objects/VehicleObject.hpp b/rwengine/src/objects/VehicleObject.hpp
+index 68dcd626..797d8794 100644
+--- a/rwengine/src/objects/VehicleObject.hpp
++++ b/rwengine/src/objects/VehicleObject.hpp
+@@ -11,6 +11,7 @@
+ #pragma warning(disable : 4305)
+ #endif
+ #include <LinearMath/btScalar.h>
++#include <LinearMath/btTransform.h>
+ #ifdef _MSC_VER
+ #pragma warning(default : 4305)
+ #endif
+@@ -154,6 +155,10 @@ public:
+     /// False when nobody drives the vehicle, so that it may fall asleep.
+     bool mustStayAwake() const;
+ 
++    /// Keeps the vehicle in place while the map below it is not loaded, so
++    /// that it does not fall out of the world. True while it does.
++    bool holdWithoutGround();
++
+     bool isFlipped() const;
+ 
+     bool isUpright() const;
+@@ -249,6 +254,10 @@ public:
+     std::tuple<glm::vec3, glm::vec3> obstacleCheckVolume() const;
+ 
+ private:
++    bool held = false;             ///< by holdWithoutGround()
++    unsigned heldTicks = 0;
++    bool lastGroundKnown = false;
++    btTransform lastGround;        ///< where a wheel last touched something
+     void setupModel();
+     void registerPart(ModelFrame* mf);
+     void createObjectHinge(Part* part);
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index 399f6f0c..c8c4e377 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -485,6 +485,12 @@ int RWGame::run() {
+         auto frameTime =
+             chrono::duration<float>(currentFrame - lastFrame).count();
+         lastFrame = currentFrame;
++#ifndef RW_TANMATSU
++        // RW_FRAMETIME=seconds: every frame lasts this long for the world,
++        // to run the game like a slow machine does, but at full speed.
++        static const char* fixedTime = std::getenv("RW_FRAMETIME");
++        if (fixedTime) frameTime = std::strtof(fixedTime, nullptr);
++#endif
+ 
+         if (!world->isPaused()) {
+             // Clamp frameTime, so we won't freeze completely. Before the sum:
+-- 
+2.56.1
+

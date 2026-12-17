@@ -1,7 +1,7 @@
 From ccd0c18245c40a5ec79ca45f00a0df1d48a68682 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 01:29:17 +0100
-Subject: [PATCH 35/35] Soft renderer: leave out what lies behind; the sea
+Subject: [PATCH 35/36] Soft renderer: leave out what lies behind; the sea
  last; RW_SOFTSIZE
 
 Each block of 16x16 pixels knows its farthest depth. Triangles (per band) and whole objects (by bounding sphere) behind it are skipped. The picture is the same. Bounding spheres now hold every vertex of their model.
