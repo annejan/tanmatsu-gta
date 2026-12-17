@@ -1,7 +1,7 @@
 From cb272595f8ffbd5032ef9099d3843c18386f2473 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 14:22:00 +0100
-Subject: [PATCH 50/50] Drawing: shared vertices, nothing under the black bars,
+Subject: [PATCH 50/51] Drawing: shared vertices, nothing under the black bars,
  solid textures as solid
 
 A batch keeps each vertex once and a triangle as three numbers: a third less

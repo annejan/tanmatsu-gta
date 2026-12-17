@@ -1,7 +1,7 @@
 From ddc3d88c4b3f4195af1088193688d3381e052d70 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 13:50:19 +0100
-Subject: [PATCH 49/50] Drawing: boxes around parts of meshes, a small vertex
+Subject: [PATCH 49/51] Drawing: boxes around parts of meshes, a small vertex
  cache, palettes lit once
 
 Parts of a mesh that are off the screen or hidden are left out before their
