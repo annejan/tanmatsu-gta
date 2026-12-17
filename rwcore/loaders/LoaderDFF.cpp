@@ -281,6 +281,22 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
         const glm::vec3 origin = (lo + hi) * 0.5f;
         const glm::vec3 half = (hi - lo) * 0.5f;
         const float extent = std::max({half.x, half.y, half.z, 1e-6f});
+        // The file's bounding sphere is too small for some models (cutscene
+        // actors). Make it hold every vertex, or take the one around the
+        // box when that is smaller.
+        auto& bounds = geom->geometryBounds;
+        const glm::vec3 centre = bounds.center;
+        float fromCentre = 0.f, fromOrigin = 0.f;
+        for (const auto& v : verts) {
+            fromCentre = std::max(fromCentre, glm::distance(v.position, centre));
+            fromOrigin = std::max(fromOrigin, glm::distance(v.position, origin));
+        }
+        if (fromOrigin < fromCentre) {
+            bounds.center = origin;
+            bounds.radius = fromOrigin * 1.001f;
+        } else {
+            bounds.radius = fromCentre * 1.001f;
+        }
         soft.posScale = extent / 32767.f;
         soft.uvScale = std::max(uvMax, 1e-6f) / 32767.f;
         soft.origin[0] = origin.x;

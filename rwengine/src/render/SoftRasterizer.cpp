@@ -97,6 +97,8 @@ Rasterizer::Rasterizer(int width, int height)
     , h(height)
     , fb(size_t(width) * height)
     , zb(size_t(width) * height)
+    , blocksPerBand((width + kBlock - 1) / kBlock)
+    , blocks(size_t(blocksPerBand) * size_t((height + kBandRows - 1) / kBandRows))
     , own(width, height)
     , clearColours(size_t(height)) {
 }
@@ -104,6 +106,8 @@ Rasterizer::Rasterizer(int width, int height)
 void Rasterizer::clearRows(const uint16_t* rowColours) {
     std::copy(rowColours, rowColours + h, clearColours.begin());
     clearWaiting = true;
+    // At once, not with the bands: maybeVisible() may come first.
+    std::fill(blocks.begin(), blocks.end(), Block{});
     own.clear();
 }
 
@@ -181,11 +185,109 @@ uint64_t Rasterizer::drawBand(int band) const {
                 state = batch->states[t.state];
                 state.st.texture = &state.texture;
             }
-            drawn += rows(state, t, std::max(top, firstRow(t.ay)),
-                          std::min(bottom, firstRow(t.cy)));
+            if (state.st.depthTest && bandHidden(t, band)) {
+                continue;
+            }
+            const uint64_t n = rows(state, t, std::max(top, firstRow(t.ay)),
+                                    std::min(bottom, firstRow(t.cy)));
+            drawn += n;
+            if (n && state.st.depthWrite) {
+                // Which blocks got how many is not known: share them out.
+                const int b0 = blockAt(std::min({t.ax, t.bx, t.cx}));
+                const int b1 = blockAt(std::max({t.ax, t.bx, t.cx}));
+                const uint32_t each = uint32_t(n) / uint32_t(b1 - b0 + 1) + 1;
+                for (int b = b0; b <= b1; ++b) {
+                    blocks[size_t(band * blocksPerBand + b)].changed += each;
+                }
+            }
+        }
+    }
+    // For maybeVisible(), which must not change anything.
+    for (int b = 0; b < blocksPerBand; ++b) {
+        Block& block = blocks[size_t(band * blocksPerBand + b)];
+        if (block.changed) {
+            block.farthest = farthestOf(b, band, 0.f);
+            block.changed = 0;
         }
     }
     return drawn;
+}
+
+int Rasterizer::blockAt(float x) const {
+    return x <= 0.f ? 0 : std::min(blocksPerBand - 1, int(std::min(x, float(w))) / kBlock);
+}
+
+// The farthest depth in a block, or a value at or below `enough` as soon as
+// one is found.
+float Rasterizer::farthestOf(int block, int band, float enough) const {
+    const int x0 = block * kBlock, x1 = std::min(w, x0 + kBlock);
+    const int y0 = band * kBandRows, y1 = std::min(h, y0 + kBandRows);
+    float farthest = 1e30f;
+    for (int y = y0; y < y1; ++y) {
+        const float* z = zb.data() + size_t(y) * w;
+        for (int x = x0; x < x1; ++x) {
+            farthest = z[x] < farthest ? z[x] : farthest;
+        }
+        if (farthest <= enough) break;
+    }
+    return farthest;
+}
+
+// True when no pixel of the triangle in this band can pass the depth test.
+bool Rasterizer::bandHidden(const Waiting& t, int band) const {
+    // 1/w at the three corners, from its plane: none of the triangle is
+    // nearer than the nearest corner.
+    const float originX = t.origin == 0 ? t.ax : (t.origin == 1 ? t.bx : t.cx);
+    const float originY = t.origin == 0 ? t.ay : (t.origin == 1 ? t.by : t.cy);
+    const float dzdx = t.dfdx[0], dzdy = t.dfdy[0];
+    auto at = [&](float x, float y) {
+        return t.f0[0] + dzdx * (x - originX) + dzdy * (y - originY);
+    };
+    const float corners =
+        std::max({at(t.ax, t.ay), at(t.bx, t.by), at(t.cx, t.cy)});
+    // And none is nearer than the plane at the block's nearest corner.
+    const float top = std::max(t.ay, float(band * kBandRows));
+    const float bottom = std::min(t.cy, float((band + 1) * kBandRows));
+    const float nearY = dzdy > 0.f ? bottom : top;
+    const int b0 = blockAt(std::min({t.ax, t.bx, t.cx}));
+    const int b1 = blockAt(std::max({t.ax, t.bx, t.cx}));
+    for (int b = b0; b <= b1; ++b) {
+        const float nearX = float(dzdx > 0.f ? (b + 1) * kBlock : b * kBlock);
+        // A little nearer, for the rounding in the spans.
+        const float nearest = std::min(corners, at(nearX, nearY)) * 1.001f;
+        Block& block = blocks[size_t(band * blocksPerBand + b)];
+        if (nearest <= block.farthest) {
+            continue;
+        }
+        if (block.changed < kBlock * kBandRows / 8) {
+            return false;
+        }
+        block.changed = 0;
+        const float farthest = farthestOf(b, band, nearest);
+        if (farthest <= nearest) {  // the scan stops at `nearest` too
+            return false;
+        }
+        block.farthest = farthest;
+    }
+    return true;
+}
+
+bool Rasterizer::maybeVisible(int x0, int y0, int x1, int y1,
+                              float nearest) const {
+    x0 = std::max(x0, 0), y0 = std::max(y0, 0);
+    x1 = std::min(x1, w), y1 = std::min(y1, h);
+    if (x0 >= x1 || y0 >= y1) {
+        return false;
+    }
+    nearest *= 1.001f;
+    for (int band = y0 / kBandRows; band <= (y1 - 1) / kBandRows; ++band) {
+        for (int b = x0 / kBlock; b <= (x1 - 1) / kBlock; ++b) {
+            if (nearest > blocks[size_t(band * blocksPerBand + b)].farthest) {
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 // One row of a textured triangle with power-of-two texture sides. The

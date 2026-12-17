@@ -28,6 +28,9 @@ class ObjectRenderer {
 public:
     /// Multiplier on IDE draw distances (1.5, times RW_DRAWSCALE).
     static float drawDistanceFactor();
+    /// Objects whose radius is below this part of their distance are not
+    /// drawn (0: everything is).
+    static float minApparentSize;
 
     ObjectRenderer(GameWorld* world, const ViewCamera& camera,
                    float renderAlpha)

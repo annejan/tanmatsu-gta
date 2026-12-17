@@ -64,9 +64,8 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
     rasterizer.clearRows(skyRows.data());
 }
 
-void SoftRenderer::drawList(const Renderer::RenderList& list) {
-    const Renderer::RenderInstruction* next = list.data();
-    const Renderer::RenderInstruction* const end = next + list.size();
+void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
+                            const Renderer::RenderInstruction* end) {
     while (next != end) {
         partCount = 0;
         while (next != end && partCount < kParts) {
@@ -103,6 +102,7 @@ void SoftRenderer::drawList(const Renderer::RenderList& list) {
         stats.draws += worker.stats.draws;
         stats.trianglesIn += worker.stats.trianglesIn;
         stats.trianglesDrawn += worker.stats.trianglesDrawn;
+        stats.hidden += worker.stats.hidden;
         worker.stats = {};
     }
 }
@@ -118,9 +118,42 @@ void SoftRenderer::drawParts() {
         if (i >= partCount) break;
         worker.out = parts[i].batch.get();
         for (auto ri = parts[i].first; ri != parts[i].last; ++ri) {
+            if (hidden(*ri)) {
+                worker.stats.hidden++;
+                continue;
+            }
             draw(worker, ri->model, ri->dbuff, ri->drawInfo);
         }
     }
+}
+
+// True when the object's bounding sphere lies behind what the earlier parts
+// of the list drew. The list is sorted near to far.
+bool SoftRenderer::hidden(const Renderer::RenderInstruction& ri) const {
+    const float radius = ri.bounds.w;
+    if (radius < 0.f || ri.drawInfo.depthMode == DepthMode::OFF) {
+        return false;
+    }
+    const glm::vec4 c = scene.view * glm::vec4(glm::vec3(ri.bounds), 1.f);
+    const float nearW = -c.z - radius, farW = -c.z + radius;
+    if (nearW < 0.1f) {
+        return false;
+    }
+    // The box around the sphere, along the view's axes.
+    const float px = scene.projection[0][0], py = scene.projection[1][1];
+    auto low = [&](float v) { return v / (v < 0.f ? nearW : farW); };
+    auto high = [&](float v) { return v / (v > 0.f ? nearW : farW); };
+    const float w = float(rasterizer.width()), h = float(rasterizer.height());
+    const float x0 = (low(c.x - radius) * px * 0.5f + 0.5f) * w;
+    const float x1 = (high(c.x + radius) * px * 0.5f + 0.5f) * w;
+    const float y0 = (0.5f - high(c.y + radius) * py * 0.5f) * h;
+    const float y1 = (0.5f - low(c.y - radius) * py * 0.5f) * h;
+    auto pixel = [](float v, float most) {
+        return int(v < 0.f ? 0.f : (v > most ? most : v));
+    };
+    return !rasterizer.maybeVisible(pixel(x0, w), pixel(y0, h),
+                                    pixel(x1 + 1.f, w), pixel(y1 + 1.f, h),
+                                    1.f / nearW);
 }
 
 void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
@@ -301,8 +334,6 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
     }
     soft::State st;
     st.texture = &texture;
-    st.depthTest = false;
-    st.depthWrite = false;
     st.fogR = scene.fogColour.r * 255.f;
     st.fogG = scene.fogColour.g * 255.f;
     st.fogB = scene.fogColour.b * 255.f;
@@ -332,6 +363,21 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
         return v;
     };
 
+    // 1/w, u/w and v/w times the same small number: the texture stays in
+    // place, and the depth is farther than any object's.
+    struct Behind {
+        soft::Rasterizer& raster;
+        static soft::Vertex back(soft::Vertex v) {
+            constexpr float k = 1e-5f;
+            v.invW *= k, v.uOverW *= k, v.vOverW *= k;
+            return v;
+        }
+        void triangle(const soft::Vertex& a, const soft::Vertex& b,
+                      const soft::Vertex& c) {
+            raster.triangle(back(a), back(b), back(c));
+        }
+    } behind{rasterizer};
+
     for (int x = x0; x <= x1; ++x) {
         for (int y = y0; y <= y1; ++y) {
             const uint8_t i = tiles[x * WATER_HQ_DATA_SIZE + y];
@@ -349,8 +395,8 @@ void SoftRenderer::drawWater(const float* heights, const uint8_t* tiles,
             const ClipVertex c11 = corner(ax + tile, ay + tile, h);
             const ClipVertex c01 = corner(ax, ay + tile, h);
             stats.trianglesIn += 2;
-            triangle(rasterizer, stats, c00, c10, c11);
-            triangle(rasterizer, stats, c00, c11, c01);
+            triangle(behind, stats, c00, c10, c11);
+            triangle(behind, stats, c00, c11, c01);
         }
     }
 }

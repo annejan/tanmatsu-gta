@@ -30,14 +30,16 @@ public:
                     const glm::vec3& skyTop, const glm::vec3& skyBottom);
 
     /// The sea and the canals, from OpenRW's 128x128 water table: one flat
-    /// quad per tile within fog range, drawn first without depth, as the GL
-    /// water pass does.
+    /// quad per tile within fog range. The GL water pass comes first and has
+    /// no depth. Here it comes after the opaque objects, behind everything,
+    /// so it only fills the pixels that are still empty: the same picture.
     void drawWater(const float* heights, const uint8_t* tiles,
                    const TextureData* texture);
 
     /// The list in its order. The vertices of different parts of it are
     /// worked out on all cores, then the pixels.
-    void drawList(const Renderer::RenderList& list);
+    void drawList(const Renderer::RenderInstruction* first,
+                  const Renderer::RenderInstruction* end);
 
     /// 2D on top of the frame, in window pixels (x right, y down), scaled
     /// to the raster. Colour 0..1, times the texture (or its alpha only).
@@ -72,6 +74,7 @@ public:
         uint64_t draws = 0;
         uint64_t trianglesIn = 0;    ///< before culling and clipping
         uint64_t trianglesDrawn = 0; ///< handed to the rasterizer
+        uint64_t hidden = 0;         ///< draws left out: behind others
         uint64_t listUs = 0;         ///< building and sorting the list
     };
     /// Counts for the last frame (reset by beginFrame).
@@ -99,6 +102,7 @@ private:
     void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,
               const Renderer::DrawParameters& p) const;
     void drawParts();
+    bool hidden(const Renderer::RenderInstruction& ri) const;
     template <class Out>
     void triangle(Out& out, Stats& stats, const ClipVertex& a,
                   const ClipVertex& b, const ClipVertex& c) const;
@@ -113,7 +117,7 @@ private:
     /// drawList() cuts the list into parts of about this many triangles and
     /// draws the pixels after every kParts of them.
     static constexpr std::size_t kPartTriangles = 1024;
-    static constexpr std::size_t kParts = 8;
+    static constexpr std::size_t kParts = 4;
     struct Part {
         std::unique_ptr<soft::Batch> batch;
         const Renderer::RenderInstruction* first = nullptr;

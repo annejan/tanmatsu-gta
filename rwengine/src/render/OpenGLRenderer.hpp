@@ -124,6 +124,9 @@ public:
         glm::mat4 model;
         DrawBuffer* dbuff;
         Renderer::DrawParameters drawInfo;
+        /// Bounding sphere in the world, for the software renderer's test
+        /// for hidden objects. A radius below 0: not known.
+        glm::vec4 bounds{0.f, 0.f, 0.f, -1.f};
 
         RenderInstruction(RenderKey key, const glm::mat4& model,
                           DrawBuffer* dbuff, const Renderer::DrawParameters& dp)

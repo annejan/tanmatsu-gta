@@ -36,6 +36,7 @@ float ObjectRenderer::drawDistanceFactor() {
     }();
     return factor;
 }
+float ObjectRenderer::minApparentSize = 0.f;
 #define kDrawDistanceFactor (ObjectRenderer::drawDistanceFactor())
 #define kVehicleDrawDistanceFactor kDrawDistanceFactor
 constexpr float kMagicLODDistance = 330.f;
@@ -133,12 +134,23 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
     // The centre turns with the object: without that, a turned road or wall
     // whose origin is far from its middle goes missing while it is in view.
     glm::vec3 boundpos = glm::vec3(transform * glm::vec4(bounds.center, 1.f));
-    if (!m_camera.frustum.intersects(boundpos, bounds.radius)) {
+    // Wheels are scaled; map objects are not.
+    const float radius =
+        bounds.radius * std::max(1.f, glm::length(glm::vec3(transform[0])));
+    if (!m_camera.frustum.intersects(boundpos, radius)) {
+        culled++;
+        return;
+    }
+    if (radius < glm::length(boundpos - m_camera.position) * minApparentSize) {
         culled++;
         return;
     }
 
+    const std::size_t first = render.size();
     renderGeometry(geometry.get(), transform, object, render);
+    for (std::size_t i = first; i < render.size(); ++i) {
+        render[i].bounds = glm::vec4(boundpos, radius);
+    }
 }
 
 void ObjectRenderer::renderClump(Clump* model, const glm::mat4& worldtransform,

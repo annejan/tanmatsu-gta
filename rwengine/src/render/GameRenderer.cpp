@@ -269,10 +269,17 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
         softRenderer->stats.listUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
+        const auto* first = renderList.data();
+        const auto* last = first + renderList.size();
+        const auto* blended = std::find_if(
+            first, last, [](const Renderer::RenderInstruction& ri) {
+                return ri.drawInfo.blendMode != BlendMode::BLEND_NONE;
+            });
+        softRenderer->drawList(first, blended);
         softRenderer->drawWater(
             world->data->waterHeights, world->data->realWater,
             world->data->findSlotTexture("particle", "water_old"));
-        softRenderer->drawList(renderList);
+        softRenderer->drawList(blended, last);
         // The textures of this list stay loaded until the next world tick,
         // but draw now: the time below is then the whole scene's.
         softRenderer->raster().flush();
@@ -282,8 +289,8 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
             static int frame = 0;
             if (++frame % 60 == 0) {
                 const auto& st = softRenderer->stats;
-                std::fprintf(stderr, "SOFT us %lld list %zu draws %llu tris in %llu drawn %llu pixels %llu\n",
-                             static_cast<long long>(us), renderList.size(), static_cast<unsigned long long>(st.draws),
+                std::fprintf(stderr, "SOFT us %lld list %zu hidden %llu draws %llu tris in %llu drawn %llu pixels %llu\n",
+                             static_cast<long long>(us), renderList.size(), static_cast<unsigned long long>(st.hidden), static_cast<unsigned long long>(st.draws),
                              (unsigned long long)st.trianglesIn,
                              (unsigned long long)st.trianglesDrawn,
                              (unsigned long long)softRenderer->raster().stats.pixels);
@@ -631,7 +638,14 @@ void GameRenderer::ensureSoftRenderer() {
         if (s[0] == '2') {
             softRenderer = std::make_unique<SoftRenderer>(800, 480);
         } else if (s[0] != '0') {
-            softRenderer = std::make_unique<SoftRenderer>(400, 240);
+            // RW_SOFTSIZE=WxH: the size of the picture.
+            int w = 400, h = 240;
+            const char* size = std::getenv("RW_SOFTSIZE");
+            if (size && (std::sscanf(size, "%dx%d", &w, &h) != 2 || w < 64 ||
+                         h < 64 || w > 800 || h > 480)) {
+                w = 400, h = 240;
+            }
+            softRenderer = std::make_unique<SoftRenderer>(w, h);
         }
     }
 #ifdef RW_NO_GL

@@ -141,6 +141,11 @@ public:
     /// Draw the own batch, then these in their order, and empty them.
     void draw(Batch* const* batches, std::size_t n);
 
+    /// False when everything in this rectangle of pixels (x1 and y1 not
+    /// included) is already nearer than 1/w = nearest. Call it between two
+    /// draw()s, from any core.
+    bool maybeVisible(int x0, int y0, int x1, int y1, float nearest) const;
+
     struct Stats {
         uint64_t triangles = 0;  ///< with at least one row on the screen
         uint64_t pixels = 0;
@@ -166,6 +171,7 @@ private:
 
     void drawBands();
     uint64_t drawBand(int band) const;
+    bool bandHidden(const Waiting& t, int band) const;
     uint64_t rows(const WaitingState& state, const Waiting& t, int yStart,
                   int yEnd) const;
     /// One row with any State. f: the attributes at pixel x.
@@ -185,6 +191,19 @@ private:
     // own rows.
     mutable std::vector<uint16_t> fb;
     mutable std::vector<float> zb;
+    /// For each block of kBlock x kBandRows pixels a depth that none of its
+    /// pixels lies behind. Depth only comes nearer within a frame, so an old
+    /// value is still right, only less useful; `changed` counts (roughly)
+    /// the pixels drawn since.
+    static constexpr int kBlock = 16;
+    struct Block {
+        float farthest = 0.f;
+        uint32_t changed = 0;
+    };
+    int blockAt(float x) const;
+    float farthestOf(int block, int band, float enough) const;
+    int blocksPerBand;
+    mutable std::vector<Block> blocks;
     Batch own;
     std::vector<Batch*> drawing;         ///< what drawBands() draws
     std::vector<uint16_t> clearColours;  ///< per row
