@@ -1,7 +1,7 @@
 From 20ae3f4ad56f21afd81a2676ae87db4e31d2b959 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 01:45:46 +0100
-Subject: [PATCH 36/45] Vehicles no longer fall out of the world where the map
+Subject: [PATCH 36/46] Vehicles no longer fall out of the world where the map
  is not loaded
 
 Traffic and parked cars spawn only on loaded ground and within the spawn radius; a vehicle whose ground is missing is held in place until it is there. Before, they fell, were removed and were built again every few seconds. RW_FRAMETIME: a fixed frame time for tests.

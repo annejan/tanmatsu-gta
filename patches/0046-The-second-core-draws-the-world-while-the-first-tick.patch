@@ -1,0 +1,771 @@
+From fefc6740782933bfb69a458ff72c50651fcf240a Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 05:56:52 +0100
+Subject: [PATCH 46/46] The second core draws the world while the first ticks
+ it
+
+Build 24, by turns in one run: 7 to 17% less time a frame in seven of eight blocks, in traffic 162 to 146 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/gl/DrawBuffer.hpp             |   2 +
+ rwcore/gl/SoftInUse.hpp              |  28 +++++++
+ rwcore/gl/TextureData.hpp            |   3 +
+ rwengine/CMakeLists.txt              |   2 +
+ rwengine/src/render/GameRenderer.cpp |  62 ++++++++--------
+ rwengine/src/render/GameRenderer.hpp |   7 ++
+ rwengine/src/render/SoftCrew.cpp     | 106 +++++++++++++++++++++++++++
+ rwengine/src/render/SoftCrew.hpp     |  37 ++++++++++
+ rwengine/src/render/SoftRenderer.cpp |  81 ++++++++++++++++++++
+ rwengine/src/render/SoftRenderer.hpp |  38 ++++++++++
+ rwgame/RWGame.cpp                    |  95 +++++++++++++++++++++---
+ rwgame/RWGame.hpp                    |   5 ++
+ 12 files changed, 424 insertions(+), 42 deletions(-)
+ create mode 100644 rwcore/gl/SoftInUse.hpp
+ create mode 100644 rwengine/src/render/SoftCrew.cpp
+ create mode 100644 rwengine/src/render/SoftCrew.hpp
+
+diff --git a/rwcore/gl/DrawBuffer.hpp b/rwcore/gl/DrawBuffer.hpp
+index f9d3eb9f..004a0ffa 100644
+--- a/rwcore/gl/DrawBuffer.hpp
++++ b/rwcore/gl/DrawBuffer.hpp
+@@ -1,6 +1,7 @@
+ #ifndef _LIBRW_DRAWBUFFER_HPP_
+ #define _LIBRW_DRAWBUFFER_HPP_
+ 
++#include <gl/SoftInUse.hpp>
+ #include <gl/gl_core_3_3.h>
+ 
+ #include <cstdint>
+@@ -71,6 +72,7 @@ public:
+         SoftMesh(const SoftMesh&) = delete;
+         SoftMesh& operator=(const SoftMesh&) = delete;
+         ~SoftMesh() {
++            SoftInUse::wait();
+             total() -= bytes();
+         }
+     };
+diff --git a/rwcore/gl/SoftInUse.hpp b/rwcore/gl/SoftInUse.hpp
+new file mode 100644
+index 00000000..df0bd99e
+--- /dev/null
++++ b/rwcore/gl/SoftInUse.hpp
+@@ -0,0 +1,28 @@
++#ifndef _LIBRW_SOFTINUSE_HPP_
++#define _LIBRW_SOFTINUSE_HPP_
++
++#include <atomic>
++
++/**
++ * The software renderer can draw a frame on a second core while the world
++ * ticks. Whatever it reads (meshes, texels, the table of textures) has to wait
++ * for that frame before it goes away or changes.
++ */
++struct SoftInUse {
++    /// Until the frame that is being drawn, if any, is done.
++    static void wait() {
++        if (busy().load(std::memory_order_acquire)) {
++            finish()();
++        }
++    }
++    static std::atomic<bool>& busy() {
++        static std::atomic<bool> b{false};
++        return b;
++    }
++    static void (*&finish())() {
++        static void (*f)() = nullptr;
++        return f;
++    }
++};
++
++#endif
+diff --git a/rwcore/gl/TextureData.hpp b/rwcore/gl/TextureData.hpp
+index c9fee3b0..254d5b60 100644
+--- a/rwcore/gl/TextureData.hpp
++++ b/rwcore/gl/TextureData.hpp
+@@ -1,6 +1,7 @@
+ #ifndef _LIBRW_TEXTUREDATA_HPP_
+ #define _LIBRW_TEXTUREDATA_HPP_
+ 
++#include <gl/SoftInUse.hpp>
+ #include <gl/gl_core_3_3.h>
+ #include <glm/vec2.hpp>
+ 
+@@ -18,11 +19,13 @@ public:
+     TextureData(GLuint name, const glm::ivec2& dims, bool alpha)
+         : texName(name), size(dims), hasAlpha(alpha) {
+         if (texName != 0) {
++            SoftInUse::wait();
+             registry()[texName] = this;
+         }
+     }
+ 
+     ~TextureData() {
++        SoftInUse::wait();
+         if (texName != 0) {
+             auto& r = registry();
+             auto it = r.find(texName);
+diff --git a/rwengine/CMakeLists.txt b/rwengine/CMakeLists.txt
+index de96be88..e30844a7 100644
+--- a/rwengine/CMakeLists.txt
++++ b/rwengine/CMakeLists.txt
+@@ -119,6 +119,8 @@ set(RWENGINE_SOURCES
+     src/render/MapRenderer.hpp
+     src/render/ObjectRenderer.cpp
+     src/render/ObjectRenderer.hpp
++    src/render/SoftCrew.cpp
++    src/render/SoftCrew.hpp
+     src/render/SoftRasterizer.cpp
+     src/render/SoftRasterizer.hpp
+     src/render/SoftRenderer.cpp
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 75a07e6d..9b57ce8a 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -27,6 +27,7 @@
+ #include "objects/InstanceObject.hpp"
+ #include "objects/GameObject.hpp"
+ #include "render/ObjectRenderer.hpp"
++#include "render/SoftCrew.hpp"
+ #include "render/GameShaders.hpp"
+ #include "render/VisualFX.hpp"
+ 
+@@ -184,6 +185,18 @@ void GameRenderer::setupRender() {
+ 
+ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+                                float alpha) {
++    queueWorld(world, camera, alpha);
++    if (softRenderer) {
++        softRenderer->finish();
++#ifndef RW_NO_GL
++        presentSoft();  // without GL the window presents the frame
++#endif
++    }
++    renderOverlay(world);
++}
++
++void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
++                              float alpha) {
+     const auto& state = world->state;
+ 
+     _renderAlpha = alpha;
+@@ -252,8 +265,6 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+     ensureSoftRenderer();
+ 
+     if (softRenderer) {
+-        softRenderer->beginFrame(sceneParams, weather.skyTopColor,
+-                                 weather.skyBottomColor);
+         const auto t0 = std::chrono::steady_clock::now();
+         RenderList renderList = createObjectRenderList(world);
+         // GL draws opaque far to near. Near to far lets the depth test
+@@ -266,7 +277,11 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+                       if (ao != bo) return ao;
+                       return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
+                   });
+-        softRenderer->stats.listUs = static_cast<uint64_t>(
++        SoftRenderer::World queued;
++        queued.scene = sceneParams;
++        queued.skyTop = weather.skyTopColor;
++        queued.skyBottom = weather.skyBottomColor;
++        queued.listUs = static_cast<uint64_t>(
+             std::chrono::duration_cast<std::chrono::microseconds>(
+                 std::chrono::steady_clock::now() - t0).count());
+         const auto* first = renderList.data();
+@@ -275,30 +290,12 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+             first, last, [](const Renderer::RenderInstruction& ri) {
+                 return ri.drawInfo.blendMode != BlendMode::BLEND_NONE;
+             });
+-        softRenderer->drawList(first, blended);
+-        softRenderer->drawWater(
+-            world->data->waterHeights, world->data->realWater,
+-            world->data->findSlotTexture("particle", "water_old"));
+-        softRenderer->drawList(blended, last);
+-        // The textures of this list stay loaded until the next world tick,
+-        // but draw now: the time below is then the whole scene's.
+-        softRenderer->raster().flush();
+-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(
+-                            std::chrono::steady_clock::now() - t0).count();
+-        if (std::getenv("RW_SOFTSTATS")) {
+-            static int frame = 0;
+-            if (++frame % 60 == 0) {
+-                const auto& st = softRenderer->stats;
+-                std::fprintf(stderr, "SOFT us %lld list %zu hidden %llu draws %llu tris in %llu drawn %llu pixels %llu\n",
+-                             static_cast<long long>(us), renderList.size(), static_cast<unsigned long long>(st.hidden), static_cast<unsigned long long>(st.draws),
+-                             (unsigned long long)st.trianglesIn,
+-                             (unsigned long long)st.trianglesDrawn,
+-                             (unsigned long long)softRenderer->raster().stats.pixels);
+-            }
+-        }
+-#ifndef RW_NO_GL
+-        presentSoft();  // without GL the window presents the frame
+-#endif
++        queued.opaque = std::size_t(blended - first);
++        queued.list = std::move(renderList);
++        queued.waterHeights = world->data->waterHeights;
++        queued.waterTiles = world->data->realWater;
++        queued.waterTexture = world->data->findSlotTexture("particle", "water_old");
++        softRenderer->queue(std::move(queued));
+     } else {
+     renderer->pushDebugGroup("Water");
+ 
+@@ -330,7 +327,9 @@ void GameRenderer::renderWorld(GameWorld* world, const ViewCamera& camera,
+     renderEffects(world);
+     profEffects = renderer->popDebugGroup();
+     }  // !softRenderer
++}
+ 
++void GameRenderer::renderOverlay(GameWorld* world) {
+     glDisable(GL_DEPTH_TEST);
+ 
+     GLuint splashTexName = 0;
+@@ -623,11 +622,10 @@ void GameRenderer::ensureSoftRenderer() {
+     // the badge does on its two cores (its platform layer sets this itself).
+     const char* threads = std::getenv("RW_SOFTTHREADS");
+     if (threads && threads[0] == '2') {
+-        soft::Rasterizer::parallel = [](void (*job)(void*), void* arg) {
+-            std::thread second(job, arg);
+-            job(arg);
+-            second.join();
+-        };
++        static std::thread second;
++        soft::Crew::install(
++            [](soft::Crew::Job job, void* arg) { second = std::thread(job, arg); },
++            [] { second.join(); });
+     }
+ #endif
+     const char* s = std::getenv("RW_SOFT");
+diff --git a/rwengine/src/render/GameRenderer.hpp b/rwengine/src/render/GameRenderer.hpp
+index 63921cc1..b7934d48 100644
+--- a/rwengine/src/render/GameRenderer.hpp
++++ b/rwengine/src/render/GameRenderer.hpp
+@@ -97,6 +97,13 @@ public:
+      */
+     void renderWorld(GameWorld* world, const ViewCamera& camera, float alpha);
+ 
++    /// renderWorld() in two halves, for drawing on a second core in between:
++    /// with the software renderer the first only queues the world
++    /// (SoftRenderer::start() and finish()). The second draws the fade, the
++    /// splash and the bars of a cutscene over the finished world.
++    void queueWorld(GameWorld* world, const ViewCamera& camera, float alpha);
++    void renderOverlay(GameWorld* world);
++
+     /**
+      * Renders the effects (Particles, Lighttrails etc)
+      */
+diff --git a/rwengine/src/render/SoftCrew.cpp b/rwengine/src/render/SoftCrew.cpp
+new file mode 100644
+index 00000000..94dfd675
+--- /dev/null
++++ b/rwengine/src/render/SoftCrew.cpp
+@@ -0,0 +1,106 @@
++#include "render/SoftCrew.hpp"
++
++#include <atomic>
++#include <cstdint>
++#ifndef RW_TANMATSU
++#include <thread>
++#endif
++
++#include "render/SoftRasterizer.hpp"
++
++namespace soft {
++
++void (*Crew::perform)(Job, void*) = nullptr;
++
++namespace {
++void (*startSecond)(Crew::Job, void*) = nullptr;
++void (*waitSecond)() = nullptr;
++
++// The job that the leader offers. state: kOpen while it may be entered, the
++// number of helpers inside in the low bits, above them a count of the offers,
++// so a helper enters each only once.
++constexpr uint32_t kInside = 0xFF, kOpen = 0x100, kOffer = 0x200;
++std::atomic<uint32_t> state{0};
++Crew::Job offered = nullptr;
++void* offeredArg = nullptr;
++
++std::atomic<bool> leading{false}, finished{false};
++Crew::Job leaderJob = nullptr;
++void* leaderArg = nullptr;
++
++void perform(Crew::Job job, void* arg) {
++    if (Crew::perform) {
++        Crew::perform(job, arg);
++    } else {
++        job(arg);
++    }
++}
++
++void pause() {
++#ifndef RW_TANMATSU
++    std::this_thread::yield();
++#else
++    __asm__ volatile("nop; nop; nop; nop; nop; nop; nop; nop");
++#endif
++}
++}  // namespace
++
++void Crew::install(void (*start)(Job, void*), void (*wait)()) {
++    startSecond = start;
++    waitSecond = wait;
++    Rasterizer::parallel = run;
++}
++
++bool Crew::hasSecond() {
++    return startSecond != nullptr;
++}
++
++void Crew::run(Job job, void* arg) {
++    if (!leading.load(std::memory_order_relaxed)) {
++        startSecond(job, arg);
++        soft::perform(job, arg);
++        waitSecond();
++        return;
++    }
++    offered = job;
++    offeredArg = arg;
++    const uint32_t offer = (state.load(std::memory_order_relaxed) & ~(kInside | kOpen)) + kOffer;
++    state.store(offer | kOpen, std::memory_order_release);
++    soft::perform(job, arg);
++    state.fetch_and(~kOpen, std::memory_order_relaxed);
++    while (state.load(std::memory_order_acquire) & kInside) {
++        pause();
++    }
++}
++
++void Crew::lead(Job job, void* arg) {
++    leaderJob = job;
++    leaderArg = arg;
++    finished.store(false, std::memory_order_relaxed);
++    leading.store(true, std::memory_order_relaxed);
++    startSecond(
++        [](void*) {
++            leaderJob(leaderArg);
++            finished.store(true, std::memory_order_release);
++        },
++        nullptr);
++}
++
++void Crew::join() {
++    uint32_t last = 0;
++    while (!finished.load(std::memory_order_acquire)) {
++        uint32_t s = state.load(std::memory_order_relaxed);
++        if ((s & kOpen) && (s & ~(kInside | kOpen)) != last &&
++            state.compare_exchange_strong(s, s + 1, std::memory_order_acquire)) {
++            last = s & ~(kInside | kOpen);
++            soft::perform(offered, offeredArg);
++            state.fetch_sub(1, std::memory_order_release);
++        } else {
++            pause();
++        }
++    }
++    waitSecond();
++    leading.store(false, std::memory_order_relaxed);
++}
++
++}  // namespace soft
+diff --git a/rwengine/src/render/SoftCrew.hpp b/rwengine/src/render/SoftCrew.hpp
+new file mode 100644
+index 00000000..0250c96e
+--- /dev/null
++++ b/rwengine/src/render/SoftCrew.hpp
+@@ -0,0 +1,37 @@
++#ifndef _RWENGINE_SOFTCREW_HPP_
++#define _RWENGINE_SOFTCREW_HPP_
++
++namespace soft {
++
++/**
++ * The two cores that draw. Either both start a job together (run()), or the
++ * second core leads: it works through a whole frame by itself (lead()) while
++ * the first does something else, until that one comes to help (join()). The
++ * jobs in the frame are the same ones: each takes pieces of work from a
++ * counter until there are none left, so a core may come late or not at all.
++ */
++class Crew {
++public:
++    using Job = void (*)(void*);
++
++    /// start(job, arg) runs the job on the second core, wait() returns when it
++    /// is done. Until this is called there is only one core.
++    static void install(void (*start)(Job, void*), void (*wait)());
++    static bool hasSecond();
++
++    /// The job on both cores; returns when both are done with it. For
++    /// Rasterizer::parallel.
++    static void run(Job job, void* arg);
++
++    /// The job on the second core. run() is the leader's until join().
++    static void lead(Job job, void* arg);
++    /// Help the leader, and return when its job is done.
++    static void join();
++
++    /// When set, it runs the jobs of run(): to measure them.
++    static void (*perform)(Job job, void* arg);
++};
++
++}  // namespace soft
++
++#endif
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index af0ad204..320da445 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -4,6 +4,8 @@
+ 
+ #include <algorithm>
+ #include <atomic>
++#include <cstdio>
++#include <cstdlib>
+ #include <cstring>
+ 
+ #include <data/Clump.hpp>
+@@ -12,9 +14,88 @@
+ #include <gl/TextureData.hpp>
+ #include <rw/types.hpp>
+ 
++#include "render/SoftCrew.hpp"
++
+ SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
+ }
+ 
++SoftRenderer::~SoftRenderer() {
++    release();
++}
++
++namespace {
++SoftRenderer* inUse = nullptr;
++}
++
++void SoftRenderer::queue(World&& newWorld) {
++    next = std::move(newWorld);
++    hasNext = true;
++    inUse = this;
++    SoftInUse::finish() = [] { inUse->release(); };
++    SoftInUse::busy().store(true, std::memory_order_release);
++}
++
++void SoftRenderer::start() {
++    if (!hasNext || isStarted) {
++        return;
++    }
++    std::swap(world, next);
++    hasNext = false;
++    if (!soft::Crew::hasSecond()) {
++        drawWorld();
++        isDrawn = true;
++        return;
++    }
++    isStarted = true;
++    soft::Crew::lead([](void* self) { static_cast<SoftRenderer*>(self)->drawWorld(); }, this);
++}
++
++void SoftRenderer::join() {
++    if (isStarted) {
++        soft::Crew::join();
++        isStarted = false;
++        isDrawn = true;
++    }
++}
++
++void SoftRenderer::release() {
++    join();
++    hasNext = false;
++    SoftInUse::busy().store(false, std::memory_order_release);
++}
++
++void SoftRenderer::finish() {
++    join();
++    if (!isDrawn) {
++        if (!hasNext) {
++            return;
++        }
++        std::swap(world, next);
++        hasNext = false;
++        drawWorld();
++    }
++    isDrawn = false;
++    static const bool print = std::getenv("RW_SOFTSTATS") != nullptr;
++    static int frame = 0;
++    if (print && ++frame % 60 == 0) {
++        std::fprintf(stderr, "SOFT list %zu hidden %llu draws %llu tris in %llu drawn %llu pixels %llu\n",
++                     world.list.size(), (unsigned long long)stats.hidden,
++                     (unsigned long long)stats.draws, (unsigned long long)stats.trianglesIn,
++                     (unsigned long long)stats.trianglesDrawn,
++                     (unsigned long long)rasterizer.stats.pixels);
++    }
++}
++
++void SoftRenderer::drawWorld() {
++    beginFrame(world.scene, world.skyTop, world.skyBottom);
++    stats.listUs = world.listUs;
++    const auto* const first = world.list.data();
++    drawList(first, first + world.opaque);
++    drawWater(world.waterHeights, world.waterTiles, world.waterTexture);
++    drawList(first + world.opaque, first + world.list.size());
++    rasterizer.flush();
++}
++
+ namespace {
+ // What drawParts() hands out. Static, so they sit in internal RAM on the
+ // badge; only one drawList() runs at a time.
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index fc7583db..9033f153 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -25,6 +25,35 @@ class TextureData;
+ class SoftRenderer {
+ public:
+     SoftRenderer(int width, int height);
++    ~SoftRenderer();
++    SoftRenderer(const SoftRenderer&) = delete;
++    SoftRenderer& operator=(const SoftRenderer&) = delete;
++
++    /// All that a picture of the world is drawn from: the opaque objects, the
++    /// water, the blended objects. Meshes and textures stay where they are.
++    struct World {
++        Renderer::SceneUniformData scene{};
++        glm::vec3 skyTop{0.f}, skyBottom{0.f};
++        std::vector<Renderer::RenderInstruction> list;
++        std::size_t opaque = 0;  ///< the first so many of the list
++        const float* waterHeights = nullptr;
++        const uint8_t* waterTiles = nullptr;
++        const TextureData* waterTexture = nullptr;
++        uint64_t listUs = 0;  ///< building and sorting the list
++    };
++    /// The world to draw next. The one before may still be drawn.
++    void queue(World&& world);
++    /// False too when a mesh or texture has gone since queue(): queue again.
++    bool queued() const {
++        return hasNext;
++    }
++    /// Draw the queued world on the second core, or with one core at once.
++    /// Until finish() nothing else may be drawn. Meshes and textures wait
++    /// for it by themselves before they go (SoftInUse).
++    void start();
++    /// Returns when the started world is drawn. Without one it draws the
++    /// queued world, on all cores.
++    void finish();
+ 
+     void beginFrame(const Renderer::SceneUniformData& scene,
+                     const glm::vec3& skyTop, const glm::vec3& skyBottom);
+@@ -81,6 +110,15 @@ public:
+     Stats stats;
+ 
+ private:
++    void drawWorld();
++    void join();
++    /// Before something that a world may use goes away.
++    void release();
++    World world, next;
++    bool hasNext = false;    ///< next is to be drawn
++    bool isStarted = false;  ///< the second core draws world
++    bool isDrawn = false;    ///< world was started and is done, before finish()
++
+     int windowW = 0, windowH = 0;
+     /// What one core needs to turn meshes into triangles.
+     /// A vertex of the mesh that is being drawn. Its place on the screen
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index 0b7c5123..02796c44 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -57,9 +57,9 @@ constexpr float kMaxPhysicsSubSteps = 2;
+ /// Where the time goes: a log line every 5 seconds, for the badge's SD log.
+ struct FrameSplit {
+     using Clock = std::chrono::steady_clock;
+-    enum Part { Stream, Physics, State, Objects, Render, Present, Count };
++    enum Part { Stream, Physics, State, Objects, Render, Wait, Present, Count };
+     float ms[Count]{};
+-    float listMs = 0.f, pixelMs = 0.f;  ///< parts of Render
++    float listMs = 0.f, pixelMs = 0.f;  ///< parts of drawing, maybe in other parts' time
+     float worst = 0.f;
+     int frames = 0;
+     int ticks = 0;
+@@ -87,17 +87,44 @@ struct FrameSplit {
+         std::snprintf(line, sizeof(line),
+                       "%.1f fps, worst %.0f ms, %.1f physics steps a frame of "
+                       "%.1f ms; a frame: stream %.1f state %.1f objects %.1f "
+-                      "render %.1f (list %.1f pixels %.1f) "
++                      "render %.1f wait %.1f (list %.1f pixels %.1f) "
+                       "present %.1f ms, %u triangles",
+                       n * 1000.f / total, worst, ticks / n, ms[Physics] / t,
+                       ms[Stream] / n, ms[State] / n, ms[Objects] / n,
+-                      ms[Render] / n, listMs / n, pixelMs / n, ms[Present] / n,
++                      ms[Render] / n, ms[Wait] / n, listMs / n, pixelMs / n, ms[Present] / n,
+                       triangles);
+         log.info("Frame", line);
+         *this = FrameSplit{};
+     }
+ };
+ FrameSplit gSplit;
++
++// Two ways to do something, by turns of 16 frames in one run, so both see
++// the same scene. The first frames of a turn still have the other way in
++// them and do not count.
++struct CompareFrames {
++    float seconds[2]{};
++    int frames[2]{};
++    int frame = 0;
++
++    /// Which way this frame goes; lastFrame: how long the one before took.
++    bool next(Logger& log, float lastFrame) {
++        const int way = (frame / 16) & 1;
++        if (frame % 16 > 2 && lastFrame < 1.f) {
++            seconds[way] += lastFrame;
++            ++frames[way];
++        }
++        if (++frame % 256 == 0) {
++            char line[96];
++            std::snprintf(line, sizeof(line), "way 0: %.1f ms a frame, way 1: %.1f ms",
++                          seconds[0] * 1000.f / frames[0], seconds[1] * 1000.f / frames[1]);
++            log.info("Compare", line);
++            *this = CompareFrames{};
++        }
++        return (frame / 16) & 1;
++    }
++};
++CompareFrames gCompare;
+ #define RW_SPLIT_START() gSplit.start()
+ #define RW_SPLIT(part) gSplit.stop(FrameSplit::part)
+ #else
+@@ -488,7 +515,7 @@ int RWGame::run() {
+         auto frameTime =
+             chrono::duration<float>(currentFrame - lastFrame).count();
+         lastFrame = currentFrame;
+-#ifndef RW_TANMATSU
++        const float frameTime0 = frameTime;
+         // RW_FRAMETIME=seconds: every frame lasts this long for the world,
+         // to run the game like a slow machine does, but at full speed.
+         static const char* fixedTime = std::getenv("RW_FRAMETIME");
+@@ -497,7 +524,6 @@ int RWGame::run() {
+         static const char* frames = std::getenv("RW_FRAMES");
+         static long frameCount = 0;
+         if (frames && ++frameCount > std::strtol(frames, nullptr, 10)) break;
+-#endif
+ 
+         if (!world->isPaused()) {
+             // Clamp frameTime, so we won't freeze completely. Before the sum:
+@@ -513,7 +539,26 @@ int RWGame::run() {
+         }
+ 
+         RW_SPLIT_START();
+-        render(1, frameTime);
++#ifdef RW_NO_GL
++        // The second core draws the world while this one ticks: the picture
++        // is the world of one tick ago, with the HUD of now. RW_AHEAD=0: tick,
++        // then draw on both cores. RW_AHEAD=ab: by turns, to compare them.
++        static const char* ahead = std::getenv("RW_AHEAD");
++        static const bool compare = ahead && ahead[0] == 'a';
++        const bool drawAhead =
++            compare ? gCompare.next(log, frameTime0) : !(ahead && ahead[0] == '0');
++        auto& queued = getRenderer().softRenderer;
++        if (drawAhead) {
++            queueWorld(1);  // while the second core still draws the last one
++            RW_SPLIT(Render);
++            queued->finish();
++            RW_SPLIT(Wait);
++            renderOverlay();
++        } else
++#endif
++        {
++            render(1, frameTime);
++        }
+ #ifdef RW_NO_GL
+         if (auto& soft = getRenderer().softRenderer) {
+             // What is left of Render is mostly the vertices.
+@@ -572,7 +617,20 @@ int RWGame::run() {
+ 
+         // Make sure the topmost state is the correct state
+         stateManager.updateStack();
++
++#ifdef RW_NO_GL
++        if (drawAhead && stateManager.currentState()) {
++            RW_SPLIT_START();
++            // At the first frame, or when something it needs has gone.
++            if (!queued->queued()) queueWorld(1);
++            queued->start();
++            RW_SPLIT(Render);
++        }
++#endif
+     }
++#ifdef RW_NO_GL
++    if (auto& soft = getRenderer().softRenderer) soft->finish();
++#endif
+ 
+     stateManager.clear();
+ 
+@@ -855,10 +913,21 @@ void RWGame::render(float alpha, float time) {
+     RW_PROFILE_SCOPEC(__func__, MP_CORNFLOWERBLUE);
+     RW_UNUSED(time);
+ 
++    queueWorld(alpha);
++    if (auto& soft = renderer.softRenderer) {
++        soft->finish();
++        if (soft->queued()) soft->finish();  // that was the one before
++#ifndef RW_NO_GL
++        renderer.presentSoft();
++#endif
++    }
++    renderOverlay();
++}
++
++void RWGame::queueWorld(float alpha) {
+     lastDraws = getRenderer().getRenderer().getDrawCount();
+ 
+     getRenderer().getRenderer().swap();
+-    imgui.startFrame();
+ 
+     // Update the camera
+     if (!stateManager.states.empty()) {
+@@ -868,7 +937,7 @@ void RWGame::render(float alpha, float time) {
+     glm::ivec2 windowSize = getWindow().getSize();
+     renderer.setViewport(windowSize.x, windowSize.y);
+ 
+-    ViewCamera viewCam = currentCam;
++    viewCam = currentCam;
+ 
+     viewCam.frustum.aspectRatio =
+         windowSize.x / static_cast<float>(windowSize.y);
+@@ -884,9 +953,15 @@ void RWGame::render(float alpha, float time) {
+ 
+     renderer.getRenderer().pushDebugGroup("World");
+ 
+-    renderer.renderWorld(world.get(), viewCam, alpha);
++    renderer.queueWorld(world.get(), viewCam, alpha);
+ 
+     renderer.getRenderer().popDebugGroup();
++}
++
++void RWGame::renderOverlay() {
++    imgui.startFrame();
++
++    renderer.renderOverlay(world.get());
+ 
+     renderDebugView();
+ 
+diff --git a/rwgame/RWGame.hpp b/rwgame/RWGame.hpp
+index 26717451..fccb84f1 100644
+--- a/rwgame/RWGame.hpp
++++ b/rwgame/RWGame.hpp
+@@ -49,6 +49,7 @@ private:
+ 
+     bool inFocus = true;
+     ViewCamera currentCam;
++    ViewCamera viewCam;  ///< as queueWorld() used it
+ 
+     DebugViewMode debugview_ = DebugViewMode::Disabled;
+     int lastDraws{0};  /// Number of draws issued for the last frame.
+@@ -117,6 +118,10 @@ public:
+ private:
+     void tick(float dt);
+     void render(float alpha, float dt);
++    /// The two halves of render(): the world (with the software renderer it
++    /// only waits to be drawn), and what comes on top of it.
++    void queueWorld(float alpha);
++    void renderOverlay();
+ 
+     void renderDebugPaths();
+ 
+-- 
+2.56.1
+

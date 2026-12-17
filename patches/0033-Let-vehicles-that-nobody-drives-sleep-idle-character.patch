@@ -1,7 +1,7 @@
 From f2f4d83442187a0ad3ff10532097a23985272617 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 00:24:18 +0100
-Subject: [PATCH 33/45] Let vehicles that nobody drives sleep; idle characters
+Subject: [PATCH 33/46] Let vehicles that nobody drives sleep; idle characters
  step less often
 
 Every vehicle had Bullet's sleeping switched off, so parked cars and waiting

@@ -3,13 +3,8 @@
 #pragma once
 
 #ifdef RW_PERF
-/// Around a job that both cores run, on the core that starts it.
-void rw_perf_begin();
-void rw_perf_end(void (*job)(void*));
-/// Runs the job, on each core.
+/// Switches the cache counters on.
+void rw_perf_start();
+/// Runs the job and counts what this core does in it.
 void rw_perf_run(void (*job)(void*), void* arg);
-#else
-inline void rw_perf_begin() {}
-inline void rw_perf_end(void (*)(void*)) {}
-inline void rw_perf_run(void (*job)(void*), void* arg) { job(arg); }
 #endif

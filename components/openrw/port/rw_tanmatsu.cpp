@@ -9,6 +9,7 @@
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <string>
 
 #include "bsp/device.h"
@@ -22,7 +23,7 @@
 #include "tpk_display.h"
 #include "tpk_sdlog.h"
 
-#include "render/SoftRasterizer.hpp"
+#include "render/SoftCrew.hpp"
 #include "rw_perf.h"
 
 int rwgame_main(int argc, const char* argv[]);
@@ -35,42 +36,53 @@ std::string gGameDir;
 rw_fatal_cb_t gFatal = nullptr;
 esp_timer_handle_t gHeartbeat = nullptr;
 
+// Bytes of the drawing task's stack that were never used.
+unsigned raster_stack_left();
+
 void heartbeat(void*) {
     tpk_display_stats_t ds{};
     tpk_display_get_stats(&ds);
     // Not the largest free block: that walks the whole heap with interrupts
     // off, the panel misses a refresh and blinks light blue.
-    ESP_LOGI(TAG, "heartbeat: PSRAM free %u, internal free %u, shown %lu replaced %lu",
+    ESP_LOGI(TAG, "heartbeat: PSRAM free %u, internal free %u, shown %lu replaced %lu, raster stack left %u",
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
-             static_cast<unsigned long>(ds.presented), static_cast<unsigned long>(ds.replaced));
+             static_cast<unsigned long>(ds.presented), static_cast<unsigned long>(ds.replaced),
+             raster_stack_left());
 }
 
-// The rasteriser's second core. The game draws on core 0; this task draws
-// on core 1, below audio (10) and present (8), so they still interrupt it.
+// The rasteriser's second core. The game runs on core 0; this task draws on
+// core 1, below audio (10) and present (8), so they still interrupt it. It
+// draws the world by itself while the game ticks, and the game helps it when
+// it is done (soft::Crew).
 struct SecondCore {
     SemaphoreHandle_t go = nullptr, done = nullptr;
     void (*job)(void*) = nullptr;
     void* arg = nullptr;
 };
 SecondCore gSecond;
+TaskHandle_t gRasterTask = nullptr;
+
+unsigned raster_stack_left() {
+    return gRasterTask ? static_cast<unsigned>(uxTaskGetStackHighWaterMark(gRasterTask)) : 0;
+}
 
 void raster_task(void*) {
     for (;;) {
         xSemaphoreTake(gSecond.go, portMAX_DELAY);
-        rw_perf_run(gSecond.job, gSecond.arg);
+        gSecond.job(gSecond.arg);
         xSemaphoreGive(gSecond.done);
     }
 }
 
-void on_both_cores(void (*job)(void*), void* arg) {
+void second_start(void (*job)(void*), void* arg) {
     gSecond.job = job;
     gSecond.arg = arg;
-    rw_perf_begin();
     xSemaphoreGive(gSecond.go);
-    rw_perf_run(job, arg);
+}
+
+void second_wait() {
     xSemaphoreTake(gSecond.done, portMAX_DELAY);
-    rw_perf_end(job);
 }
 
 void start_second_core() {
@@ -78,11 +90,15 @@ void start_second_core() {
     gSecond.done = xSemaphoreCreateBinary();
     if (!gSecond.go || !gSecond.done ||
         xTaskCreatePinnedToCore(raster_task, "rw-raster", 8192, nullptr, 4,
-                                nullptr, 1) != pdPASS) {
+                                &gRasterTask, 1) != pdPASS) {
         ESP_LOGW(TAG, "no second core for drawing: not enough internal RAM");
         return;
     }
-    soft::Rasterizer::parallel = on_both_cores;
+#ifdef RW_PERF
+    rw_perf_start();
+    soft::Crew::perform = rw_perf_run;
+#endif
+    soft::Crew::install(second_start, second_wait);
 }
 
 void game_task(void*) {
@@ -98,6 +114,16 @@ void game_task(void*) {
     // A file "autoplay" in the folder of the logs: the game plays its start
     // itself, to measure a build with nobody at the badge.
     if (FILE* f = std::fopen("/sd/openrw/autoplay", "rb")) {
+        // Lines NAME=value in it are settings for that run (RW_AHEAD=ab).
+        char line[96];
+        while (std::fgets(line, sizeof(line), f)) {
+            line[std::strcspn(line, "\r\n")] = 0;
+            char* value = std::strchr(line, '=');
+            if (!value || std::strncmp(line, "RW_", 3) != 0) continue;
+            *value++ = 0;
+            setenv(line, value, 1);
+            ESP_LOGI(TAG, "setting %s=%s", line, value);
+        }
         std::fclose(f);
         setenv("RW_AUTOPLAY", "1", 0);
         ESP_LOGI(TAG, "autoplay");
