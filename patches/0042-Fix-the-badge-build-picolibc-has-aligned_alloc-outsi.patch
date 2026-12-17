@@ -1,0 +1,36 @@
+From f58d2920cf98ef4a73c07c093dafe72b12bf2dd0 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 04:24:26 +0100
+Subject: [PATCH 42/42] Fix the badge build: picolibc has aligned_alloc()
+ outside std
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/platform/FileHandle.hpp | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/rwcore/platform/FileHandle.hpp b/rwcore/platform/FileHandle.hpp
+index 37bd68fa..58e9059b 100644
+--- a/rwcore/platform/FileHandle.hpp
++++ b/rwcore/platform/FileHandle.hpp
+@@ -4,7 +4,7 @@
+ #include <cstddef>
+ #include <memory>
+ #ifdef RW_TANMATSU
+-#include <cstdlib>
++#include <stdlib.h>
+ #include <new>
+ #endif
+ 
+@@ -15,7 +15,7 @@ inline std::unique_ptr<char[]> makeFileBuffer(size_t size) {
+     // the driver reads one sector of 512 bytes per command, seven times
+     // slower. On ESP-IDF delete[] frees what aligned_alloc() gives.
+     constexpr size_t kLine = 128;
+-    void* memory = std::aligned_alloc(kLine, (size + kLine) & ~(kLine - 1));
++    void* memory = ::aligned_alloc(kLine, (size + kLine) & ~(kLine - 1));
+     if (!memory) throw std::bad_alloc();
+     return std::unique_ptr<char[]>(static_cast<char*>(memory));
+ #else
+-- 
+2.56.1
+
