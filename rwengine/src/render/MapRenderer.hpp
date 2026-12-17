@@ -1,8 +1,11 @@
 #ifndef _RWENGINE_MAPRENDERER_HPP_
 #define _RWENGINE_MAPRENDERER_HPP_
 
+#include <array>
+#include <cstdint>
 #include <memory>
 #include <string>
+#include <vector>
 
 #include <gl/DrawBuffer.hpp>
 #include <gl/GeometryBuffer.hpp>
@@ -47,6 +50,19 @@ public:
 
 private:
     void drawSoft(GameWorld* world, const MapInfo& mi);
+
+    /// A map tile, ready to mix: in each texel the RGB565 colour times its
+    /// alpha, and above it what is left of the pixel below, 0 to 32.
+    struct ReadyTile {
+        int index = -1;
+        int width = 0, height = 0;
+        std::vector<uint32_t> texels;
+    };
+    std::vector<ReadyTile> readyTiles;
+
+    /// The pixels that the ring darkens: place << 6 | 0 to 32.
+    std::vector<uint32_t> ring;
+    std::array<float, 8> ringFor{};  ///< the sizes it was made for
     glm::vec4 blipColour(const BlipData& blip) const;
 
     GameData* data;

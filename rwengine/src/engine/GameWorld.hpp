@@ -352,6 +352,11 @@ public:
     std::unique_ptr<btDiscreteDynamicsWorld> dynamicsWorld;
     /// The next physics step is the last one before a picture.
     bool lastStepOfFrame = true;
+    bool firstStepOfFrame = true;
+    /// Counts the frames that step the physics.
+    unsigned physicsFrame = 0;
+    /// Where the camera is in this frame.
+    glm::vec3 eye{0.f};
 
     /// Streams IPL map instances around the player (null with RW_STREAM=0).
     std::unique_ptr<Streamer> streamer;

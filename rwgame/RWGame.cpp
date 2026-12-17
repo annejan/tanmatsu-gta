@@ -735,7 +735,10 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime,
         RW_SPLIT(Stream);
         {
             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
+            ++world->physicsFrame;
+            world->eye = currentCam.position;
             for (int i = 0; i < steps; ++i) {
+                world->firstStepOfFrame = i == 0;
                 world->lastStepOfFrame = i + 1 == steps;
                 world->dynamicsWorld->stepSimulation(
                         deltaTime * world->state->basic.timeScale,

@@ -327,19 +327,45 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
         view, glm::vec3(glm::vec2(-1.f, 1.f) * mi.worldCenter, 0.f));
     const glm::mat4 inverse = glm::inverse(view);
 
-    // Only the tiles that are on the screen are looked up: four at most for
-    // the radar.
-    soft::Texture tiles[MAP_BLOCK_SIZE];
-    bool isKnown[MAP_BLOCK_SIZE]{};
-    auto tileAt = [&](int index) -> const soft::Texture& {
-        if (!isKnown[index]) {
-            isKnown[index] = true;
-            const std::string name = std::string("radar") + (index < 10 ? "0" : "") +
-                                     std::to_string(index);
-            SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name),
-                                        tiles[index]);
+    // A colour spread so that its three channels can be scaled at once.
+    constexpr uint32_t kSpread = 0x07E0F81F;
+    auto spread = [](uint32_t c) { return (c | (c << 16)) & kSpread; };
+    auto joined = [](uint32_t s) { return uint16_t(s | (s >> 16)); };
+
+    // A tile never changes, so the last ones stay ready: four for the radar,
+    // which never shows more, and two rows of them for the whole map.
+    const size_t slots = mi.clipToSize ? 4 : 16;
+    if (readyTiles.size() != slots) {
+        readyTiles.clear();
+        readyTiles.resize(slots);
+        readyTiles.shrink_to_fit();
+    }
+    auto tileAt = [&](int tx, int ty) -> const ReadyTile& {
+        const int index = tx + ty * 8;
+        ReadyTile& tile = readyTiles[mi.clipToSize ? size_t((tx & 1) + (ty & 1) * 2)
+                                                   : size_t(tx + (ty & 1) * 8)];
+        if (tile.index == index) return tile;
+        const std::string name = std::string("radar") + (index < 10 ? "0" : "") +
+                                 std::to_string(index);
+        soft::Texture t;
+        tile.index = -1;
+        tile.width = tile.height = 0;
+        if (!SoftRenderer::toSoftTexture(world->data->findSlotTexture(name, name), t)) {
+            return tile;
         }
-        return tiles[index];
+        tile.index = index;
+        tile.width = t.width;
+        tile.height = t.height;
+        tile.texels.resize(size_t(t.width) * size_t(t.height));
+        for (size_t i = 0; i < tile.texels.size(); ++i) {
+            const uint32_t c = t.at(i);
+            const uint32_t a = ((c >> 24) * 32 + 127) / 255;
+            const uint16_t colour = soft::Rasterizer::pack565(
+                int(c & 0xFF), int((c >> 8) & 0xFF), int((c >> 16) & 0xFF));
+            tile.texels[i] = joined(((spread(colour) * a) >> 5) & kSpread) |
+                             (32 - a) << 16;
+        }
+        return tile;
     };
 
     // The pixels to cover: the circle, or the whole screen for the map.
@@ -352,8 +378,11 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
         y1 = std::min(rh, int(std::ceil((mi.screenPosition.y + radius) * sy)));
     }
     // The map is flat, so a step to the next pixel is the same step over it
-    // everywhere. In tiles, from the corner of the map.
+    // everywhere. In tiles, from the corner of the map, with 16 bits below
+    // the point.
     const float stepX = inverse[0].x / (tileSize * sx), stepY = inverse[0].y / (tileSize * sx);
+    const int32_t fixedStepX = int32_t(std::lround(stepX * 65536.f));
+    const int32_t fixedStepY = int32_t(std::lround(stepY * 65536.f));
     for (int y = y0; y < y1; ++y) {
         const float wy = (float(y) + .5f) / sy;
         int from = x0, to = x1;
@@ -366,68 +395,73 @@ void MapRenderer::drawSoft(GameWorld* world, const MapInfo& mi) {
             to = std::min(x1, int(std::floor((mi.screenPosition.x + half) * sx - .5f)) + 1);
         }
         const glm::vec4 start = inverse * glm::vec4(.5f / sx, wy, 0.f, 1.f);
-        const float startX = start.x / tileSize + 4.f, startY = start.y / tileSize + 4.f;
+        int32_t mapX = int32_t((start.x / tileSize + 4.f + float(from) * stepX) * 65536.f);
+        int32_t mapY = int32_t((start.y / tileSize + 4.f + float(from) * stepY) * 65536.f);
         uint16_t* row = fb + size_t(y) * size_t(rw);
-        for (int x = from; x < to; ++x) {
-            const float fx = startX + float(x) * stepX, fy = startY + float(x) * stepY;
-            if (!(fx >= 0.f && fx < 8.f && fy >= 0.f && fy < 8.f)) continue;
-            const int tx = int(fx), ty = int(fy);
-            const int index = tx + ty * 8;
-            if (index >= MAP_BLOCK_SIZE) continue;
-            const soft::Texture& t = isKnown[index] ? tiles[index] : tileAt(index);
-            if (!t.width) continue;
-            // GL samples at TexCoord * 0.99, so never past the last texel.
-            const int u = int((fx - float(tx)) * 0.99f * float(t.width));
-            const int v = int((fy - float(ty)) * 0.99f * float(t.height));
-            const uint32_t c = t.at(size_t(v) * size_t(t.width) + size_t(u));
-            const int a = int(c >> 24);
-            if (a == 0) continue;
-            int r = int(c & 0xFF), g = int((c >> 8) & 0xFF), b = int((c >> 16) & 0xFF);
-            if (a < 255) {
-                const uint16_t d = row[x];
-                const int dr = (d >> 11) << 3, dg = ((d >> 5) & 63) << 2, db = (d & 31) << 3;
-                r = dr + (r - dr) * a / 255;
-                g = dg + (g - dg) * a / 255;
-                b = db + (b - db) * a / 255;
+        int currentX = -1, currentY = -1;
+        const ReadyTile* tile = nullptr;
+        uint32_t across = 0, down = 0;
+        for (int x = from; x < to; ++x, mapX += fixedStepX, mapY += fixedStepY) {
+            const int tx = mapX >> 16, ty = mapY >> 16;
+            if (tx != currentX || ty != currentY) {
+                currentX = tx;
+                currentY = ty;
+                const bool isOnMap = tx >= 0 && tx < 8 && ty >= 0 && ty < 8 &&
+                                     tx + ty * 8 < MAP_BLOCK_SIZE;
+                tile = isOnMap ? &tileAt(tx, ty) : nullptr;
+                if (tile && !tile->width) tile = nullptr;
+                if (tile) {
+                    // GL samples at TexCoord * 0.99, so never past the last
+                    // texel.
+                    across = uint32_t(0.99f * 64.f * float(tile->width));
+                    down = uint32_t(0.99f * 64.f * float(tile->height));
+                }
             }
-            row[x] = soft::Rasterizer::pack565(r, g, b);
+            if (!tile) continue;
+            const uint32_t u = ((uint32_t(mapX) & 0xFFFF) * across) >> 22;
+            const uint32_t v = ((uint32_t(mapY) & 0xFFFF) * down) >> 22;
+            const uint32_t texel = tile->texels[size_t(v) * size_t(tile->width) + u];
+            const uint32_t rest = texel >> 16;
+            uint32_t colour = texel & 0xFFFF;
+            if (rest) colour += joined(((spread(row[x]) * rest) >> 5) & kSpread);
+            row[x] = uint16_t(colour);
         }
     }
 
     if (mi.clipToSize) {
-        // The ring: GL multiplies the frame by the disc texture.
+        // The ring: GL multiplies the frame by the disc texture, which is
+        // grey. The pixels that it darkens stay the same from frame to frame.
         soft::Texture disc;
         if (SoftRenderer::toSoftTexture(data->findSlotTexture("hud", "radardisc"), disc)) {
-            const float half = mi.screenSize * 1.07f * 0.5f;
-            const int dx0 = std::max(0, int(std::floor((mi.screenPosition.x - half) * sx)));
-            const int dx1 = std::min(rw, int(std::ceil((mi.screenPosition.x + half) * sx)));
-            const int dy0 = std::max(0, int(std::floor((mi.screenPosition.y - half) * sy)));
-            const int dy1 = std::min(rh, int(std::ceil((mi.screenPosition.y + half) * sy)));
-            // The column of the disc for each pixel, the same in all rows.
-            std::vector<int> columns(size_t(std::max(0, dx1 - dx0)), -1);
-            for (int x = dx0; x < dx1; ++x) {
-                const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
-                if (fx >= 0.f && fx < 1.f) {
-                    columns[size_t(x - dx0)] = int(fx * 0.99f * float(disc.width));
+            const std::array<float, 8> wanted{
+                float(rw), float(rh), sx, sy, mi.screenPosition.x,
+                mi.screenPosition.y, mi.screenSize, float(disc.width)};
+            if (ringFor != wanted) {
+                ringFor = wanted;
+                ring.clear();
+                const float half = mi.screenSize * 1.07f * 0.5f;
+                const int dx0 = std::max(0, int(std::floor((mi.screenPosition.x - half) * sx)));
+                const int dx1 = std::min(rw, int(std::ceil((mi.screenPosition.x + half) * sx)));
+                const int dy0 = std::max(0, int(std::floor((mi.screenPosition.y - half) * sy)));
+                const int dy1 = std::min(rh, int(std::ceil((mi.screenPosition.y + half) * sy)));
+                for (int y = dy0; y < dy1; ++y) {
+                    const float fy = ((float(y) + .5f) / sy - mi.screenPosition.y) / (2.f * half) + .5f;
+                    if (fy < 0.f || fy >= 1.f) continue;
+                    const int v = std::min(disc.height - 1, int(fy * 0.99f * float(disc.height)));
+                    for (int x = dx0; x < dx1; ++x) {
+                        const float fx = ((float(x) + .5f) / sx - mi.screenPosition.x) / (2.f * half) + .5f;
+                        if (fx < 0.f || fx >= 1.f) continue;
+                        const int u = int(fx * 0.99f * float(disc.width));
+                        const uint32_t c = disc.at(size_t(v) * size_t(disc.width) + size_t(u));
+                        const uint32_t light = (((c >> 8) & 0xFF) * 32 + 127) / 255;
+                        if (light == 32) continue;
+                        ring.push_back(uint32_t(y * rw + x) << 6 | light);
+                    }
                 }
             }
-            for (int y = dy0; y < dy1; ++y) {
-                const float fy = ((float(y) + .5f) / sy - mi.screenPosition.y) / (2.f * half) + .5f;
-                if (fy < 0.f || fy >= 1.f) continue;
-                const int v = std::min(disc.height - 1, int(fy * 0.99f * float(disc.height)));
-                uint16_t* row = fb + size_t(y) * size_t(rw);
-                const size_t line = size_t(v) * size_t(disc.width);
-                for (int x = dx0; x < dx1; ++x) {
-                    const int u = columns[size_t(x - dx0)];
-                    if (u < 0) continue;
-                    const uint32_t c = disc.at(line + size_t(u)) & 0xFFFFFF;
-                    if (c == 0xFFFFFF) continue;
-                    const uint16_t d = row[x];
-                    const int r = ((d >> 11) << 3) * int(c & 0xFF) / 255;
-                    const int g = (((d >> 5) & 63) << 2) * int((c >> 8) & 0xFF) / 255;
-                    const int b = ((d & 31) << 3) * int((c >> 16) & 0xFF) / 255;
-                    row[x] = soft::Rasterizer::pack565(r, g, b);
-                }
+            for (const uint32_t pixel : ring) {
+                uint16_t& d = fb[pixel >> 6];
+                d = joined(((spread(d) * (pixel & 63)) >> 5) & kSpread);
             }
         }
     }

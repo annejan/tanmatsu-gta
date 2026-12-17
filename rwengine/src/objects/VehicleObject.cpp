@@ -1,6 +1,7 @@
 #include "objects/VehicleObject.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <limits>
@@ -41,11 +42,26 @@ public:
         : _world(world), _vehicle(vehicle) {
     }
 
+    /// Before the rays of a step, which come in the order of the wheels.
+    void startStep() {
+        wheel = 0;
+        const GameWorld& world = *_vehicle->engine;
+        auto driver = _vehicle->getDriver();
+        mayReuse = !world.firstStepOfFrame && !(driver && driver->isPlayer());
+    }
+
     void* castRay(const btVector3& from, const btVector3& to,
                   btVehicleRaycasterResult& result) override {
+        Ground* ground = wheel < grounds.size() ? &grounds[wheel++] : nullptr;
+        const unsigned frame = _vehicle->engine->physicsFrame;
+        if (ground && mayReuse && ground->isKnown && ground->frame == frame) {
+            return meet(*ground, from, to, result);
+        }
+
         ClosestNotMeRayResultCallback rayCallback(
             _vehicle->collision->getBulletBody(), from, to);
         void* res = nullptr;
+        if (ground) ground->isKnown = false;
 
         _world->rayTest(from, to, rayCallback);
 
@@ -59,23 +75,63 @@ public:
                 result.m_hitNormalInWorld.normalize();
                 result.m_distFraction = rayCallback.m_closestHitFraction;
                 res = body;
+                if (ground && body->isStaticObject()) {
+                    *ground = {result.m_hitPointInWorld,
+                               result.m_hitNormalInWorld, frame, true};
+                }
             }
         }
 
         return reinterpret_cast<void*>(res);
     }
+
+private:
+    /// What a wheel stood on: a plane.
+    struct Ground {
+        btVector3 point{0.f, 0.f, 0.f};
+        btVector3 normal{0.f, 0.f, 1.f};
+        unsigned frame = 0;
+        bool isKnown = false;
+    };
+
+    /// The ray against the plane that the wheel's last ray found. The vehicle
+    /// asks only whether the answer is null.
+    void* meet(const Ground& ground, const btVector3& from,
+               const btVector3& to, btVehicleRaycasterResult& result) {
+        const btScalar height = ground.normal.dot(from - ground.point);
+        const btScalar fall = ground.normal.dot(from - to);
+        if (height < 0.f || height >= fall) return nullptr;
+        result.m_distFraction = height / fall;
+        result.m_hitPointInWorld = from + (to - from) * result.m_distFraction;
+        result.m_hitNormalInWorld = ground.normal;
+        return this;
+    }
+
+    std::array<Ground, 6> grounds;
+    size_t wheel = 0;
+    bool mayReuse = false;
 };
 
-/// A vehicle whose wheels rest while its body sleeps: no ray casts then.
+/// A vehicle whose wheels rest while its body sleeps: no ray casts then. With
+/// several physics steps in a frame, the wheels look for the ground in the
+/// first one and stay on the plane that they found in the others, except
+/// those of the player's vehicle.
 class SleepingVehicle final : public btRaycastVehicle {
 public:
-    using btRaycastVehicle::btRaycastVehicle;
+    SleepingVehicle(const btVehicleTuning& tuning, btRigidBody* chassis,
+                    VehicleRaycaster* raycaster)
+        : btRaycastVehicle(tuning, chassis, raycaster), raycaster(raycaster) {
+    }
 
     void updateAction(btCollisionWorld* world, btScalar step) override {
         if (getRigidBody()->isActive()) {
+            raycaster->startStep();
             btRaycastVehicle::updateAction(world, step);
         }
     }
+
+private:
+    VehicleRaycaster* raycaster;
 };
 
 class VehiclePartMotionState final : public btMotionState {
@@ -141,7 +197,8 @@ VehicleObject::VehicleObject(GameWorld* engine, const glm::vec3& pos,
     tuning.m_maxSuspensionTravelCm = travel * 100.f;
 
     physVehicle = std::make_unique<SleepingVehicle>(
-        tuning, collision->getBulletBody(), physRaycaster.get());
+        tuning, collision->getBulletBody(),
+        static_cast<VehicleRaycaster*>(physRaycaster.get()));
     physVehicle->setCoordinateSystem(0, 2, 1);
     engine->dynamicsWorld->addAction(physVehicle.get());
 

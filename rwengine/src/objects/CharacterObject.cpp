@@ -41,8 +41,9 @@ const float CharacterObject::DefaultJumpSpeed = 2.f;
 namespace {
 /// A step of a character sweeps its capsule up, forward and down. So one that
 /// is not the player takes a single step a frame, for all the physics steps of
-/// that frame: nobody sees the others. And when it stands still on the ground
-/// it looks for that ground only on every fourth frame.
+/// that frame: nobody sees the others. Far from the camera it takes one for
+/// every two frames. And when it stands still on the ground it looks for that
+/// ground only on every fourth frame.
 class SparingCharacter final : public btKinematicCharacterController {
 public:
     SparingCharacter(btPairCachingGhostObject* ghost, btConvexShape* shape,
@@ -68,6 +69,11 @@ public:
         rested = 0;
         owed += step;
         if (!world.lastStepOfFrame) return;
+        if (!isTurn && isFar()) {
+            isTurn = true;
+            return;
+        }
+        isTurn = false;
         // The walk direction is the way to go in one physics step.
         const btVector3 oneStep = m_walkDirection;
         m_walkDirection *= owed / step;
@@ -86,7 +92,15 @@ public:
     bool isPlayer = false;
 
 private:
+    bool isFar() const {
+        constexpr btScalar kFar = 35.f;
+        const btVector3 eye(world.eye.x, world.eye.y, world.eye.z);
+        return (m_ghostObject->getWorldTransform().getOrigin() - eye).length2() >
+               kFar * kFar;
+    }
+
     bool isHeld = false;
+    bool isTurn = false;  ///< far away: the last frame was left out
     void take(btCollisionWorld* collisionWorld, btScalar time) {
         CharacterObject::isStepping = true;
         btKinematicCharacterController::updateAction(collisionWorld, time);
