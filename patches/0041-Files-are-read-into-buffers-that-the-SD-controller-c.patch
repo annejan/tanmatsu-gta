@@ -1,0 +1,204 @@
+From 2493666dc57b130c7f85967eda1e8116f9fa5e2f Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Thu, 17 Dec 2026 04:22:10 +0100
+Subject: [PATCH 41/41] Files are read into buffers that the SD controller can
+ use
+
+The SD driver reads a buffer that is not on a cache line one sector of 512 bytes per command, about seven times slower. Archive members are found by index, not by a search through the names for each load.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwcore/loaders/LoaderIMG.cpp   | 11 ++++++++++-
+ rwcore/loaders/LoaderIMG.hpp   |  3 +++
+ rwcore/platform/FileHandle.hpp | 19 +++++++++++++++++++
+ rwcore/platform/FileIndex.cpp  | 32 ++++++++++++++++----------------
+ rwcore/platform/FileIndex.hpp  |  4 +++-
+ 5 files changed, 51 insertions(+), 18 deletions(-)
+
+diff --git a/rwcore/loaders/LoaderIMG.cpp b/rwcore/loaders/LoaderIMG.cpp
+index 8d729a0b..db3aae1c 100644
+--- a/rwcore/loaders/LoaderIMG.cpp
++++ b/rwcore/loaders/LoaderIMG.cpp
+@@ -7,6 +7,8 @@
+ 
+ #include <rw/debug.hpp>
+ 
++#include "platform/FileHandle.hpp"
++
+ namespace {
+ 
+ constexpr size_t kAssetRecordSize{2048};
+@@ -89,9 +91,16 @@ std::unique_ptr<char[]> LoaderIMG::loadToMemory(const std::string& assetname) {
+         RW_ERROR("Asset '" << assetname << "' not found!");
+         return nullptr;
+     }
++    return loadToMemory(assetInfo);
++}
++
++std::unique_ptr<char[]> LoaderIMG::loadToMemory(const LoaderIMGFile& assetInfo) {
++    if (!m_archive_stream.is_open()) {
++        return nullptr;
++    }
+ 
+     std::streamsize asset_size = assetInfo.size * kAssetRecordSize;
+-    auto raw_data = std::make_unique<char[]>(asset_size);
++    auto raw_data = makeFileBuffer(asset_size);
+     m_archive_stream.seekg(assetInfo.offset * kAssetRecordSize);
+     m_archive_stream.read(raw_data.get(), asset_size);
+ 
+diff --git a/rwcore/loaders/LoaderIMG.hpp b/rwcore/loaders/LoaderIMG.hpp
+index 645299c9..a5799003 100644
+--- a/rwcore/loaders/LoaderIMG.hpp
++++ b/rwcore/loaders/LoaderIMG.hpp
+@@ -49,6 +49,9 @@ public:
+     //           be aware of that.
+     std::unique_ptr<char[]> loadToMemory(const std::string& assetname);
+ 
++    /// The same, for a file that getAssetInfoByIndex() gave: no search by name.
++    std::unique_ptr<char[]> loadToMemory(const LoaderIMGFile& assetInfo);
++
+     /// Writes the contents of assetname to filename
+     bool saveAsset(const std::string& assetname, const std::string& filename);
+ 
+diff --git a/rwcore/platform/FileHandle.hpp b/rwcore/platform/FileHandle.hpp
+index fcd23f7b..37bd68fa 100644
+--- a/rwcore/platform/FileHandle.hpp
++++ b/rwcore/platform/FileHandle.hpp
+@@ -3,6 +3,25 @@
+ 
+ #include <cstddef>
+ #include <memory>
++#ifdef RW_TANMATSU
++#include <cstdlib>
++#include <new>
++#endif
++
++/// Memory to read a file into; not cleared.
++inline std::unique_ptr<char[]> makeFileBuffer(size_t size) {
++#ifdef RW_TANMATSU
++    // The SD controller writes only to memory on a cache line. For any other
++    // the driver reads one sector of 512 bytes per command, seven times
++    // slower. On ESP-IDF delete[] frees what aligned_alloc() gives.
++    constexpr size_t kLine = 128;
++    void* memory = std::aligned_alloc(kLine, (size + kLine) & ~(kLine - 1));
++    if (!memory) throw std::bad_alloc();
++    return std::unique_ptr<char[]>(static_cast<char*>(memory));
++#else
++    return std::unique_ptr<char[]>(new char[size]);
++#endif
++}
+ 
+ /**
+  * @brief Contains a pointer to a file's contents.
+diff --git a/rwcore/platform/FileIndex.cpp b/rwcore/platform/FileIndex.cpp
+index 2f366712..21dd0c73 100644
+--- a/rwcore/platform/FileIndex.cpp
++++ b/rwcore/platform/FileIndex.cpp
+@@ -3,21 +3,20 @@
+ #include <algorithm>
+ #include <cctype>
+ #include <fstream>
+-#include <sstream>
+ 
+ #include "platform/DirectoryList.hpp"
+ #include "platform/FileHandle.hpp"
+ #include "rw/debug.hpp"
+ 
+ std::string FileIndex::normalizeFilePath(const std::string &filePath) {
+-    std::ostringstream oss;
+-    std::transform(filePath.cbegin(), filePath.cend(), std::ostreambuf_iterator<char>(oss), [](char c) {
++    std::string path(filePath);
++    std::transform(path.begin(), path.end(), path.begin(), [](char c) {
+         if (c == '\\') {
+             return '/';
+         }
+-        return static_cast<char>(std::tolower(c));
++        return static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+     });
+-    return oss.str();
++    return path;
+ }
+ 
+ void FileIndex::indexTree(const std::filesystem::path &path) {
+@@ -28,10 +27,10 @@ void FileIndex::indexTree(const std::filesystem::path &path) {
+     for (const std::filesystem::path &path : listFiles(basePath, true)) {
+         auto relPath = path.lexically_relative(basePath);
+         std::string relPathName = normalizeFilePath(relPath.string());
+-        indexedData_[relPathName] = {IndexedDataType::FILE, path.string(), ""};
++        indexedData_[relPathName] = {IndexedDataType::FILE, path.string(), "", 0};
+ 
+         auto filename = normalizeFilePath(path.filename().string());
+-        indexedData_[filename] = {IndexedDataType::FILE, path.string(), ""};
++        indexedData_[filename] = {IndexedDataType::FILE, path.string(), "", 0};
+     }
+ }
+ 
+@@ -60,7 +59,7 @@ FileContentsInfo FileIndex::openFileRaw(const std::string &filePath) const {
+     dfile.seekg(0, std::ios::end);
+     auto length = dfile.tellg();
+     dfile.seekg(0);
+-    auto data = std::make_unique<char[]>(length);
++    auto data = makeFileBuffer(length);
+     dfile.read(data.get(), length);
+ 
+     return {std::move(data), static_cast<size_t>(length)};
+@@ -81,7 +80,11 @@ void FileIndex::indexArchive(const std::string &archive) {
+ 
+         std::string assetName = normalizeFilePath(asset.name);
+ 
+-        indexedData_[assetName] = {IndexedDataType::ARCHIVE, path.string(), asset.name};
++        auto& indexed = indexedData_[assetName];
++        if (indexed.type == IndexedDataType::ARCHIVE && indexed.path == path.string()) {
++            continue;  // of two with one name, the first counts
++        }
++        indexed = {IndexedDataType::ARCHIVE, path.string(), asset.name, i};
+     }
+ }
+ 
+@@ -105,12 +108,9 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
+         }
+ 
+         auto& loader = loaderPos->second;
+-        LoaderIMGFile file;
+-        auto filename = std::filesystem::path(indexedData.assetData).filename().string();
+-        if (loader.findAssetInfo(filename, file)) {
+-            length = file.size * 2048;
+-            data = loader.loadToMemory(filename);
+-        }
++        const auto& file = loader.getAssetInfoByIndex(indexedData.assetIndex);
++        length = file.size * 2048;
++        data = loader.loadToMemory(file);
+     } else {
+         std::ifstream dfile(indexedData.path, std::ios::binary);
+         if (!dfile.is_open()) {
+@@ -120,7 +120,7 @@ FileContentsInfo FileIndex::openFile(const std::string &filePath) {
+         dfile.seekg(0, std::ios::end);
+         length = dfile.tellg();
+         dfile.seekg(0);
+-        data = std::make_unique<char[]>(length);
++        data = makeFileBuffer(length);
+         dfile.read(data.get(), length);
+     }
+ 
+diff --git a/rwcore/platform/FileIndex.hpp b/rwcore/platform/FileIndex.hpp
+index 9cca0b22..1b2cae6c 100644
+--- a/rwcore/platform/FileIndex.hpp
++++ b/rwcore/platform/FileIndex.hpp
+@@ -75,11 +75,13 @@ private:
+      */
+     struct IndexedData {
+         /// Type of indexed data.
+-        IndexedDataType type;
++        IndexedDataType type = FILE;
+         /// Path of indexed data.
+         std::string path;
+         /// Extra data of assets (FIXME: use c++17 std::variant or std::option)
+         std::string assetData;
++        /// Place of an asset in its archive.
++        size_t assetIndex = 0;
+     };
+ 
+     /**
+-- 
+2.56.1
+

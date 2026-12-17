@@ -1,7 +1,7 @@
 From 5537eeaab9ea99c7fcd5876391d521391aa28fba Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Tue, 15 Dec 2026 10:21:12 +0100
-Subject: [PATCH 19/40] Built-in anim groups as constant data, not a static
+Subject: [PATCH 19/41] Built-in anim groups as constant data, not a static
  constructor
 
 The table of AnimGroups (one AnimCycleInfo per cycle each) was built by a

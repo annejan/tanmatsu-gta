@@ -1,7 +1,7 @@
 From adcc1f2afe3c8c93043e5d72a11c59ca13721ddd Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 13:21:01 +0100
-Subject: [PATCH 04/40] Pack animation keyframes
+Subject: [PATCH 04/41] Pack animation keyframes
 
 An AnimationKeyframe took 48 bytes per frame: float quaternion,
 position, scale, time and an index. Store rotations as 16-bit fixed
