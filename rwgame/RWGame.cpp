@@ -1,5 +1,7 @@
 ﻿#include "RWGame.hpp"
 
+#include "AutoPlay.hpp"
+
 #include <gl/DrawBuffer.hpp>
 #include <gl/TextureData.hpp>
 
@@ -83,12 +85,12 @@ struct FrameSplit {
         const float t = static_cast<float>(std::max(ticks, 1));
         char line[320];
         std::snprintf(line, sizeof(line),
-                      "%.1f fps, worst %.0f ms, %.1f ticks a frame; a tick: "
-                      "stream %.1f physics %.1f state %.1f objects %.1f ms; "
-                      "a frame: render %.1f (list %.1f pixels %.1f) "
+                      "%.1f fps, worst %.0f ms, %.1f physics steps a frame of "
+                      "%.1f ms; a frame: stream %.1f state %.1f objects %.1f "
+                      "render %.1f (list %.1f pixels %.1f) "
                       "present %.1f ms, %u triangles",
-                      n * 1000.f / total, worst, ticks / n, ms[Stream] / t,
-                      ms[Physics] / t, ms[State] / t, ms[Objects] / t,
+                      n * 1000.f / total, worst, ticks / n, ms[Physics] / t,
+                      ms[Stream] / n, ms[State] / n, ms[Objects] / n,
                       ms[Render] / n, listMs / n, pixelMs / n, ms[Present] / n,
                       triangles);
         log.info("Frame", line);
@@ -472,6 +474,7 @@ int RWGame::run() {
     auto lastFrame = chrono::steady_clock::now();
     const float deltaTime = GAME_TIMESTEP;
     float accumulatedTime = 0.0f;
+    float realTime = 0.0f;
 
     // Loop until we run out of states.
     bool running = true;
@@ -496,12 +499,13 @@ int RWGame::run() {
             // Clamp frameTime, so we won't freeze completely. Before the sum:
             // else the world catches up on every second of a long load, with
             // no picture until it is done, and never on a slow machine.
+            realTime += std::min(frameTime, 1.f);
             if (frameTime > 0.1f) {
                 frameTime = 0.1f;
             }
             accumulatedTime += frameTime;
 
-            accumulatedTime = tickWorld(deltaTime, accumulatedTime);
+            accumulatedTime = tickWorld(deltaTime, accumulatedTime, realTime);
         }
 
         RW_SPLIT_START();
@@ -567,16 +571,38 @@ int RWGame::run() {
     return 0;
 }
 
-float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
+float RWGame::tickWorld(const float deltaTime, float accumulatedTime,
+                        float& realTime) {
     RW_PROFILE_SCOPEC(__func__, MP_GREEN);
-    auto deltaTimeWithTimeScale =
-            deltaTime * world->state->basic.timeScale;
-
+    int steps = 0;
     while (accumulatedTime >= deltaTime) {
-        if (!stateManager.currentState()) {
-            break;
-        }
+        accumulatedTime -= deltaTime;
+        ++steps;
+    }
+    if (steps == 0) {
+        return accumulatedTime;
+    }
 
+    float logicTime = static_cast<float>(steps) * deltaTime;
+    if (state.currentCutscene && state.cutsceneStartTime >= 0.f) {
+        // At a few frames a second a scene in steps of at most 0.1 s would
+        // take twice as long as its sound.
+        steps = 1;
+        logicTime = realTime;
+        static const bool fixedTime = std::getenv("RW_FRAMETIME") != nullptr;
+        const float music =
+            fixedTime ? -1.f : world->sound.musicTime(world->cutsceneAudio);
+        if (music >= 0.f) {
+            const float scene = world->getGameTime() - state.cutsceneStartTime;
+            const float off = music - (scene + logicTime);
+            logicTime += std::abs(off) > 0.25f ? off : off * 0.1f;
+        }
+        logicTime = std::clamp(logicTime, 0.f, 1.f);
+    }
+    realTime = 0.f;
+    logicTime *= world->state->basic.timeScale;
+
+    if (stateManager.currentState()) {
         RW_SPLIT_START();
         if (world->streamer) {
             RW_PROFILE_SCOPEC("streamer", MP_DARKORANGE1);
@@ -594,7 +620,7 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
             world->streamer->update(focus);
 
             static float statsTime = 0.f;
-            statsTime += deltaTime;
+            statsTime += logicTime;
             if (statsTime >= 5.f) {
                 statsTime = 0.f;
                 const auto& s = world->streamer->getStats();
@@ -633,24 +659,28 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
         RW_SPLIT(Stream);
         {
             RW_PROFILE_SCOPEC("stepSimulation", MP_DARKORANGE1);
-            world->dynamicsWorld->stepSimulation(
-                    deltaTimeWithTimeScale, kMaxPhysicsSubSteps, deltaTime);
+            for (int i = 0; i < steps; ++i) {
+                world->dynamicsWorld->stepSimulation(
+                        deltaTime * world->state->basic.timeScale,
+                        kMaxPhysicsSubSteps, deltaTime);
+            }
         }
 
         RW_SPLIT(Physics);
 
-        stateManager.tick(deltaTimeWithTimeScale);
+        stateManager.tick(logicTime);
         RW_SPLIT(State);
 
-        tick(deltaTimeWithTimeScale);
+        tick(logicTime);
         RW_SPLIT(Objects);
 #ifdef RW_NO_GL
-        ++gSplit.ticks;
+        gSplit.ticks += steps;
 #endif
 
         getState()->swapInputState();
-
-        accumulatedTime -= deltaTime;
+        if (auto autoPlay = AutoPlay::get()) {
+            autoPlay->tick(*world);
+        }
     }
     return accumulatedTime;
 }
@@ -658,7 +688,8 @@ float RWGame::tickWorld(const float deltaTime, float accumulatedTime) {
 bool RWGame::updateInput() {
     RW_PROFILE_SCOPE(__func__);
     SDL_Event event;
-    while (SDL_PollEvent(&event)) {
+    auto autoPlay = AutoPlay::get();
+    while (SDL_PollEvent(&event) || (autoPlay && autoPlay->poll(event))) {
         if (imgui.processEvent(event)) {
             continue;
         }

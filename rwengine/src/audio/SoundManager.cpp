@@ -320,6 +320,18 @@ void SoundManager::playMusic(const std::string& name) {
     }
 }
 
+float SoundManager::musicTime(const std::string& name) {
+#ifdef RW_SOFT_AUDIO
+    auto sound = sounds.find(name);
+    if (sound != sounds.end() && sound->second.buffer) {
+        return sound->second.buffer->playedTime();
+    }
+#else
+    RW_UNUSED(name);
+#endif
+    return -1.f;
+}
+
 void SoundManager::stopMusic(const std::string& name) {
     auto sound = sounds.find(name);
     if (sound != sounds.end()) {

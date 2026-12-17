@@ -39,6 +39,8 @@ struct SoundBuffer {
 
     State state = State::Created;
 #ifdef RW_SOFT_AUDIO
+    /// Seconds since the start, or below 0 when it does not play.
+    float playedTime() const;
 protected:
     softaudio::Voice voice;
 #else

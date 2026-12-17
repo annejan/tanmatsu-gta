@@ -53,6 +53,7 @@ struct Voice {
     int16_t buf[kBufFrames * 2];
     size_t bufFrames = 0;
     uint32_t pos = 0;  ///< 16.16 frame position in buf
+    uint64_t played = 0;  ///< frames at the output rate since the start
 };
 
 /// Every call below and every change to a Voice that is attached takes this.

@@ -12,6 +12,8 @@ add_library(librwgame STATIC
     GameBase.cpp
     RWGame.hpp
     RWGame.cpp
+    AutoPlay.hpp
+    AutoPlay.cpp
     GameWindow.hpp
     GameWindow.cpp
 

@@ -76,6 +76,9 @@ public:
     bool loadMusic(const std::string& name, const std::string& fileName);
     void playMusic(const std::string& name);
     void stopMusic(const std::string& name);
+    /// How far the music has played, in seconds; below 0 when it does not
+    /// play or that is not known.
+    float musicTime(const std::string& name);
 
     /// Updating listener tranform, called by main loop of game.
     void updateListenerTransform(const ViewCamera& cam);

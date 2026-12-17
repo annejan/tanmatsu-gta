@@ -318,6 +318,7 @@ glm::vec3 gRight{0.f, -1.f, 0.f};
 void restart(Voice* v) {
     v->bufFrames = 0;
     v->pos = 0;
+    v->played = 0;
     if (v->decoder) v->decoder->rewind();
 }
 
@@ -457,6 +458,7 @@ void mix(int16_t* out, size_t frames) {
     for (Voice* v : gVoices) {
         if (v->state == VoiceState::Playing && v->decoder) {
             mixVoice(v, acc.data(), frames);
+            v->played += frames;
         }
     }
     for (size_t i = 0; i < frames * 2; ++i) {
@@ -526,6 +528,12 @@ bool SoundBuffer::bufferData(SoundSource& soundSource) {
 bool SoundBuffer::isPlaying() const {
     std::lock_guard<std::mutex> l(softaudio::lock());
     return voice.state == softaudio::VoiceState::Playing;
+}
+
+float SoundBuffer::playedTime() const {
+    std::lock_guard<std::mutex> l(softaudio::lock());
+    if (voice.state != softaudio::VoiceState::Playing) return -1.f;
+    return float(double(voice.played) / softaudio::outputRate());
 }
 
 bool SoundBuffer::isPaused() const {

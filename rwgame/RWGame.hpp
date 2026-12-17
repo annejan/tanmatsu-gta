@@ -126,7 +126,12 @@ private:
 
     bool updateInput();
 
-    float tickWorld(const float deltaTime, float accumulatedTime);
+    /// Physics in steps of deltaTime, as many as fit in accumulatedTime
+    /// (what is left is returned), then everything else in one step of the
+    /// same length. A cutscene follows its sound: one physics step, and the
+    /// rest takes realTime, the time since the last call that did anything.
+    float tickWorld(const float deltaTime, float accumulatedTime,
+                    float& realTime);
 
     void renderDebugView();
 

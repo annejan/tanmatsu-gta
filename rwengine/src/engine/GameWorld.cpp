@@ -845,6 +845,12 @@ void GameWorld::loadCutscene(const std::string& name) {
 }
 
 void GameWorld::startCutscene() {
+    if (streamer && state->currentCutscene) {
+        // The scenery first, then the music: loading it can take seconds.
+        streamer->update(state->currentCutscene->tracks.getPositionAt(0.f) +
+                             state->currentCutscene->meta.sceneOffset,
+                         true);
+    }
     state->cutsceneStartTime = getGameTime();
     state->skipCutscene = false;
 
