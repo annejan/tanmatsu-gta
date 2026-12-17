@@ -104,6 +104,8 @@ public:
         uint64_t trianglesIn = 0;    ///< before culling and clipping
         uint64_t trianglesDrawn = 0; ///< handed to the rasterizer
         uint64_t hidden = 0;         ///< draws left out: behind others
+        uint64_t parts = 0;          ///< groups of triangles looked at
+        uint64_t partsLeftOut = 0;   ///< outside of the screen, or behind others
         uint64_t listUs = 0;         ///< building and sorting the list
     };
     /// Counts for the last frame (reset by beginFrame).
@@ -121,22 +123,24 @@ private:
     bool isDrawn = false;    ///< world was started and is done, before finish()
 
     int windowW = 0, windowH = 0;
-    /// What one core needs to turn meshes into triangles.
-    /// A vertex of the mesh that is being drawn. Its place on the screen
-    /// comes first, the rest only when a triangle with it has a pixel.
-    struct MeshVertex {
-        glm::vec4 clip;
-        soft::Vertex screen;  ///< x, y and invW not with kNear
-        uint8_t outside;      ///< the planes that it lies outside of
-        bool lit;
+    /// A vertex of the mesh that is being drawn: its place on the screen. The
+    /// rest of it waits until a triangle with it has a pixel.
+    struct Placed {
+        soft::Point screen;  ///< not with kNear
+        /// Its number in the mesh, from bit 16 on the planes that it lies
+        /// outside of, and from bit 22 on the number of the draw.
+        uint32_t key;
     };
-    enum : uint8_t { kRight = 1, kLeft = 2, kTop = 4, kBottom = 8, kFar = 16, kNear = 32 };
+    struct Shaded {
+        soft::Vertex vertex;
+        uint32_t key;  ///< as Placed, without the planes
+    };
+    /// What one core needs to turn meshes into triangles.
+    enum : uint32_t { kIn = 0, kRight = 1, kLeft = 2, kTop = 4, kBottom = 8, kFar = 16, kNear = 32 };
     struct Worker {
         soft::Batch* out = nullptr;
         Stats stats;
-        std::vector<MeshVertex> cache;
-        std::vector<uint32_t> cacheStamp;
-        uint32_t stamp = 0;
+        uint32_t drawNumber = 0;  ///< 1 to 1023, for Placed::key
     };
 
     struct ClipVertex {
@@ -145,6 +149,15 @@ private:
         glm::vec4 colour;  ///< 0..255
         float fog;
     };
+
+    /// The last vertices, by the low bits of their number. Triangles that share
+    /// one mostly follow each other.
+    struct VertexCache {
+        static constexpr uint32_t kPlaced = 512, kShaded = 128;
+        Placed placed[kPlaced];
+        Shaded shaded[kShaded];
+    };
+    static VertexCache vertexCache[2];
 
     void draw(Worker& worker, const glm::mat4& model, DrawBuffer* dbuff,
               const Renderer::DrawParameters& p) const;

@@ -52,16 +52,38 @@ public:
         int16_t u, v;
         uint8_t r, g, b, a;
     };
+    /// The box around kPartTriangles triangles that follow each other, in the
+    /// vertices' units: half a map piece is often off the screen.
+    struct SoftPart {
+        int16_t centre[3];
+        int16_t half[3];
+    };
+    static constexpr std::size_t kPartTriangles = 16;  // even, for strips
     struct SoftMesh {
         std::vector<SoftVertex> vertices;
         std::vector<uint16_t> indices;
+        std::vector<SoftPart> parts;
+        /// For each range of indices that is drawn: where it starts, and its
+        /// first part. Ranges that are too short to bother have none.
+        struct Range {
+            uint32_t start, firstPart;
+        };
+        std::vector<Range> ranges;
         float origin[3] = {0.f, 0.f, 0.f};
         float posScale = 1.f;  ///< position = origin + q * posScale
         float uvScale = 1.f;   ///< uv = q * uvScale
 
         std::size_t bytes() const {
             return vertices.size() * sizeof(SoftVertex) +
-                   indices.size() * sizeof(uint16_t);
+                   indices.size() * sizeof(uint16_t) +
+                   parts.size() * sizeof(SoftPart) + ranges.size() * sizeof(Range);
+        }
+        /// The parts of the range that starts here, or null.
+        const SoftPart* partsOf(std::size_t start) const {
+            for (const Range& range : ranges) {
+                if (range.start == start) return parts.data() + range.firstPart;
+            }
+            return nullptr;
         }
         /// Bytes held by all live soft meshes (for the memory log).
         static std::size_t& total() {

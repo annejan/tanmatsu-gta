@@ -63,10 +63,19 @@ inline int firstRow(float y) {
     return ceilInt(y - 0.5f);
 }
 
+/// Parts of 1 (1 << 20) in which flatRows() counts light and fog: a quarter of
+/// a level of RGB565's 32 at most beside the real value.
+constexpr int kLightStep = 14;
+/// Light and fog, in the same parts, that vary by this much count as the same:
+/// from their middle that is half a level of the 32 at most.
+constexpr float kFlat = float(1 << 20) / 32.f;
+constexpr uint32_t kLightOne = 1u << (20 - kLightStep);
+
 // What drawBands() hands out. Static, so it sits in internal RAM on the
 // badge; only one flush() runs at a time.
 std::atomic<int> nextBand;
 std::atomic<uint32_t> pixelsDrawn;
+std::atomic<int> nextPalettes;
 
 int clampByte(float v) {
     return v <= 0.f ? 0 : (v >= 255.f ? 255 : int(v));
@@ -95,6 +104,12 @@ inline void fillRow(uint16_t* p, int n, uint16_t colour) {
     p = reinterpret_cast<uint16_t*>(q);
     for (; n > 0; --n) *p++ = colour;
 }
+
+/// 1 / i, for runs of pixels.
+constexpr float kPart[17] = {
+    0.f,      1.f,      1.f / 2,  1.f / 3,  1.f / 4,  1.f / 5,
+    1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
+    1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
 
 int wrap(int i, int n) {
     if ((n & (n - 1)) == 0) {
@@ -153,6 +168,33 @@ void Batch::setState(const State& st) {
 }
 
 Rasterizer::Parallel Rasterizer::parallel = nullptr;
+
+struct Rasterizer::LitPalettes {
+    static constexpr unsigned kEntries = 4;
+    static constexpr uint32_t kOpaque = 256;
+    struct Key {
+        const uint32_t* palette;
+        uint32_t light;  ///< r, g and b, 10 bits each
+        uint32_t fog;    ///< how much, then its r, g and b, 8 bits each
+        uint32_t alpha;  ///< 0 to 255, or kOpaque
+        bool operator==(const Key& o) const {
+            return light == o.light && palette == o.palette && fog == o.fog &&
+                   alpha == o.alpha;
+        }
+    };
+    Key keys[kEntries];
+    /// For each colour of the palette the RGB565 colour on the screen, and
+    /// above it how much of it, 1 to 32. 0: not drawn.
+    uint32_t lit[kEntries][256];
+    unsigned next;
+
+    void light(unsigned entry, int colours);
+
+    void clear() {
+        for (Key& key : keys) key = {};
+        next = 0;
+    }
+};
 
 Rasterizer::Rasterizer(int width, int height)
     : w(width)
@@ -219,11 +261,15 @@ void Rasterizer::draw(Batch* const* batches, std::size_t n) {
 }
 
 void Rasterizer::drawBands() {
+    // Static for the same reason as nextBand. No more than two cores draw.
+    static LitPalettes palettes[2];
+    LitPalettes& own = palettes[nextPalettes.fetch_add(1) & 1];
+    own.clear();  // a palette may have changed since the last picture
     uint32_t drawn = 0;
     for (;;) {
         const int band = nextBand.fetch_add(1);
         if (band * kBandRows >= h) break;
-        drawn += uint32_t(drawBand(band));
+        drawn += uint32_t(drawBand(band, own));
     }
     pixelsDrawn += drawn;
 }
@@ -283,7 +329,7 @@ RW_ALWAYS_INLINE inline bool Rasterizer::bandHidden(const Waiting& t, int band, 
     return true;
 }
 
-uint64_t Rasterizer::drawBand(int band) const {
+uint64_t Rasterizer::drawBand(int band, LitPalettes& palettes) const {
     const int top = band * kBandRows, bottom = std::min(h, top + kBandRows);
     if (clearWaiting) {
         for (int y = top; y < bottom; ++y) {
@@ -321,7 +367,7 @@ uint64_t Rasterizer::drawBand(int band) const {
                 }
             }
             setUp(triangle, state);
-            const uint64_t n = rows(state, triangle, yStart, yEnd);
+            const uint64_t n = rows(state, triangle, yStart, yEnd, palettes);
             drawn += n;
             if (n && state.st.depthWrite) {
                 // Which blocks got how many is not known: share them out.
@@ -535,7 +581,7 @@ uint64_t Rasterizer::span(const WaitingState& state, const float* f,
     return drawn;
 }
 
-bool Batch::mayCover(const Vertex& v0, const Vertex& v1, const Vertex& v2) const {
+bool Batch::mayCover(const Point& v0, const Point& v1, const Point& v2) const {
     const float top = std::min({v0.y, v1.y, v2.y});
     const float bottom = std::max({v0.y, v1.y, v2.y});
     if (firstRow(top) >= firstRow(bottom) || bottom <= 0.5f || top > float(h) - 0.5f) {
@@ -778,10 +824,6 @@ template <bool Paletted, bool Blended, bool Bright>
 uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
                                  int yStart, int yEnd) const {
     constexpr int kRun = 16;
-    static constexpr float kPart[kRun + 1] = {
-        0.f,      1.f,      1.f / 2,  1.f / 3,  1.f / 4,  1.f / 5,
-        1.f / 6,  1.f / 7,  1.f / 8,  1.f / 9,  1.f / 10, 1.f / 11,
-        1.f / 12, 1.f / 13, 1.f / 14, 1.f / 15, 1.f / 16};
     const Texture& tex = state.texture;
     const uint32_t* const texels = Paletted ? tex.palette : tex.texels;
     const uint8_t* const indices = tex.indices;
@@ -914,10 +956,194 @@ uint64_t Rasterizer::integerRows(const WaitingState& state, const Triangle& t,
     return drawn;
 }
 
+void Rasterizer::LitPalettes::light(unsigned entry, int colours) {
+    const Key key = keys[entry];
+    const uint32_t mr = key.light >> 20, mg = key.light >> 10 & 1023, mb = key.light & 1023;
+    const uint32_t fog = key.fog >> 24;
+    // 255 is kLightOne * 255 here, and a little more than that still fits.
+    const uint32_t limit = 255 * (kLightOne - fog);
+    const uint32_t kr = (key.fog >> 16 & 255) * fog, kg = (key.fog >> 8 & 255) * fog,
+                   kb = (key.fog & 255) * fog;
+    constexpr int kTo8 = 20 - kLightStep;
+    const uint32_t alpha = key.alpha + (key.alpha >> 7);  // 0..256
+    uint32_t* const out = lit[entry];
+    for (int i = 0; i < colours; ++i) {
+        const uint32_t p = key.palette[i];
+        // The shader drops alpha <= 1/255.
+        uint32_t part = p >= 2u << 24 ? 32 : 0;
+        if (key.alpha != kOpaque) {
+            const uint32_t a = ((p >> 24) * alpha) >> 8;
+            part = a < 2 ? 0 : (a + 4) >> 3;
+        }
+        if (part == 0) {
+            out[i] = 0;
+            continue;
+        }
+        uint32_t r = (p & 0xFF) * mr, g = (p >> 8 & 0xFF) * mg, b = (p >> 16 & 0xFF) * mb;
+        r = r > limit ? limit : r;
+        g = g > limit ? limit : g;
+        b = b > limit ? limit : b;
+        out[i] = part << 16 | (r + kr) >> (kTo8 + 3) << 11 | (g + kg) >> (kTo8 + 2) << 5 |
+                 (b + kb) >> (kTo8 + 3);
+    }
+}
+
+// lit: from LitPalettes.
+template <bool Exact, bool Blended>
+uint64_t Rasterizer::litRows(const WaitingState& state, const Triangle& t,
+                             const uint32_t* lit, int yStart, int yEnd) const {
+    constexpr int kRun = 16;
+    const Texture& tex = state.texture;
+    const uint8_t* const indices = tex.indices;
+    const uint32_t shiftV = uint32_t(16 - state.shiftW);
+    const uint32_t maskU = uint32_t(tex.width - 1);
+    const uint32_t maskV = uint32_t(tex.height - 1) << state.shiftW;
+    const float scaleU = float(tex.width) * 65536.f;
+    const float scaleV = float(tex.height) * 65536.f;
+    const float originX = t.corners.a.x, originY = t.corners.a.y;
+    const float dz = t.dfdx[0];
+    const bool depthWrite = state.st.depthWrite;
+    uint32_t drawn = 0;
+
+    eachRow(t, yStart, yEnd, [&](int y, int xStart, int xEnd) RW_ALWAYS_INLINE {
+        const float dy = float(y) + 0.5f - originY;
+        float z = t.f0[0] + dz * (float(xStart) + 0.5f - originX) + t.dfdy[0] * dy;
+        float* d = zb.data() + size_t(y) * w + xStart;
+        float* const rowEnd = d + (xEnd - xStart);
+        while (!(z > *d)) {
+            z += dz;
+            if (++d == rowEnd) {
+                return true;  // all hidden
+            }
+        }
+        int left = int(rowEnd - d);
+        const int x = xEnd - left;
+        uint16_t* c = fb.data() + size_t(y) * w + x;
+
+        uint32_t u, v, du, dv;
+        float uw, vw;
+        if (Exact) {
+            const float dx = float(x) + 0.5f - originX;
+            uw = t.f0[1] + t.dfdx[1] * dx + t.dfdy[1] * dy;
+            vw = t.f0[2] + t.dfdx[2] * dx + t.dfdy[2] * dy;
+        } else {
+            const uint32_t right = uint32_t(x - t.pixelX), down = uint32_t(y - t.pixelY);
+            du = uint32_t(t.didx[1]), dv = uint32_t(t.didx[2]);
+            u = uint32_t(t.i0[1]) + du * right + uint32_t(t.didy[1]) * down;
+            v = uint32_t(t.i0[2]) + dv * right + uint32_t(t.didy[2]) * down;
+        }
+        do {
+            const int n = Exact && left > kRun ? kRun : left;
+            if (Exact) {
+                // As in integerRows().
+                const float zNext = z + dz * float(n);
+                const float zEnd = zNext > 1e-9f ? zNext : z;
+                const float both = 1.f / (z * zEnd);
+                const float wStart = both * zEnd, wEnd = both * z;
+                float u0 = uw * wStart, v0 = vw * wStart;
+                uw += t.dfdx[1] * float(n);
+                vw += t.dfdx[2] * float(n);
+                du = uint32_t(int32_t((uw * wEnd - u0) * kPart[n] * scaleU));
+                dv = uint32_t(int32_t((vw * wEnd - v0) * kPart[n] * scaleV));
+                u0 -= float(int(u0));
+                v0 -= float(int(v0));
+                u = uint32_t(int32_t(u0 * scaleU));
+                v = uint32_t(int32_t(v0 * scaleV));
+            }
+            float* const dEnd = d + n;
+            uint32_t missed = 0;
+            do {
+                if (z > *d) {
+                    const uint32_t e = lit[indices[((v >> shiftV) & maskV) | ((u >> 16) & maskU)]];
+                    if (e) {
+                        uint32_t colour = e;
+                        if (Blended && e < (32u << 16)) {
+                            colour = mix565(e & 0xFFFF, *c, e >> 16);
+                        }
+                        *c = uint16_t(colour);
+                        if (!Blended || depthWrite) {
+                            *d = z;
+                        }
+                    } else {
+                        ++missed;
+                    }
+                } else {
+                    ++missed;
+                }
+                z += dz;
+                u += du;
+                v += dv;
+                ++c;
+            } while (++d != dEnd);
+            drawn += uint32_t(n) - missed;
+            left -= n;
+        } while (Exact && left);
+        return true;
+    });
+    return drawn;
+}
+
+bool Rasterizer::flatRows(const WaitingState& state, const Triangle& t, int yStart,
+                          int yEnd, LitPalettes& palettes, uint64_t& drawn) const {
+    const Vertex &a = t.corners.a, &b = t.corners.b, &c = t.corners.c;
+    const float x0 = most(least(a.x, b.x, c.x), 0.f);
+    const float x1 = least(most(a.x, b.x, c.x), float(w));
+    const float wide = x1 - x0, high = float(yEnd - yStart);
+    const int colours = state.texture.colours;
+    // A triangle fills half of the box around it. Small ones cannot make up for
+    // the colours that are lit for them. Whether they are lit already must not
+    // count: that depends on which core draws what.
+    if (!state.texture.indices || colours > 256 || wide * high < float(colours) * 0.5f) {
+        return false;
+    }
+    // From the middle of the box to its sides.
+    for (const int i : {3, 4, 5, 7}) {
+        if (std::fabs(float(t.didx[i])) * wide + std::fabs(float(t.didy[i])) * high > kFlat) {
+            return false;
+        }
+    }
+    const int right = int((x0 + x1) * 0.5f) - t.pixelX;
+    const int down = (yStart + yEnd) / 2 - t.pixelY;
+    auto at = [&](int i) {
+        const uint32_t value = uint32_t(t.i0[i]) + uint32_t(t.didx[i]) * uint32_t(right) +
+                               uint32_t(t.didy[i]) * uint32_t(down);
+        // The middle may lie outside of the triangle, a little below 0.
+        const int32_t steps = (int32_t(value) + (1 << (kLightStep - 1))) >> kLightStep;
+        return uint32_t(std::clamp<int32_t>(steps, 0, 1023));
+    };
+    const uint32_t mr = at(3), mg = at(4), mb = at(5), fog = std::min(at(7), kLightOne);
+    const bool blended = state.st.blend != Blend::None;
+    const uint32_t fogR = uint32_t(clampByte(state.st.fogR)),
+                   fogG = uint32_t(clampByte(state.st.fogG)),
+                   fogB = uint32_t(clampByte(state.st.fogB));
+    const LitPalettes::Key key = {state.texture.palette, mr << 20 | mg << 10 | mb,
+                                  fog << 24 | fogR << 16 | fogG << 8 | fogB,
+                                  blended ? uint32_t(t.corners.alpha) : LitPalettes::kOpaque};
+    unsigned entry = 0;
+    while (entry < LitPalettes::kEntries && !(palettes.keys[entry] == key)) ++entry;
+    if (entry == LitPalettes::kEntries) {
+        entry = palettes.next;
+        palettes.next = (entry + 1) % LitPalettes::kEntries;
+        palettes.keys[entry] = key;
+        palettes.light(entry, colours);
+    }
+    const uint32_t* const lit = palettes.lit[entry];
+    const bool exact = t.planes != Planes::All;
+    drawn = blended ? (exact ? litRows<true, true>(state, t, lit, yStart, yEnd)
+                             : litRows<false, true>(state, t, lit, yStart, yEnd))
+                    : (exact ? litRows<true, false>(state, t, lit, yStart, yEnd)
+                             : litRows<false, false>(state, t, lit, yStart, yEnd));
+    return true;
+}
+
 // The rows yStart to yEnd (not included) of one triangle.
 uint64_t Rasterizer::rows(const WaitingState& state, const Triangle& t,
-                          int yStart, int yEnd) const {
+                          int yStart, int yEnd, LitPalettes& palettes) const {
     if (t.planes != Planes::Float) {
+        uint64_t n = 0;
+        if (flatRows(state, t, yStart, yEnd, palettes, n)) {
+            return n;
+        }
         using Rows = uint64_t (Rasterizer::*)(const WaitingState&, const Triangle&,
                                               int, int) const;
         static constexpr Rows kRows[8] = {

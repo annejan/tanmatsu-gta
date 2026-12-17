@@ -30,6 +30,7 @@ struct Texture {
     const uint32_t* palette = nullptr;  ///< R G B A bytes, for indices
     int width = 0;
     int height = 0;
+    int colours = 256;  ///< in the palette; no index is higher
     uint32_t at(size_t i) const {
         return indices ? palette[indices[i]] : texels[i];
     }
@@ -46,10 +47,14 @@ struct State {
     float fogR = 0.f, fogG = 0.f, fogB = 0.f;  ///< 0..255
 };
 
-/// A vertex after projection to the screen.
-struct Vertex {
+/// A place on the screen.
+struct Point {
     float x, y;          ///< pixels; pixel centres are at +0.5
     float invW;          ///< 1/w
+};
+
+/// A vertex after projection to the screen.
+struct Vertex : Point {
     float uOverW, vOverW;
     float r, g, b, a;    ///< 0..255, before the texture
     float fog;           ///< 0 (none) .. 1 (fog colour only)
@@ -70,9 +75,8 @@ public:
     }
 
     /// False when the triangle has no pixel on the screen; many are far away
-    /// and tiny. It looks at x and y only, so the rest of the vertices can
-    /// wait until it says true. Then add() the triangle.
-    bool mayCover(const Vertex& v0, const Vertex& v1, const Vertex& v2) const;
+    /// and tiny. The rest of the vertices can wait until it says true. Then add() the triangle.
+    bool mayCover(const Point& v0, const Point& v1, const Point& v2) const;
     void add(const Vertex& v0, const Vertex& v1, const Vertex& v2);
 
     std::size_t size() const {
@@ -208,8 +212,11 @@ private:
         bool bright;  ///< the light is above 255 somewhere
     };
 
+    /// Palettes as they look under some light. Each core that draws has its own.
+    struct LitPalettes;
+
     void drawBands();
-    uint64_t drawBand(int band) const;
+    uint64_t drawBand(int band, LitPalettes& palettes) const;
     /// True when no pixel of the triangle in this band can pass the depth
     /// test. b0 and b1: the blocks it touches.
     bool bandHidden(const Waiting& t, int band, int b0, int b1) const;
@@ -221,7 +228,7 @@ private:
     void setUp(Triangle& t, const WaitingState& state) const;
     Planes integerPlanes(Triangle& t, const WaitingState& state) const;
     uint64_t rows(const WaitingState& state, const Triangle& t, int yStart,
-                  int yEnd) const;
+                  int yEnd, LitPalettes& palettes) const;
     /// Calls row(y, xStart, xEnd) for the rows yStart to yEnd (not included)
     /// that have pixels, until it returns false.
     template <class Row>
@@ -230,6 +237,15 @@ private:
     template <bool Paletted, bool Blended, bool Bright>
     uint64_t integerRows(const WaitingState& state, const Triangle& t,
                          int yStart, int yEnd) const;
+    /// The same when light and fog are as good as the same all over the
+    /// triangle. Then each colour of the palette is lit once, before the rows.
+    /// Returns false, with nothing drawn, when they are not, or when there are
+    /// too few pixels for it.
+    bool flatRows(const WaitingState& state, const Triangle& t, int yStart,
+                  int yEnd, LitPalettes& palettes, uint64_t& drawn) const;
+    template <bool Exact, bool Blended>
+    uint64_t litRows(const WaitingState& state, const Triangle& t,
+                     const uint32_t* lit, int yStart, int yEnd) const;
     /// One row with any State. f: the attributes at pixel x.
     template <bool Paletted>
     static uint64_t span(const WaitingState& state, const float* f,

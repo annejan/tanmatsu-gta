@@ -145,6 +145,53 @@ LoaderDFF::GeometryList LoaderDFF::readGeometryList(const RWBStream &stream) {
     return geometrylist;
 }
 
+// The boxes around the parts of a mesh's copy for the software renderer.
+static void addParts(Geometry &geom) {
+    constexpr size_t kTriangles = DrawBuffer::kPartTriangles;
+    auto &soft = geom.dbuff.soft;
+    const bool lists = geom.facetype == Geometry::Triangles;
+    const size_t step = lists ? kTriangles * 3 : kTriangles;
+    auto partsIn = [&](const SubGeometry &sg) {
+        const size_t n = sg.indices.size();
+        const size_t triangles = lists ? n / 3 : n - std::min<size_t>(n, 2);
+        return triangles > kTriangles ? (triangles + kTriangles - 1) / kTriangles : 0;
+    };
+    size_t parts = 0, ranges = 0;
+    for (const auto &sg : geom.subgeom) {
+        const size_t n = partsIn(sg);
+        parts += n;
+        ranges += n != 0;
+    }
+    soft.parts.reserve(parts);
+    soft.ranges.reserve(ranges);
+    for (const auto &sg : geom.subgeom) {
+        const size_t n = partsIn(sg);
+        if (!n) continue;
+        soft.ranges.push_back({uint32_t(sg.start), uint32_t(soft.parts.size())});
+        for (size_t part = 0; part < n; ++part) {
+            const size_t first = part * step;
+            const size_t last = std::min(sg.indices.size(), first + step + (lists ? 0 : 2));
+            int lo[3] = {32767, 32767, 32767}, hi[3] = {-32767, -32767, -32767};
+            for (size_t i = first; i < last; ++i) {
+                if (sg.indices[i] >= soft.vertices.size()) continue;
+                const auto &v = soft.vertices[sg.indices[i]];
+                const int at[3] = {v.x, v.y, v.z};
+                for (int k = 0; k < 3; ++k) {
+                    lo[k] = std::min(lo[k], at[k]);
+                    hi[k] = std::max(hi[k], at[k]);
+                }
+            }
+            DrawBuffer::SoftPart box{};
+            for (int k = 0; k < 3 && lo[k] <= hi[k]; ++k) {
+                const int centre = (lo[k] + hi[k]) / 2;
+                box.centre[k] = int16_t(centre);
+                box.half[k] = int16_t(std::min(32767, std::max(hi[k] - centre, centre - lo[k])));
+            }
+            soft.parts.push_back(box);
+        }
+    }
+}
+
 GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
     auto geomStream = stream.getInnerStream();
 
@@ -332,6 +379,7 @@ GeometryPtr LoaderDFF::readGeometry(const RWBStream &stream) {
                 soft.indices[sg.start + i] = uint16_t(sg.indices[i]);
             }
         }
+        addParts(*geom);
         DrawBuffer::SoftMesh::total() += soft.bytes();
     }
     for (auto &sg : geom->subgeom) {

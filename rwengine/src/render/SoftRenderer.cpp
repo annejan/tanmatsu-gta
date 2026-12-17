@@ -16,6 +16,9 @@
 
 #include "render/SoftCrew.hpp"
 
+// Static, so it sits in internal RAM on the badge.
+SoftRenderer::VertexCache SoftRenderer::vertexCache[2];
+
 SoftRenderer::SoftRenderer(int width, int height) : rasterizer(width, height) {
 }
 
@@ -118,6 +121,7 @@ bool softTexture(const TextureData* td, soft::Texture& out) {
     if (!c.indices.empty()) {
         out.indices = c.indices.data();
         out.palette = c.palette.data();
+        out.colours = int(c.palette.size());
     } else {
         out.texels = c.pixels.data();
     }
@@ -190,6 +194,8 @@ void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
         stats.trianglesIn += worker.stats.trianglesIn;
         stats.trianglesDrawn += worker.stats.trianglesDrawn;
         stats.hidden += worker.stats.hidden;
+        stats.parts += worker.stats.parts;
+        stats.partsLeftOut += worker.stats.partsLeftOut;
         worker.stats = {};
     }
 }
@@ -256,19 +262,16 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
         return;
     }
     Stats& stats = worker.stats;
-    auto& cache = worker.cache;
-    auto& cacheStamp = worker.cacheStamp;
-    uint32_t& stamp = worker.stamp;
+    VertexCache& cache = vertexCache[&worker - workers];
     stats.draws++;
 
-    if (cache.size() < vertexCount) {
-        cache.resize(vertexCount);
-        cacheStamp.resize(vertexCount, 0);
+    if (++worker.drawNumber == 1u << 10) {
+        for (Placed& m : cache.placed) m.key = 0;
+        for (Shaded& m : cache.shaded) m.key = 0;
+        worker.drawNumber = 1;
     }
-    if (++stamp == 0) {
-        std::fill(cacheStamp.begin(), cacheStamp.end(), 0);
-        stamp = 1;
-    }
+    const uint32_t drawKey = worker.drawNumber << 22;
+    constexpr uint32_t kOutside = 63u << 16;
 
     soft::Texture texture;
     soft::State st;
@@ -310,24 +313,26 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
     const float halfW = float(rasterizer.width()) * 0.5f;
     const float halfH = float(rasterizer.height()) * 0.5f;
 
-    auto place = [&](uint32_t i) -> MeshVertex& {
-        MeshVertex& m = cache[i];
-        if (cacheStamp[i] == stamp) {
-            return m;
-        }
-        cacheStamp[i] = stamp;
+    auto toScreen = [&](uint32_t i) {
         const DrawBuffer::SoftVertex& v = vertices[i];
         const float vx = v.x, vy = v.y, vz = v.z;
         auto row = [&](int r) {
             return toClip[0][r] * vx + toClip[1][r] * vy + toClip[2][r] * vz + toClip[3][r];
         };
-        const float x = row(0), y = row(1), z = row(2), w = row(3);
-        m.clip = {x, y, z, w};
-        m.lit = false;
-        m.outside = uint8_t((x > w ? kRight : 0) | (-x > w ? kLeft : 0) |
-                            (y > w ? kTop : 0) | (-y > w ? kBottom : 0) |
-                            (z > w ? kFar : 0) | (z + w >= 0.f ? 0 : kNear));
-        if (!(m.outside & kNear)) {
+        return glm::vec4(row(0), row(1), row(2), row(3));
+    };
+    auto place = [&](uint32_t i) -> const Placed& {
+        Placed& m = cache.placed[i % VertexCache::kPlaced];
+        if ((m.key & ~kOutside) == (drawKey | i)) {
+            return m;
+        }
+        const glm::vec4 clip = toScreen(i);
+        const float x = clip.x, y = clip.y, z = clip.z, w = clip.w;
+        const uint32_t outside = (x > w ? kRight : kIn) | (-x > w ? kLeft : kIn) |
+                                 (y > w ? kTop : kIn) | (-y > w ? kBottom : kIn) |
+                                 (z > w ? kFar : kIn) | (z + w >= 0.f ? kIn : kNear);
+        m.key = drawKey | outside << 16 | i;
+        if (!(outside & kNear)) {
             const float invW = 1.f / w;
             m.screen.x = x * invW * halfW + halfW;
             m.screen.y = halfH - y * invW * halfH;
@@ -335,18 +340,14 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
         }
         return m;
     };
-    auto shade = [&](MeshVertex& m) {
-        if (m.lit) {
-            return;
-        }
-        m.lit = true;
-        const DrawBuffer::SoftVertex& v = vertices[&m - cache.data()];
-        m.screen.uOverW = float(v.u) * mesh.uvScale * m.screen.invW;
-        m.screen.vOverW = float(v.v) * mesh.uvScale * m.screen.invW;
-        m.screen.r = (float(v.r) + light.x) * material.x;
-        m.screen.g = (float(v.g) + light.y) * material.y;
-        m.screen.b = (float(v.b) + light.z) * material.z;
-        m.screen.a = float(v.a) * material.w;
+    auto shade = [&](soft::Vertex& out, uint32_t i) {
+        const DrawBuffer::SoftVertex& v = vertices[i];
+        out.uOverW = float(v.u) * mesh.uvScale * out.invW;
+        out.vOverW = float(v.v) * mesh.uvScale * out.invW;
+        out.r = (float(v.r) + light.x) * material.x;
+        out.g = (float(v.g) + light.y) * material.y;
+        out.b = (float(v.b) + light.z) * material.z;
+        out.a = float(v.a) * material.w;
         const float vx = v.x, vy = v.y, vz = v.z;
         float square = 0.f;
         for (int r = 0; r < 3; ++r) {
@@ -355,66 +356,155 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
             square += d * d;
         }
         const float fog = 1.f - (scene.fogEnd - std::sqrt(square)) * perFog;
-        m.screen.fog = fog < 0.f ? 0.f : (fog > 1.f ? 1.f : fog);
+        out.fog = fog < 0.f ? 0.f : (fog > 1.f ? 1.f : fog);
+    };
+    auto shaded = [&](const Placed& m) -> const soft::Vertex& {
+        const uint32_t i = m.key & 0xFFFF;
+        Shaded& s = cache.shaded[i % VertexCache::kShaded];
+        if (s.key != (drawKey | i)) {
+            s.key = drawKey | i;
+            static_cast<soft::Point&>(s.vertex) = m.screen;
+            shade(s.vertex, i);
+        }
+        return s.vertex;
     };
     // For a triangle that the near plane cuts.
-    auto clipVertex = [&](MeshVertex& m) {
-        m.screen.invW = 1.f;  // for u and v that are not divided
-        m.lit = false;
-        shade(m);
-        m.lit = false;
+    auto clipVertex = [&](uint32_t i) {
+        soft::Vertex v{};
+        v.invW = 1.f;  // for u and v that are not divided
+        shade(v, i);
         ClipVertex c;
-        c.clip = m.clip;
-        c.uv = {m.screen.uOverW, m.screen.vOverW};
-        c.colour = {m.screen.r, m.screen.g, m.screen.b, m.screen.a};
-        c.fog = m.screen.fog;
-        if (!(m.outside & kNear)) {
-            m.screen.invW = 1.f / m.clip.w;
-        }
+        c.clip = toScreen(i);
+        c.uv = {v.uOverW, v.vOverW};
+        c.colour = {v.r, v.g, v.b, v.a};
+        c.fog = v.fog;
         return c;
     };
     // Behind what the earlier parts of the list drew.
-    auto behind = [&](const soft::Vertex& a, const soft::Vertex& b,
-                      const soft::Vertex& c) {
+    auto behind = [&](const soft::Point& a, const soft::Point& b, const soft::Point& c) {
         return !rasterizer.maybeVisible(
             int(std::min({a.x, b.x, c.x})), int(std::min({a.y, b.y, c.y})),
             int(std::max({a.x, b.x, c.x})) + 1, int(std::max({a.y, b.y, c.y})) + 1,
             std::max({a.invW, b.invW, c.invW}));
     };
-    auto draw = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
-        stats.trianglesIn++;
-        MeshVertex &a = place(i0), &b = place(i1), &c = place(i2);
-        if (a.outside & b.outside & c.outside) {
+    auto drawPlaced = [&](const Placed& a, const Placed& b, const Placed& c) {
+        if (a.key & b.key & c.key & kOutside) {
             return;
         }
-        if ((a.outside | b.outside | c.outside) & kNear) {
-            triangle(*worker.out, stats, clipVertex(a), clipVertex(b), clipVertex(c));
+        if ((a.key | b.key | c.key) & kNear << 16) {
+            triangle(*worker.out, stats, clipVertex(a.key & 0xFFFF),
+                     clipVertex(b.key & 0xFFFF), clipVertex(c.key & 0xFFFF));
             return;
         }
         if (worker.out->mayCover(a.screen, b.screen, c.screen) &&
             (!st.depthTest || !behind(a.screen, b.screen, c.screen))) {
             stats.trianglesDrawn++;
-            shade(a), shade(b), shade(c);
-            worker.out->add(a.screen, b.screen, c.screen);
+            worker.out->add(shaded(a), shaded(b), shaded(c));
         }
+    };
+    auto draw = [&](uint32_t i0, uint32_t i1, uint32_t i2) {
+        stats.trianglesIn++;
+        auto apart = [](uint32_t i, uint32_t j) { return (i ^ j) % VertexCache::kShaded != 0; };
+        if (apart(i0, i1) && apart(i1, i2) && apart(i0, i2)) {
+            drawPlaced(place(i0), place(i1), place(i2));
+            return;
+        }
+        // Two of them have the same place in the cache.
+        const Placed a = place(i0), b = place(i1), c = place(i2);
+        if (a.key & b.key & c.key & kOutside) {
+            return;
+        }
+        if ((a.key | b.key | c.key) & kNear << 16) {
+            drawPlaced(a, b, c);
+        } else if (worker.out->mayCover(a.screen, b.screen, c.screen)) {
+            stats.trianglesDrawn++;
+            const soft::Vertex va = shaded(a), vb = shaded(b), vc = shaded(c);
+            worker.out->add(va, vb, vc);
+        }
+    };
+    // The planes of the screen, in the mesh's units: a point is outside where
+    // one is below 0.
+    glm::vec4 planes[6];
+    for (int i = 0; i < 4; ++i) {
+        const float px = toClip[i][0], py = toClip[i][1], pz = toClip[i][2], pw = toClip[i][3];
+        planes[0][i] = pw - px, planes[1][i] = pw + px;
+        planes[2][i] = pw - py, planes[3][i] = pw + py;
+        planes[4][i] = pw + pz, planes[5][i] = pw - pz;
+    }
+    auto isOutside = [&](const DrawBuffer::SoftPart& part) {
+        const float x = part.centre[0], y = part.centre[1], z = part.centre[2];
+        const float hx = part.half[0], hy = part.half[1], hz = part.half[2];
+        for (const glm::vec4& n : planes) {
+            if (n.x * x + n.y * y + n.z * z + n.w + std::fabs(n.x) * hx +
+                    std::fabs(n.y) * hy + std::fabs(n.z) * hz < 0.f) {
+                return true;
+            }
+        }
+        return false;
+    };
+    // Behind what the earlier parts of the list drew.
+    auto isHidden = [&](const DrawBuffer::SoftPart& part) {
+        const float x = part.centre[0], y = part.centre[1], z = part.centre[2];
+        const float hx = part.half[0], hy = part.half[1], hz = part.half[2];
+        auto middle = [&](int r) {
+            return toClip[0][r] * x + toClip[1][r] * y + toClip[2][r] * z + toClip[3][r];
+        };
+        auto around = [&](int r) {
+            return std::fabs(toClip[0][r]) * hx + std::fabs(toClip[1][r]) * hy +
+                   std::fabs(toClip[2][r]) * hz;
+        };
+        const float w = middle(3), dw = around(3);
+        const float nearW = w - dw, farW = w + dw;
+        if (nearW < 0.1f) {
+            return false;
+        }
+        const float nearInv = 1.f / nearW, farInv = 1.f / farW;
+        const float cx = middle(0), dx = around(0), cy = middle(1), dy = around(1);
+        auto low = [&](float v) { return v * (v < 0.f ? nearInv : farInv); };
+        auto high = [&](float v) { return v * (v > 0.f ? nearInv : farInv); };
+        auto pixel = [](float v, float most) {
+            return int(v < 0.f ? 0.f : (v > most ? most : v));
+        };
+        const float width = halfW * 2.f, height = halfH * 2.f;
+        return !rasterizer.maybeVisible(
+            pixel(low(cx - dx) * halfW + halfW, width),
+            pixel(halfH - high(cy + dy) * halfH, height),
+            pixel(high(cx + dx) * halfW + halfW + 1.f, width),
+            pixel(halfH - low(cy - dy) * halfH + 1.f, height), nearInv);
     };
 
     const uint16_t* idx = mesh.indices.data() + p.start;
     const bool strip = dbuff->getFaceType() == GL_TRIANGLE_STRIP;
-    if (strip) {
-        for (size_t i = 0; i + 2 < p.count; ++i) {
-            uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
-            if (i0 == i1 || i1 == i2 || i0 == i2) continue;
-            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
-            if (i & 1) std::swap(i1, i2);
-            draw(i0, i1, i2);
+    auto drawTriangles = [&](size_t i, size_t end) {
+        if (strip) {
+            for (; i < end; ++i) {
+                uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
+                if (i0 == i1 || i1 == i2 || i0 == i2) continue;
+                if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+                if (i & 1) std::swap(i1, i2);
+                draw(i0, i1, i2);
+            }
+        } else {
+            for (; i < end; ++i) {
+                const uint32_t i0 = idx[i * 3], i1 = idx[i * 3 + 1], i2 = idx[i * 3 + 2];
+                if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
+                draw(i0, i1, i2);
+            }
         }
-    } else {
-        for (size_t i = 0; i + 2 < p.count; i += 3) {
-            const uint32_t i0 = idx[i], i1 = idx[i + 1], i2 = idx[i + 2];
-            if (i0 >= vertexCount || i1 >= vertexCount || i2 >= vertexCount) continue;
-            draw(i0, i1, i2);
+    };
+    const size_t triangles = strip ? p.count - std::min<size_t>(p.count, 2) : p.count / 3;
+    const DrawBuffer::SoftPart* part = mesh.partsOf(p.start);
+    if (!part) {
+        drawTriangles(0, triangles);
+        return;
+    }
+    for (size_t i = 0; i < triangles; i += DrawBuffer::kPartTriangles, ++part) {
+        stats.parts++;
+        if (isOutside(*part) || (st.depthTest && isHidden(*part))) {
+            stats.partsLeftOut++;
+            continue;
         }
+        drawTriangles(i, std::min(triangles, i + DrawBuffer::kPartTriangles));
     }
 }
 
