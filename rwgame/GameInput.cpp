@@ -43,7 +43,7 @@ const std::unordered_multimap<int, GameInputState::Control> kDefaultControls = {
     {SDLK_RIGHT, GameInputState::VehicleRight},
     {SDLK_w, GameInputState::VehicleAccelerate},
     {SDLK_UP, GameInputState::VehicleAccelerate},
-    {SDLK_d, GameInputState::VehicleBrake},
+    {SDLK_s, GameInputState::VehicleBrake},
     {SDLK_DOWN, GameInputState::VehicleBrake},
     {SDLK_INSERT, GameInputState::ChangeRadio},
     {SDLK_r, GameInputState::ChangeRadio},
