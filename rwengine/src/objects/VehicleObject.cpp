@@ -46,6 +46,7 @@ public:
     /// Before the rays of a step, which come in the order of the wheels.
     void startStep() {
         wheel = 0;
+        isNearKnown = false;
         const GameWorld& world = *_vehicle->engine;
         auto driver = _vehicle->getDriver();
         mayReuse = !world.firstStepOfFrame && !(driver && driver->isPlayer());
@@ -64,7 +65,7 @@ public:
         void* res = nullptr;
         if (ground) ground->isKnown = false;
 
-        _world->rayTest(from, to, rayCallback);
+        rayTest(from, to, rayCallback);
 
         if (rayCallback.hasHit()) {
             btRigidBody* body = const_cast<btRigidBody*>(
@@ -108,10 +109,84 @@ private:
         return this;
     }
 
+    /// The same as btCollisionWorld::rayTest(), with one search through the
+    /// tree of the world for all wheels of a step.
+    void rayTest(const btVector3& from, const btVector3& to,
+                 btCollisionWorld::RayResultCallback& callback) {
+        btVector3 low = from, high = from;
+        low.setMin(to);
+        high.setMax(to);
+        if (!isNearKnown || !TestPointAgainstAabb2(nearLow, nearHigh, low) ||
+            !TestPointAgainstAabb2(nearLow, nearHigh, high)) {
+            findNear(low, high);
+        }
+
+        btVector3 direction = to - from;
+        direction.normalize();
+        const btScalar length = direction.dot(to - from);
+        btVector3 inverse;
+        unsigned signs[3];
+        for (int i = 0; i < 3; ++i) {
+            inverse[i] = direction[i] == 0.f ? btScalar(BT_LARGE_FLOAT)
+                                             : 1.f / direction[i];
+            signs[i] = inverse[i] < 0.f;
+        }
+        btTransform start, end;
+        start.setIdentity();
+        start.setOrigin(from);
+        end.setIdentity();
+        end.setOrigin(to);
+        for (btCollisionObject* object : near) {
+            btBroadphaseProxy* proxy = object->getBroadphaseHandle();
+            const btVector3 bounds[2] = {proxy->m_aabbMin, proxy->m_aabbMax};
+            btScalar enter = 1.f;
+            if (btRayAabb2(from, inverse, signs, bounds, enter, 0.f, length) &&
+                callback.needsCollision(proxy)) {
+                btCollisionWorld::rayTestSingle(
+                    start, end, object, object->getCollisionShape(),
+                    object->getWorldTransform(), callback);
+            }
+        }
+    }
+
+    /// What lies around the vehicle and this ray of it.
+    void findNear(const btVector3& low, const btVector3& high) {
+        const btBroadphaseProxy* body =
+            _vehicle->collision->getBulletBody()->getBroadphaseHandle();
+        struct Collect final : public btBroadphaseAabbCallback {
+            const btBroadphaseProxy* own;
+            explicit Collect(const btBroadphaseProxy* own) : own(own) {
+            }
+            bool process(const btBroadphaseProxy* proxy) override {
+                if (proxy != own) {
+                    near.push_back(
+                        static_cast<btCollisionObject*>(proxy->m_clientObject));
+                }
+                return true;
+            }
+        } collect(body);
+        const btVector3 margin(0.5f, 0.5f, 0.5f);
+        nearLow = low - margin;
+        nearHigh = high + margin;
+        nearLow.setMin(body->m_aabbMin);
+        nearHigh.setMax(body->m_aabbMax);
+        near.clear();
+        _world->getBroadphase()->aabbTest(nearLow, nearHigh, collect);
+        isNearKnown = true;
+    }
+
+    /// Found by the last findNear(). One for all vehicles: they take their
+    /// steps one after the other.
+    static std::vector<btCollisionObject*> near;
+    btVector3 nearLow{0.f, 0.f, 0.f}, nearHigh{0.f, 0.f, 0.f};
+    bool isNearKnown = false;
+
     std::array<Ground, 6> grounds;
     size_t wheel = 0;
     bool mayReuse = false;
 };
+
+std::vector<btCollisionObject*> VehicleRaycaster::near;
 
 /// A vehicle whose wheels rest while its body sleeps: no ray casts then. With
 /// several physics steps in a frame, the wheels look for the ground in the

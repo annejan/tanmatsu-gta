@@ -52,6 +52,7 @@ set(RWENGINE_SOURCES
     src/dynamics/HitTest.cpp
     src/dynamics/HitTest.hpp
     src/dynamics/RaycastCallbacks.hpp
+    src/dynamics/TriangleSweep.cpp
 
     src/engine/Animator.cpp
     src/engine/Animator.hpp
@@ -177,6 +178,12 @@ target_link_libraries(rwengine
         bullet::bullet
         glm::glm
     )
+
+# src/dynamics/TriangleSweep.cpp takes the place of this function of Bullet.
+set(TRIANGLE_SWEEP
+    "_ZN28btTriangleConvexcastCallback15processTriangleEP9btVector3ii")
+target_link_options(rwengine INTERFACE
+    "LINKER:--wrap=${TRIANGLE_SWEEP}" "LINKER:-u,__wrap_${TRIANGLE_SWEEP}")
 
 if(RW_SOFT_AUDIO)
     target_compile_definitions(rwengine PUBLIC RW_SOFT_AUDIO)

@@ -1,11 +1,12 @@
 #include "HitTest.hpp"
 #include <objects/GameObject.hpp>
 
+#include <utility>
+
 #ifdef _MSC_VER
 #pragma warning(disable : 4305 5033)
 #endif
 #include <btBulletDynamicsCommon.h>
-#include <BulletCollision/CollisionDispatch/btGhostObject.h>
 
 #ifdef _MSC_VER
 #pragma warning(default : 4305 5033)
@@ -13,42 +14,36 @@
 
 namespace {
 
-HitTest::TestResult HitTestWorld(btDiscreteDynamicsWorld& world, btPairCachingGhostObject& tester)
-{
-    world.addCollisionObject(&tester);
-
-    HitTest::TestResult result;
-    result.reserve(static_cast<unsigned long>(tester.getNumOverlappingObjects()));
-
-    for (auto i = 0; i < tester.getNumOverlappingObjects(); ++i)
-    {
-        auto overlapping = tester.getOverlappingObject(i);
-
-        HitTest::Hit hit{};
-        hit.body = overlapping;
-
-        if (auto object = static_cast<GameObject*>(overlapping->getUserPointer()))
-        {
-            hit.object = object;
-        }
-
-        result.push_back(hit);
-    }
-
-    world.removeCollisionObject(&tester);
-
-    return result;
-}
-
+// Asks the broadphase directly. A ghost object put into the world and taken
+// out again finds the same ones, but changes the tree and the pairs twice:
+// every driver does this on every tick.
 HitTest::TestResult HitTestWithShape(btDiscreteDynamicsWorld& world, btCollisionShape& shape,
         const glm::vec3& center, const glm::quat& rotation) {
-    btPairCachingGhostObject ghost{};
+    struct Collect final : public btBroadphaseAabbCallback {
+        HitTest::TestResult result;
+
+        bool process(const btBroadphaseProxy* proxy) override {
+            // The filters of an object that is added without any.
+            constexpr int kGroup = btBroadphaseProxy::StaticFilter;
+            constexpr int kMask =
+                btBroadphaseProxy::AllFilter ^ btBroadphaseProxy::StaticFilter;
+            if ((proxy->m_collisionFilterGroup & kMask) != 0 &&
+                (proxy->m_collisionFilterMask & kGroup) != 0) {
+                auto body = static_cast<btCollisionObject*>(proxy->m_clientObject);
+                result.push_back(
+                    {body, static_cast<GameObject*>(body->getUserPointer())});
+            }
+            return true;
+        }
+    } collect;
+
     btTransform xform{};
     xform.setOrigin({center.x, center.y, center.z});
     xform.setRotation({rotation.x, rotation.y, rotation.z, rotation.w});
-    ghost.setWorldTransform(xform);
-    ghost.setCollisionShape(&shape);
-    return HitTestWorld(world, ghost);
+    btVector3 low, high;
+    shape.getAabb(xform, low, high);
+    world.getBroadphase()->aabbTest(low, high, collect);
+    return std::move(collect.result);
 }
 
 } // namespace
