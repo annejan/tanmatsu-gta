@@ -49,11 +49,11 @@ You need ESP-IDF 6. Clone with submodules:
 ```
 git clone --recursive https://github.com/annejan/tanmatsu-gta
 cd tanmatsu-gta
-make build DEVICE=tanmatsu CACHE=256
+make build DEVICE=tanmatsu
 ```
 
 `make badgelink` fetches the tool that puts the app on the badge, and
-`make install DEVICE=tanmatsu CACHE=256` installs it. The app needs about
+`make install DEVICE=tanmatsu` installs it. The app needs about
 2.3 MB of AppFS.
 
 `host/build.sh nogl` builds the same game for Linux, with the same software
