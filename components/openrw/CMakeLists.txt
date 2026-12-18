@@ -51,7 +51,7 @@ idf_component_register(
         ${RW}/external/minimp3
         ${GLM}
     REQUIRES badge-bsp
-    PRIV_REQUIRES pthread bullet tpk_display tpk_audio tpk_sdlog tpk_crashlog esp_timer
+    PRIV_REQUIRES pthread bullet tpk_display tpk_audio tpk_sdlog tpk_crashlog tpk_profiler esp_timer
 )
 
 target_compile_definitions(${COMPONENT_LIB} PRIVATE

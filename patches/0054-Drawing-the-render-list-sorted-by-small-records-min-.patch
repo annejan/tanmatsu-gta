@@ -1,0 +1,134 @@
+From cd395a9953d39cc3a6f231ad1b820c9ebc09875d Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Fri, 18 Dec 2026 03:53:59 +0100
+Subject: [PATCH 54/54] Drawing: the render list sorted by small records, min
+ and max of three in one instruction; a profile of the second core and a log
+ of failed allocations
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/GameRenderer.cpp   | 40 +++++++++++++++++++-------
+ rwengine/src/render/SoftRasterizer.cpp |  8 +++---
+ rwengine/src/render/SoftRenderer.cpp   | 23 +++++++++++++--
+ 3 files changed, 53 insertions(+), 18 deletions(-)
+
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 3b01ec5d..d9f21263 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -268,20 +268,38 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
+ 
+     if (softRenderer) {
+         const auto t0 = std::chrono::steady_clock::now();
+-        RenderList renderList = createObjectRenderList(world);
++        RenderList unsorted = createObjectRenderList(world);
+         // GL draws opaque far to near. Near to far lets the depth test
+         // reject hidden pixels before their texel is read. Things with holes
+         // come after the solid ones, so where both lie in one plane (a fence
+-        // on a wall) the solid one stays first.
+-        std::sort(renderList.begin(), renderList.end(),
+-                  [](const Renderer::RenderInstruction& a,
+-                     const Renderer::RenderInstruction& b) {
+-                      const bool ao = a.drawInfo.blendMode == BlendMode::BLEND_NONE;
+-                      const bool bo = b.drawInfo.blendMode == BlendMode::BLEND_NONE;
+-                      if (ao != bo) return ao;
+-                      if (ao && a.drawInfo.holes != b.drawInfo.holes) return b.drawInfo.holes;
+-                      return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
+-                  });
++        // on a wall) the solid one stays first; blended ones last, far to
++        // near. The sort moves 16 bytes an entry, not the whole instruction,
++        // which is about 140 (on the badge in slow memory).
++        struct Order {
++            uint64_t key;
++            uint32_t group;  ///< solid, with holes, blended
++            uint32_t index;
++            bool operator<(const Order& o) const {
++                return group != o.group ? group < o.group
++                       : key != o.key   ? key < o.key
++                                        : index < o.index;
++            }
++        };
++        static std::vector<Order> order;
++        order.clear();
++        order.reserve(unsorted.size());
++        for (uint32_t i = 0; i < uint32_t(unsorted.size()); ++i) {
++            const auto& ri = unsorted[i];
++            const bool solid = ri.drawInfo.blendMode == BlendMode::BLEND_NONE;
++            order.push_back({solid ? ri.sortKey : ~ri.sortKey,
++                             solid ? (ri.drawInfo.holes ? 1u : 0u) : 2u, i});
++        }
++        std::sort(order.begin(), order.end());
++        RenderList renderList;
++        renderList.reserve(unsorted.size());
++        for (const Order& o : order) {
++            renderList.push_back(std::move(unsorted[o.index]));
++        }
+         SoftRenderer::World queued;
+         queued.scene = sceneParams;
+         queued.skyTop = weather.skyTopColor;
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 94964556..8f406804 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -614,13 +614,13 @@ uint64_t Rasterizer::span(const WaitingState& state, const float* f,
+ }
+ 
+ bool Batch::mayCover(const Point& v0, const Point& v1, const Point& v2) const {
+-    const float top = std::min({v0.y, v1.y, v2.y});
+-    const float bottom = std::max({v0.y, v1.y, v2.y});
++    const float top = least(v0.y, v1.y, v2.y);
++    const float bottom = most(v0.y, v1.y, v2.y);
+     if (firstRow(top) >= firstRow(bottom) || bottom <= 0.5f || top > float(h) - 0.5f) {
+         return false;
+     }
+-    const float left = std::min({v0.x, v1.x, v2.x});
+-    const float right = std::max({v0.x, v1.x, v2.x});
++    const float left = least(v0.x, v1.x, v2.x);
++    const float right = most(v0.x, v1.x, v2.x);
+     if (ceilInt(left - 0.5f) >= ceilInt(right - 0.5f) || right <= 0.f ||
+         left >= float(w)) {
+         return false;
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 76da46a4..a324e9db 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -106,6 +106,23 @@ void SoftRenderer::drawWorld() {
+ }
+ 
+ namespace {
++// One instruction each on the badge, where std::max() of a list goes through
++// memory and branches.
++inline float least3(float a, float b, float c) {
++#if defined(__riscv_flen)
++    return __builtin_fminf(__builtin_fminf(a, b), c);
++#else
++    return std::min(std::min(a, b), c);
++#endif
++}
++inline float most3(float a, float b, float c) {
++#if defined(__riscv_flen)
++    return __builtin_fmaxf(__builtin_fmaxf(a, b), c);
++#else
++    return std::max(std::max(a, b), c);
++#endif
++}
++
+ // What drawParts() hands out. Static, so they sit in internal RAM on the
+ // badge; only one drawList() runs at a time.
+ std::atomic<unsigned> nextPart;
+@@ -397,9 +414,9 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+     // Behind what the earlier parts of the list drew.
+     auto behind = [&](const soft::Point& a, const soft::Point& b, const soft::Point& c) {
+         return !rasterizer.maybeVisible(
+-            int(std::min({a.x, b.x, c.x})), int(std::min({a.y, b.y, c.y})),
+-            int(std::max({a.x, b.x, c.x})) + 1, int(std::max({a.y, b.y, c.y})) + 1,
+-            std::max({a.invW, b.invW, c.invW}));
++            int(least3(a.x, b.x, c.x)), int(least3(a.y, b.y, c.y)),
++            int(most3(a.x, b.x, c.x)) + 1, int(most3(a.y, b.y, c.y)) + 1,
++            most3(a.invW, b.invW, c.invW));
+     };
+     // True when the triangle itself is to be added.
+     auto isSeen = [&](const Placed& a, const Placed& b, const Placed& c) {
+-- 
+2.56.1
+

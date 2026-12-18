@@ -1,7 +1,7 @@
 From 316dc205b5b7111c9aace5f9cc314e5ed95023c0 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 06:34:22 +0100
-Subject: [PATCH 47/53] Physics: characters take one step a frame, and frames
+Subject: [PATCH 47/54] Physics: characters take one step a frame, and frames
  get their place when asked
 
 A character that is not the player takes one combined step for all physics steps of a frame, and the world no longer works out its contacts with the ground a second time. One without ground below waits instead of falling, being put back and falling again: 35% of all ticks in the test location. World matrices of model frames are worked out when asked for. In traffic on the host: 1331K to 875K instructions a physics step, before the model frames.

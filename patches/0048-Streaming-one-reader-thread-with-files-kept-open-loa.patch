@@ -1,7 +1,7 @@
 From 45effd55c498ac25215243fb3eb2b9afdc5d38bf Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 13:12:55 +0100
-Subject: [PATCH 48/53] Streaming: one reader thread with files kept open,
+Subject: [PATCH 48/54] Streaming: one reader thread with files kept open,
  loads by urgency, a faster radar
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>

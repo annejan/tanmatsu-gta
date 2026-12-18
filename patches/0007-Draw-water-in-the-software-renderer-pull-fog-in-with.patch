@@ -1,7 +1,7 @@
 From 5025f09a272a198ac80f1d37fc2e3b4500c8f3d9 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Mon, 14 Dec 2026 15:10:34 +0100
-Subject: [PATCH 07/53] Draw water in the software renderer; pull fog in with
+Subject: [PATCH 07/54] Draw water in the software renderer; pull fog in with
  RW_DRAWSCALE
 
 The soft renderer draws one flat quad per water tile within fog range,

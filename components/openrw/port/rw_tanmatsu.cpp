@@ -21,6 +21,7 @@
 #include "freertos/task.h"
 #include "tpk_audio.h"
 #include "tpk_display.h"
+#include "tpk_profiler.h"
 #include "tpk_sdlog.h"
 
 #include "render/SoftCrew.hpp"
@@ -49,6 +50,19 @@ void heartbeat(void*) {
              static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
              static_cast<unsigned long>(ds.presented), static_cast<unsigned long>(ds.replaced),
              raster_stack_left());
+}
+
+// A failed allocation says how big it was and what was left. The largest
+// free block walks the heap, which only a failure may pay for: after a
+// few levels a PSRAM can have megabytes free and no block of the size
+// asked (tanmatsu-unreal).
+void failed_alloc(size_t size, uint32_t caps, const char* function) {
+    ESP_LOGE(TAG, "malloc failed: %u bytes, caps 0x%lx, in %s; PSRAM free %u (largest %u), internal free %u (largest %u)",
+             static_cast<unsigned>(size), static_cast<unsigned long>(caps), function ? function : "?",
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_SPIRAM)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM)),
+             static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+             static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)));
 }
 
 // The rasteriser's second core. The game runs on core 0; this task draws on
@@ -101,6 +115,25 @@ void start_second_core() {
     soft::Crew::install(second_start, second_wait);
 }
 
+// RW_PROFILE=<seconds> in the autoplay file: that long after the start, the
+// drawing task on the second core is sampled at every tick for 55 seconds,
+// into /sd/openrw/profile.bin (port-kit tools/profile_report.py).
+void start_profile() {
+    const char* setting = std::getenv("RW_PROFILE");
+    if (!setting || !gRasterTask) return;
+    static int wait;
+    wait = std::atoi(setting);
+    auto profile = [](void*) {
+        vTaskDelay(pdMS_TO_TICKS(1000 * wait));
+        ESP_LOGI(TAG, "profile: sampling the second core");
+        tpk_profiler_start(gRasterTask, 1);
+        vTaskDelay(pdMS_TO_TICKS(55 * 1000));
+        tpk_profiler_stop("/sd/openrw/profile.bin");
+        vTaskDelete(nullptr);
+    };
+    xTaskCreatePinnedToCore(profile, "rw-profile", 6144, nullptr, 3, nullptr, 0);
+}
+
 void game_task(void*) {
     start_second_core();
 
@@ -128,6 +161,7 @@ void game_task(void*) {
         setenv("RW_AUTOPLAY", "1", 0);
         ESP_LOGI(TAG, "autoplay");
     }
+    start_profile();
 
     const char* argv[] = {
         "rwgame", "--noconfig", "--gamedata", gGameDir.c_str(),
@@ -162,6 +196,7 @@ extern "C" void rw_tanmatsu_leave(void) {
 extern "C" void rw_tanmatsu_start(const char* gamedir, rw_fatal_cb_t fatal) {
     gGameDir = gamedir;
     gFatal = fatal;
+    heap_caps_register_failed_alloc_callback(failed_alloc);
 
     const esp_timer_create_args_t args = {
         .callback = heartbeat,
