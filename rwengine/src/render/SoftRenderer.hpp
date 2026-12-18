@@ -176,8 +176,8 @@ private:
 
     /// drawList() cuts the list into parts of about this many triangles and
     /// draws the pixels after every kParts of them.
-    static constexpr std::size_t kPartTriangles = 1024;
-    static constexpr std::size_t kParts = 4;
+    static constexpr std::size_t kPartTriangles = 512;
+    static constexpr std::size_t kParts = 8;
     struct Part {
         std::unique_ptr<soft::Batch> batch;
         const Renderer::RenderInstruction* first = nullptr;

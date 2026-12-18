@@ -17,6 +17,7 @@
 #include "states/MenuState.hpp"
 
 #include <core/Profiler.hpp>
+#include <render/SoftCrew.hpp>
 
 #include <engine/Payphone.hpp>
 #include <engine/SaveGame.hpp>
@@ -83,16 +84,20 @@ struct FrameSplit {
         if (total < 5000.f) return;
         const float n = static_cast<float>(frames);
         const float t = static_cast<float>(std::max(ticks, 1));
-        char line[320];
+        // The first core's time in the crew without a job, and the second's
+        // waiting for it at the end of a job.
+        float helperIdle = 0.f, leaderWait = 0.f;
+        soft::Crew::takeIdle(helperIdle, leaderWait);
+        char line[340];
         std::snprintf(line, sizeof(line),
                       "%.1f fps, worst %.0f ms, %.1f physics steps a frame of "
                       "%.1f ms; a frame: stream %.1f state %.1f objects %.1f "
-                      "render %.1f wait %.1f (list %.1f pixels %.1f) "
+                      "render %.1f wait %.1f (list %.1f pixels %.1f idle %.1f/%.1f) "
                       "present %.1f ms, %u triangles",
                       n * 1000.f / total, worst, ticks / n, ms[Physics] / t,
                       ms[Stream] / n, ms[State] / n, ms[Objects] / n,
-                      ms[Render] / n, ms[Wait] / n, listMs / n, pixelMs / n, ms[Present] / n,
-                      triangles);
+                      ms[Render] / n, ms[Wait] / n, listMs / n, pixelMs / n,
+                      helperIdle / n, leaderWait / n, ms[Present] / n, triangles);
         log.info("Frame", line);
         auto& s = StreamTimes::get();
         std::snprintf(line, sizeof(line),

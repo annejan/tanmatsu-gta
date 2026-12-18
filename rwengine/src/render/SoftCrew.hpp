@@ -30,6 +30,11 @@ public:
 
     /// When set, it runs the jobs of run(): to measure them.
     static void (*perform)(Job job, void* arg);
+
+    /// Milliseconds since the last call that the helper spent in join()
+    /// without a job, and that the leader waited at the end of run() for the
+    /// helper to finish its last piece.
+    static void takeIdle(float& helperMs, float& leaderMs);
 };
 
 }  // namespace soft

@@ -1,6 +1,7 @@
 #include "render/SoftCrew.hpp"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #ifndef RW_TANMATSU
 #include <thread>
@@ -25,6 +26,11 @@ Crew::Job offered = nullptr;
 void* offeredArg = nullptr;
 
 std::atomic<bool> leading{false}, finished{false};
+using Clock = std::chrono::steady_clock;
+std::atomic<int64_t> helperIdleUs{0}, leaderWaitUs{0};
+int64_t since(Clock::time_point start) {
+    return std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - start).count();
+}
 Crew::Job leaderJob = nullptr;
 void* leaderArg = nullptr;
 
@@ -68,9 +74,18 @@ void Crew::run(Job job, void* arg) {
     state.store(offer | kOpen, std::memory_order_release);
     soft::perform(job, arg);
     state.fetch_and(~kOpen, std::memory_order_relaxed);
-    while (state.load(std::memory_order_acquire) & kInside) {
-        pause();
+    if (state.load(std::memory_order_acquire) & kInside) {
+        const auto start = Clock::now();
+        while (state.load(std::memory_order_acquire) & kInside) {
+            pause();
+        }
+        leaderWaitUs.fetch_add(since(start), std::memory_order_relaxed);
     }
+}
+
+void Crew::takeIdle(float& helperMs, float& leaderMs) {
+    helperMs = float(helperIdleUs.exchange(0)) * 1e-3f;
+    leaderMs = float(leaderWaitUs.exchange(0)) * 1e-3f;
 }
 
 void Crew::lead(Job job, void* arg) {
@@ -88,17 +103,22 @@ void Crew::lead(Job job, void* arg) {
 
 void Crew::join() {
     uint32_t last = 0;
+    const auto start = Clock::now();
+    int64_t working = 0;
     while (!finished.load(std::memory_order_acquire)) {
         uint32_t s = state.load(std::memory_order_relaxed);
         if ((s & kOpen) && (s & ~(kInside | kOpen)) != last &&
             state.compare_exchange_strong(s, s + 1, std::memory_order_acquire)) {
             last = s & ~(kInside | kOpen);
+            const auto jobStart = Clock::now();
             soft::perform(offered, offeredArg);
+            working += since(jobStart);
             state.fetch_sub(1, std::memory_order_release);
         } else {
             pause();
         }
     }
+    helperIdleUs.fetch_add(since(start) - working, std::memory_order_relaxed);
     waitSecond();
     leading.store(false, std::memory_order_relaxed);
 }
