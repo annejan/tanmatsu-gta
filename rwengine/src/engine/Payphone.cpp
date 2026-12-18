@@ -12,7 +12,7 @@
 #include "objects/InstanceObject.hpp"
 
 Payphone::Payphone(GameWorld* engine_, size_t id_, const glm::vec2& coord)
-    : engine(engine_), id(id_) {
+    : coord(coord), engine(engine_), id(id_) {
     // Find payphone object, original game does this differently
     for (const auto& p : engine->instancePool.objects) {
         auto o = p.second.get();

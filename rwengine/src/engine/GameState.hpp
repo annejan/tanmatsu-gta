@@ -329,6 +329,9 @@ public:
 
     std::string lastMissionName;
 
+    /// The script waits at a save point until the player has saved or not.
+    bool isSaveRequested = false;
+
     /// Stores the "special" character and cutscene model indices.
     std::map<unsigned short, std::string> specialCharacters;
     std::map<unsigned short, std::string> specialModels;

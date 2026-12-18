@@ -43,6 +43,8 @@ add_library(librwgame STATIC
     states/PauseState.cpp
     states/MenuState.hpp
     states/MenuState.cpp
+    states/SaveMenuState.hpp
+    states/SaveMenuState.cpp
     states/DebugState.hpp
     states/DebugState.cpp
     states/BenchmarkState.hpp

@@ -201,10 +201,7 @@ ScriptMachine::ScriptMachine(GameState* _state, SCMFile& file,
 }
 
 void ScriptMachine::startThread(SCMThread::pc_t start, bool mission) {
-    SCMThread t;
-    for (int i = 0; i < SCM_THREAD_LOCAL_SIZE * SCM_VARIABLE_SIZE; ++i) {
-        t.locals[i] = 0;
-    }
+    SCMThread t{};
     strncpy(t.name, "THREAD", 16);
     t.conditionResult = false;
     t.conditionCount = 0;

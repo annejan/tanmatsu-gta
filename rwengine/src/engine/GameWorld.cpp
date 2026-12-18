@@ -192,7 +192,7 @@ bool GameWorld::placeItems(const std::string& name) {
 InstanceObject* GameWorld::createInstance(const uint16_t id,
                                           const glm::vec3& pos,
                                           const glm::quat& rot,
-                                          bool streamed) {
+                                          bool streamed, GameObjectID gid) {
     auto oi = data->findModelInfo<SimpleModelInfo>(id);
     if (oi) {
         streamed = streamed && streamer;
@@ -220,6 +220,7 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
             std::make_unique<InstanceObject>(this, pos, rot, glm::vec3(1.f), oi, dydata, streamed);
 
         auto ptr = instance.get();
+        instance->setGameObjectID(gid);
 
         instancePool.insert(std::move(instance));
         addObject(ptr);
@@ -440,7 +441,15 @@ CharacterObject* GameWorld::createPlayer(const glm::vec3& pos,
     return ptr;
 }
 
-PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type) {
+void GameWorld::changeInstanceModel(InstanceObject* instance,
+                                    SimpleModelInfo* model) {
+    if (!streamer || !streamer->changeModel(instance, model)) {
+        instance->changeModel(model);
+    }
+}
+
+PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type,
+                                      GameObjectID gid) {
     auto modelInfo = data->modelinfo[id].get();
 
     RW_CHECK(modelInfo != nullptr, "Pickup Object Data is not found");
@@ -486,6 +495,7 @@ PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type) {
     }
 
     auto ptr = pickup.get();
+    pickup->setGameObjectID(gid);
 
     pickupPool.insert(std::move(pickup));
     addObject(ptr);

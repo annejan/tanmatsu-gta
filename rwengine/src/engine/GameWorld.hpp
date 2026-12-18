@@ -116,7 +116,13 @@ public:
     InstanceObject* createInstance(const uint16_t id, const glm::vec3& pos,
                                    const glm::quat& rot = glm::quat{
                                        1.0f, 0.0f, 0.0f, 0.0f},
-                                   bool streamed = false);
+                                   bool streamed = false,
+                                   GameObjectID gid = 0);
+
+    /**
+     * Gives an instance another model, also when it is streamed out
+     */
+    void changeInstanceModel(InstanceObject* instance, SimpleModelInfo* model);
 
     /**
      * @brief Creates an InstanceObject for use in the current Cutscene.
@@ -153,7 +159,8 @@ public:
     /**
      * Creates a pickup
      */
-    PickupObject* createPickup(const glm::vec3& pos, int id, int type);
+    PickupObject* createPickup(const glm::vec3& pos, int id, int type,
+                               GameObjectID gid = 0);
 
     /**
      * Creates a garage
@@ -306,6 +313,11 @@ public:
 
     ObjectPool pedestrianPool;
     ObjectPool instancePool;
+    /// The last instance that came with the map; the script made those after
+    /// it. A saved game needs to know.
+    GameObjectID lastMapInstance = 0;
+    /// Instances of the map that the script gave another model or has hidden.
+    std::set<GameObjectID> changedInstances;
     ObjectPool vehiclePool;
     ObjectPool pickupPool;
     ObjectPool cutscenePool;

@@ -9691,6 +9691,9 @@ void opcode_0363(const ScriptArguments& args, ScriptVec3 coord, const ScriptFloa
     // If an object was found, set its visibility
     if (closestObject) {
     closestObject->setVisible(visible);
+    if (closestObject->getGameObjectID() <= args.getWorld()->lastMapInstance) {
+    	args.getWorld()->changedInstances.insert(closestObject->getGameObjectID());
+    }
     }
 }
 
@@ -10944,9 +10947,9 @@ void opcode_03b6(const ScriptArguments& args, ScriptVec3 coord, const ScriptFloa
     	float d = glm::distance(coord, o->getPosition());
     	if( d < radius ) {
     		InstanceObject* inst = static_cast<InstanceObject*>(o);
-    		auto& streamer = args.getWorld()->streamer;
-    		if (!streamer || !streamer->changeModel(inst, nobj)) {
-    			inst->changeModel(nobj);
+    		args.getWorld()->changeInstanceModel(inst, nobj);
+    		if (inst->getGameObjectID() <= args.getWorld()->lastMapInstance) {
+    			args.getWorld()->changedInstances.insert(inst->getGameObjectID());
     		}
     	}
     }
@@ -11398,8 +11401,7 @@ void opcode_03d7(const ScriptArguments& args, ScriptVec3 coord) {
     opcode 03d8
 */
 void opcode_03d8(const ScriptArguments& args) {
-    RW_UNIMPLEMENTED_OPCODE(0x03d8);
-    RW_UNUSED(args);
+    args.getState()->isSaveRequested = true;
 }
 
 /**
@@ -11408,9 +11410,7 @@ void opcode_03d8(const ScriptArguments& args) {
     opcode 03d9
 */
 bool opcode_03d9(const ScriptArguments& args) {
-    RW_UNIMPLEMENTED_OPCODE(0x03d9);
-    RW_UNUSED(args);
-    return true;
+    return !args.getState()->isSaveRequested;
 }
 
 /**

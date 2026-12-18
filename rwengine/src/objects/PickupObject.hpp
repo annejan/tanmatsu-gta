@@ -121,6 +121,8 @@ public:
     }
 
 private:
+    friend class SaveState;
+
     void updateGhost();
 
     std::unique_ptr<btPairCachingGhostObject> m_ghost;
@@ -235,6 +237,10 @@ class MoneyPickup : public PickupObject {
 public:
     MoneyPickup(GameWorld* world, const glm::vec3& position,
                 BaseModelInfo* modelinfo, PickupType type, uint32_t money);
+
+    uint32_t getMoney() const {
+        return money;
+    }
 
     void setMoney(uint32_t m) {
         money = m;

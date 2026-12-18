@@ -15,6 +15,7 @@
 #include "states/IngameState.hpp"
 #include "states/LoadingState.hpp"
 #include "states/MenuState.hpp"
+#include "states/SaveMenuState.hpp"
 
 #include <core/Profiler.hpp>
 #include <render/SoftCompare.hpp>
@@ -254,6 +255,8 @@ void RWGame::newGame() {
         world->data->loadZone(ipl.second);
         world->placeItems(ipl.second);
     }
+    const auto& instances = world->instancePool.objects;
+    world->lastMapInstance = instances.empty() ? 0 : instances.rbegin()->first;
 }
 
 bool RWGame::hitWorldRay(glm::vec3 &hit, glm::vec3 &normal, GameObject **object) {
@@ -286,25 +289,64 @@ bool RWGame::hitWorldRay(const glm::vec3 &start, const glm::vec3 &direction, glm
     return false;
 }
 
-void RWGame::saveGame(const std::string& savename) {
-    RW_UNUSED(savename);
+bool RWGame::saveGame(const std::string& savename) {
+    // As the game says at the first hideout: "this will advance time six
+    // hours".
+    world->offsetGameTime(6 * 60);
+    const bool isSaved = SaveGame::writeGame(state, savename);
+    if (isSaved) {
+        log.info("Game", "Saved " + savename);
+    } else {
+        world->offsetGameTime(-6 * 60);
+        log.error("Game", "Could not save " + savename);
+    }
+    return isSaved;
 }
 
 void RWGame::loadGame(const std::string& savename) {
-    delete state.script;
-
     log.info("Game", "Loading game " + savename);
 
-    newGame();
-
+    // The menu has a new world behind it already. Another one takes time,
+    // and for a moment the memory of two.
+    if (vm) {
+        newGame();
+    }
     startScript("data/main.scm");
 
     if (!SaveGame::loadGame(state, savename)) {
-        log.error("Game", "Failed to load game");
+        log.error("Game", "Failed to load game " + savename);
+        // Half of it may be there: start a new game instead.
+        newGame();
+        startScript("data/main.scm");
+        vm->startThread(0);
+        return;
+    }
+    log.info("Game",
+             "Loaded: " + std::to_string(vm->getThreads().size()) +
+                 " script threads, " +
+                 std::to_string(world->pickupPool.objects.size()) +
+                 " pickups, " +
+                 std::to_string(world->vehiclePool.objects.size()) +
+                 " cars, " + std::to_string(world->garages.size()) +
+                 " garages, " + std::to_string(state.radarBlips.size()) +
+                 " blips");
+
+    // RW_RESAVE=path: write it again at once. The two files must be the same,
+    // but for the time in the first 0xC0 bytes and the checksum at the end.
+    if (const char* again = std::getenv("RW_RESAVE")) {
+        SaveGame::writeGame(state, again);
+    }
+    if (state.currentSplash.empty()) {
+        state.currentSplash = "splash1";
+    }
+    data.loadSplash(std::string(state.currentSplash));
+
+    if (auto play = AutoPlay::get()) {
+        play->skipIntro();
     }
 
-    // Set fade splash
-    state.world->data->loadSplash("SPLASH1");
+    auto audioCityPath = data.index.findFilePath("audio/City.wav");
+    world->sound.playBackground(audioCityPath.string());
 }
 
 void RWGame::startScript(const std::string& name) {
@@ -878,6 +920,9 @@ void RWGame::tick(float dt) {
         if (vm) {
             try {
                 vm->execute(dt);
+                if (state.isSaveRequested) {
+                    stateManager.enter<SaveMenuState>(this);
+                }
             } catch (SCMException& ex) {
                 std::cerr << ex.what() << '\n';
                 log.error("Script", ex.what());

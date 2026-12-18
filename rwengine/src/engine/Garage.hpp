@@ -38,6 +38,8 @@ enum class GarageState { Closed, Closing, Opening, Opened };
 
 class Garage {
 private:
+    friend class SaveState;
+
     InstanceObject* doorObject = nullptr;
     InstanceObject* secondDoorObject = nullptr;
 

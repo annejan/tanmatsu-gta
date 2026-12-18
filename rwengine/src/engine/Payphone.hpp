@@ -19,6 +19,9 @@ class CharacterObject;
 
 class Payphone {
 private:
+    friend class SaveState;
+
+    glm::vec2 coord;  ///< where the script put it
     InstanceObject* object = nullptr;
     glm::vec3 position;
     GameWorld* engine;

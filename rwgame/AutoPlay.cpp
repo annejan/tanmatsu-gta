@@ -11,6 +11,7 @@
 #include <engine/GameWorld.hpp>
 #include <objects/CharacterObject.hpp>
 #include <objects/VehicleObject.hpp>
+#include <script/ScriptMachine.hpp>
 
 const AutoPlay::Key AutoPlay::kRoute[] = {
     {3.f, SDLK_f, true},     // into the car
@@ -34,7 +35,8 @@ AutoPlay* AutoPlay::get() {
         const char* mode = std::getenv("RW_AUTOPLAY");
         auto play = mode ? new AutoPlay : nullptr;
         if (play) {
-            play->isRoaming = mode[0] == '2';
+            play->isRoaming = mode[0] == '2' || mode[0] == '3';
+            play->isSaving = mode[0] == '3';
             play->seed = unsigned(std::atoi(mode));
         }
         return play;
@@ -43,7 +45,14 @@ AutoPlay* AutoPlay::get() {
 }
 
 bool AutoPlay::poll(SDL_Event& event) {
-    if (ready.empty()) return false;
+    if (ready.empty()) {
+        // Once a frame, also while the world stands still.
+        if (framesToConfirm > 0 && --framesToConfirm == 0) {
+            ready.push_back({0.f, SDLK_RETURN, true});
+            ready.push_back({0.f, SDLK_RETURN, false});
+        }
+        return false;
+    }
     const Key k = ready.front();
     ready.pop_front();
     event = {};
@@ -110,6 +119,47 @@ void AutoPlay::roam(float t, const glm::vec3& position, bool isDriving) {
     }
 }
 
+void AutoPlay::skipIntro() {
+    cutsceneSeen = true;
+    isSaving = false;
+    due = kStartKeys;  // the car of the route is not there
+    nextTurn = 22.f;
+}
+
+void AutoPlay::walkToSave(float t, GameWorld& world) {
+    auto& state = *world.state;
+    auto character = world.getPlayer()->getCharacter();
+    // This variable of main.scm says that the first mission was passed.
+    // Without it, it starts again at once, and there is no saving during one.
+    constexpr std::size_t kIsFirstMissionDone = 984;
+    auto& globals = state.script->getGlobalData();
+    if (globals.size() <= kIsFirstMissionDone) return;
+    if (hasDied) {
+        *reinterpret_cast<ScriptInt*>(&globals[kIsFirstMissionDone]) = 1;
+    }
+    if (!hasDied) {
+        if (t > 3.f) {
+            world.logger->info("AutoPlay", "ending the mission");
+            character->Die();
+            hasDied = true;
+        }
+    } else if (character->isAlive() && state.scriptOnMissionFlag &&
+               *state.scriptOnMissionFlag == 0 && t > 20.f) {
+        world.logger->info("AutoPlay", "to the first hideout");
+        character->setPosition({895.2f, -306.5f, 9.f});
+        // A car in its garage, to see that it is there after the save.
+        for (const auto& garage : world.garages) {
+            if (garage->type != GarageType::Hideout1) continue;
+            const auto middle = (garage->min + garage->max) * 0.5f;
+            world.createVehicle(90, {middle.x, middle.y, garage->min.z + 1.5f});
+        }
+        isSaving = false;
+        due = kStartKeys;  // the car of the route is far away
+        start = world.getGameTime();
+        nextTurn = 30.f;
+    }
+}
+
 void AutoPlay::tick(GameWorld& world) {
     auto& state = *world.state;
     const float now = world.getGameTime();
@@ -125,6 +175,10 @@ void AutoPlay::tick(GameWorld& world) {
     }
     inCutscene = false;
     auto player = world.getPlayer();
+    if (isSaving && hasDied && player) {
+        walkToSave(now - start, world);
+        return;
+    }
     if (!cutsceneSeen || !player || !player->getCharacter() ||
         !player->isInputEnabled()) {
         if (due == 0) start = -1.f;
@@ -132,6 +186,10 @@ void AutoPlay::tick(GameWorld& world) {
     }
     if (start < 0.f) start = now;
     const float t = now - start;
+    if (isSaving) {
+        walkToSave(t, world);
+        return;
+    }
     const unsigned keys = isRoaming ? kStartKeys : kRouteKeys;
     while (due < keys && t >= kRoute[due].time) {
         ready.push_back(kRoute[due++]);

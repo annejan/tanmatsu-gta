@@ -18,6 +18,9 @@ class GameWorld;
  * long as it runs: it turns now and then, backs out when it is stuck and
  * looks for another car when it is on foot. Any number that begins with 2 is
  * another way through the city.
+ *
+ * RW_AUTOPLAY=3 first saves the game at the first hideout (slot 1), then it
+ * roams. The same with -l and that save begins where it left off.
  */
 class AutoPlay {
 public:
@@ -30,7 +33,16 @@ public:
     /// The next key that it presses or releases; false when there is none.
     bool poll(SDL_Event& event);
 
+    /// A menu is open: takes the entry that it begins with, after 40 frames.
+    void confirmMenu() {
+        framesToConfirm = 40;
+    }
+
+    /// The game starts from a save.
+    void skipIntro();
+
 private:
+    void walkToSave(float t, GameWorld& world);
     /// Seconds after the player got control.
     struct Key {
         float time;
@@ -45,6 +57,9 @@ private:
     float random(float least, float most);
 
     bool isRoaming = false;
+    bool isSaving = false;  ///< on the way to the first save point
+    bool hasDied = false;
+    int framesToConfirm = 0;
     std::deque<Key> planned;  ///< keys of roam(), in order of time
     glm::vec3 lastPlace{};
     float lastMove = 0.f;

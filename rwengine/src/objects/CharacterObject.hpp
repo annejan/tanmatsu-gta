@@ -84,6 +84,7 @@ private:
     bool isRootYDue = false;
     void dropRootY();
     float airTime = 0.f;
+    std::string skin;
     bool lastGroundKnown = false;
     glm::vec3 lastGround{};  ///< where it last stood, or was put
 
@@ -143,6 +144,11 @@ public:
      * @brief Loads the model and texture for a character skin.
      */
     void changeCharacterModel(const std::string& name);
+
+    /// The name that changeCharacterModel() got, empty without one.
+    const std::string& getSkin() const {
+        return skin;
+    }
 
     /**
      * @brief updateCharacter updates internall bullet Character.

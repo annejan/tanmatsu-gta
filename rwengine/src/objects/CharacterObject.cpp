@@ -442,6 +442,8 @@ void CharacterObject::changeCharacterModel(const std::string& name) {
     std::transform(modelName.begin(), modelName.end(), modelName.begin(),
                    ::tolower);
 
+    skin = modelName;
+
     /// @todo don't model leak here
 
     engine->data->loadTXD(modelName + ".txd");

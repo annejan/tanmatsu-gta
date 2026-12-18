@@ -71,6 +71,8 @@ set(RWENGINE_SOURCES
     src/engine/Payphone.hpp
     src/engine/SaveGame.cpp
     src/engine/SaveGame.hpp
+    src/engine/SaveState.cpp
+    src/engine/SaveState.hpp
     src/engine/ScreenText.cpp
     src/engine/ScreenText.hpp
 

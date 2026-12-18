@@ -4,6 +4,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdio>
+#include <algorithm>
+#include <ctime>
 #include <filesystem>
 #include <iostream>
 
@@ -17,6 +19,7 @@
 #include "engine/GameData.hpp"
 #include "engine/GameState.hpp"
 #include "engine/GameWorld.hpp"
+#include "engine/SaveState.hpp"
 #include "objects/CharacterObject.hpp"
 #include "objects/GameObject.hpp"
 #include "objects/InstanceObject.hpp"
@@ -496,10 +499,74 @@ struct Block19Data {
     std::array<Block19PedType, kNrOfPedTypes> types;
 };
 
-void SaveGame::writeGame(GameState& state, const std::string& file) {
-    RW_UNUSED(state);
-    RW_UNUSED(file);
-    RW_UNIMPLEMENTED("Saving the game is not implemented yet.");
+namespace {
+/// Empty if the file cannot be read.
+std::vector<std::uint8_t> readAll(const std::string& path) {
+    std::vector<std::uint8_t> bytes;
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return bytes;
+    std::fseek(f, 0, SEEK_END);
+    const long size = std::ftell(f);
+    std::fseek(f, 0, SEEK_SET);
+    // A save is about 100 KB; one of GTA III about 200.
+    if (size > 0 && size < 4 * 1024 * 1024) {
+        bytes.resize(std::size_t(size));
+        if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
+            bytes.clear();
+        }
+    }
+    std::fclose(f);
+    return bytes;
+}
+
+/// A save of GTA III has the size of the next block and "SCR" after the
+/// BasicState. The badge has no room for the code that reads those.
+bool isOriginalSave(const std::vector<std::uint8_t>& bytes) {
+#ifdef RW_TANMATSU
+    return false;
+#endif
+    constexpr std::size_t at = 4 + sizeof(BasicState) + 4;
+    return bytes.size() > at + 4 &&
+           std::memcmp(bytes.data() + at, "SCR", 4) == 0;
+}
+}  // namespace
+
+bool SaveGame::writeGame(GameState& state, const std::string& file) {
+    auto& basic = state.basic;
+    const auto& texts = state.world->data->texts;
+    auto name = texts.text(state.lastMissionName.empty() ? "CITYZON"
+                                                         : state.lastMissionName);
+    const std::size_t length = std::size(basic.saveName) - 1;
+    std::fill(std::begin(basic.saveName), std::end(basic.saveName), 0);
+    std::copy_n(name.begin(), std::min(name.size(), length), basic.saveName);
+
+    const auto now = std::time(nullptr);
+    if (const auto t = std::localtime(&now)) {
+        basic.saveTime = {uint16_t(t->tm_year + 1900), uint16_t(t->tm_mon + 1),
+                          uint16_t(t->tm_wday), uint16_t(t->tm_mday),
+                          uint16_t(t->tm_hour), uint16_t(t->tm_min),
+                          uint16_t(t->tm_sec), 0};
+    }
+
+    const auto bytes = SaveState::write(state);
+    if (bytes.empty()) return false;
+
+    // Under another name first: a full card or an empty battery must not take
+    // the older save along.
+    const std::string part = file + ".new";
+    std::error_code error;
+    std::filesystem::create_directories(
+        std::filesystem::path(file).parent_path(), error);
+    std::FILE* f = std::fopen(part.c_str(), "wb");
+    if (!f) return false;
+    bool isWritten = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
+    isWritten = std::fclose(f) == 0 && isWritten;
+    if (!isWritten || readAll(part) != bytes) {
+        std::remove(part.c_str());
+        return false;
+    }
+    std::remove(file.c_str());  // FAT does not rename over a file
+    return std::rename(part.c_str(), file.c_str()) == 0;
 }
 
 template <class T>
@@ -535,6 +602,12 @@ bool readBlock(std::FILE* str, T& out) {
     nextBlock += sizeof(sizevar) + sizevar;
 
 bool SaveGame::loadGame(GameState& state, const std::string& file) {
+    {
+        const auto bytes = readAll(file);
+        if (!isOriginalSave(bytes)) return SaveState::read(state, bytes);
+    }
+
+#ifndef RW_TANMATSU
     std::FILE* loadFile = std::fopen(file.c_str(), "rb");
     if (loadFile == nullptr) {
         RW_ERROR("Failed to open save file");
@@ -1297,29 +1370,15 @@ bool SaveGame::loadGame(GameState& state, const std::string& file) {
     state.importExportUnused = garageData.bfImportExportUnused;
 
     std::fclose(loadFile);
+#endif
 
     return true;
 }
 
 bool SaveGame::getSaveInfo(const std::string& file, BasicState* basicState) {
-    std::FILE* loadFile = std::fopen(file.c_str(), "rb");
-
-    SaveGameInfo info;
-    info.savePath = file;
-
-    // BLOCK 0
-    BlockDword blockSize;
-    if (fread(&blockSize, sizeof(BlockDword), 1, loadFile) == 0) {
-        return false;
-    }
-
-    // Read block 0 into state
-    if (fread(basicState, sizeof(BasicState), 1, loadFile) == 0) {
-        return false;
-    }
-
-    std::fclose(loadFile);
-
+    const auto bytes = readAll(file);
+    if (!isOriginalSave(bytes) && !SaveState::isValid(bytes)) return false;
+    std::memcpy(basicState, bytes.data() + 4, sizeof(BasicState));
     return true;
 }
 
@@ -1346,7 +1405,8 @@ char* readUserPath() {
 }
 #endif
 
-std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
+std::string SaveGame::getSaveDirectory() {
+    if (const char* folder = std::getenv("RW_SAVEDIR")) return folder;
 #ifdef RW_WINDOWS
     auto homedir = readUserPath(); // already includes MyDocuments/Documents
 #else
@@ -1356,15 +1416,38 @@ std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
         std::cerr << "Unable to determine home directory" << '\n';
         return {};
     }
-    const char gameDir[] = "GTA3 User Files";
+    return (std::filesystem::path(homedir) / "GTA3 User Files").string();
+}
 
-    std::filesystem::path gamePath(homedir);
-    gamePath /= gameDir;
+std::string SaveGame::getSlotPath(int slot) {
+    return (std::filesystem::path(getSaveDirectory()) /
+            ("GTA3sf" + std::to_string(slot) + ".b"))
+        .string();
+}
 
-    if (!std::filesystem::exists(gamePath) || !std::filesystem::is_directory(gamePath)) return {};
+GameString SaveGame::getSlotName(int slot, const GameTexts& texts) {
+    const auto path = getSlotPath(slot);
+    std::error_code error;
+    if (!std::filesystem::exists(path, error)) {
+        return texts.text("FEM_SL" + std::to_string(slot));
+    }
+    BasicState basic;
+    auto name = GameStringUtil::fromString(std::to_string(slot) + "  ",
+                                           FONT_PRICEDOWN);
+    if (!getSaveInfo(path, &basic)) return name + texts.text("FEC_SLC");
+    basic.saveName[std::size(basic.saveName) - 1] = 0;
+    return name + basic.saveName;
+}
+
+std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
+    const std::filesystem::path folder = getSaveDirectory();
+    std::error_code error;
+    if (folder.empty() || !std::filesystem::is_directory(folder, error)) {
+        return {};
+    }
 
     std::vector<SaveGameInfo> infos;
-    for (const std::filesystem::path& save_path : listFiles(gamePath, false)) {
+    for (const std::filesystem::path& save_path : listFiles(folder, false)) {
         if (save_path.extension() == ".b") {
             infos.emplace_back(
                 SaveGameInfo{save_path.string(), false, BasicState()});
@@ -1372,6 +1455,9 @@ std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
                 getSaveInfo(infos.back().savePath, &infos.back().basicState);
         }
     }
+    std::sort(infos.begin(), infos.end(), [](const auto& a, const auto& b) {
+        return a.savePath < b.savePath;
+    });
 
     return infos;
 }

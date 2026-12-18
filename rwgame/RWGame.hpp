@@ -71,6 +71,10 @@ public:
         return stateManager;
     }
 
+    const ViewCamera& getCamera() const {
+        return currentCam;
+    }
+
     GameState* getState() {
         return &state;
     }
@@ -112,7 +116,7 @@ public:
         return inFocus;
     }
 
-    void saveGame(const std::string& savename);
+    bool saveGame(const std::string& savename);
     void loadGame(const std::string& savename);
 
 private:

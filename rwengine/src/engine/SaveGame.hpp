@@ -17,21 +17,37 @@ struct SaveGameInfo {
  */
 class SaveGame {
 public:
-    /**
-     * Writes the entire game state to a file format that closely approximates
-     * the format used in GTA III
-     */
-    static void writeGame(GameState& state, const std::string& file);
+    static constexpr int kSlots = 8;
 
     /**
-     * Loads an entire Game State from a file, using a format similar to the
-     * format used by GTA III.
+     * Writes the game state (see SaveState), under the name of the last
+     * mission and the time of now.
+     * @return false if it was not written; an older file is still there then.
+     */
+    static bool writeGame(GameState& state, const std::string& file);
+
+    /**
+     * Loads an entire Game State from a file that writeGame() made, or from
+     * one of GTA III. From the latter not all is restored yet.
      *
      * It assumes that the state already has a world and script that have been
      * initalized to the same state as the game being loaded.
      * @return status, false if failure occured.
      */
     static bool loadGame(GameState& state, const std::string& file);
+
+    /**
+     * The folder of the saves: RW_SAVEDIR, or that of GTA III in the home
+     * folder. Empty if there is none.
+     */
+    static std::string getSaveDirectory();
+
+    static std::string getSlotPath(int slot);
+
+    /**
+     * What a menu shows for a slot: the name of the save or that it is free
+     */
+    static GameString getSlotName(int slot, const GameTexts& texts);
 
     static bool getSaveInfo(const std::string& file, BasicState* outState);
 
