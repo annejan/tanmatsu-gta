@@ -1,7 +1,10 @@
 #ifndef RWGAME_AUTOPLAY_HPP
 #define RWGAME_AUTOPLAY_HPP
 
+#include <deque>
+
 #include <SDL_events.h>
+#include <glm/vec3.hpp>
 
 class GameWorld;
 
@@ -10,6 +13,11 @@ class GameWorld;
  * builds (RW_AUTOPLAY=1): skips the cutscenes, gets into the car of the
  * first mission and drives off, always with the same keys at the same time.
  * Logs the player's position every five seconds.
+ *
+ * RW_AUTOPLAY=2 roams instead after the first street, to test a build for as
+ * long as it runs: it turns now and then, backs out when it is stuck and
+ * looks for another car when it is on foot. Any number that begins with 2 is
+ * another way through the city.
  */
 class AutoPlay {
 public:
@@ -23,12 +31,33 @@ public:
     bool poll(SDL_Event& event);
 
 private:
+    /// Seconds after the player got control.
+    struct Key {
+        float time;
+        SDL_Keycode key;
+        bool down;
+    };
+    static const Key kRoute[];
+
+    void roam(float t, const glm::vec3& position, bool isDriving);
+    /// Holds a key from `from` to `to`, later than all planned before it.
+    void hold(SDL_Keycode key, float from, float to);
+    float random(float least, float most);
+
+    bool isRoaming = false;
+    std::deque<Key> planned;  ///< keys of roam(), in order of time
+    glm::vec3 lastPlace{};
+    float lastMove = 0.f;
+    float nextTurn = 0.f;
+    int timesStuck = 0;
+    unsigned seed = 1;
+
     bool cutsceneSeen = false;
     bool inCutscene = false;
     float start = -1.f;
     float nextLog = 0.f;
-    unsigned due = 0;   ///< keys whose time has come
-    unsigned sent = 0;  ///< keys that poll() gave
+    unsigned due = 0;   ///< keys of the route whose time has come
+    std::deque<Key> ready;  ///< for poll()
 };
 
 #endif
