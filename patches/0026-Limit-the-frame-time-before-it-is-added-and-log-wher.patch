@@ -1,7 +1,7 @@
 From daab83deeb4b416202f2ff96d9ebcbd998bade23 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 13:16:00 +0100
-Subject: [PATCH 26/52] Limit the frame time before it is added, and log where
+Subject: [PATCH 26/53] Limit the frame time before it is added, and log where
  time goes
 
 The limit of 0.1 s came after the sum, so after a long load the world

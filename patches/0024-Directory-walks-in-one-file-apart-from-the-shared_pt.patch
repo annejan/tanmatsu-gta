@@ -1,7 +1,7 @@
 From 627f2a551bd8f1eb427faea6bcdb8e9ff2d934d0 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 09:16:37 +0100
-Subject: [PATCH 24/52] Directory walks in one file, apart from the shared_ptr
+Subject: [PATCH 24/53] Directory walks in one file, apart from the shared_ptr
  lock policy
 
 The standard directory iterators share a control block with libstdc++. A

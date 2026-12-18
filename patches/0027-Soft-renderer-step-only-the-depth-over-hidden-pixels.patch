@@ -1,7 +1,7 @@
 From 742b3cacfb4e9d8eaf6aaaf3723a4c154b79bf9b Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Wed, 16 Dec 2026 15:46:02 +0100
-Subject: [PATCH 27/52] Soft renderer: step only the depth over hidden pixels
+Subject: [PATCH 27/53] Soft renderer: step only the depth over hidden pixels
 
 Three of four tested pixels are hidden. Colour, fog and texture position
 are now set up at the first visible pixel of a run and skipped ahead over

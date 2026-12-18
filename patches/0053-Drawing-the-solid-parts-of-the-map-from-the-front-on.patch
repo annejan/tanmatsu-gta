@@ -1,0 +1,106 @@
+From f2eb6dabb8d4655a8df010c6621e38bfcf40b630 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Fri, 18 Dec 2026 01:12:34 +0100
+Subject: [PATCH 53/53] Drawing: the solid parts of the map from the front only
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/ObjectRenderer.cpp | 4 ++++
+ rwengine/src/render/OpenGLRenderer.hpp | 3 +++
+ rwengine/src/render/SoftRasterizer.cpp | 3 ++-
+ rwengine/src/render/SoftRasterizer.hpp | 4 ++++
+ rwengine/src/render/SoftRenderer.cpp   | 6 ++++++
+ 5 files changed, 19 insertions(+), 1 deletion(-)
+
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index 8635eacf..5356ba76 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -117,6 +117,10 @@ void ObjectRenderer::renderGeometry(Geometry* geom,
+         }
+ 
+         dp.blendMode = isTransparent ? BlendMode::BLEND_ALPHA : BlendMode::BLEND_NONE;
++        // The solid parts of the map show one side; leaves and fences, whose
++        // textures have holes, show both, and so do vehicles and characters.
++        dp.oneSided = object && object->type() == GameObject::Instance &&
++                      !isTransparent && !dp.holes;
+ 
+         glm::vec3 position(modelMatrix[3]);
+         float distance = glm::length(m_camera.position - position);
+diff --git a/rwengine/src/render/OpenGLRenderer.hpp b/rwengine/src/render/OpenGLRenderer.hpp
+index 4b63229d..770410a7 100644
+--- a/rwengine/src/render/OpenGLRenderer.hpp
++++ b/rwengine/src/render/OpenGLRenderer.hpp
+@@ -96,6 +96,9 @@ public:
+         BlendMode blendMode = BlendMode::BLEND_NONE;
+         /// Solid but for the holes in its texture (software renderer).
+         bool holes = false;
++        /// Only the side that faces the camera is drawn (software renderer):
++        /// the buildings and things of the map. Vehicles show both sides.
++        bool oneSided = false;
+         /// Depth
+         DepthMode depthMode = DepthMode::LESS;
+         /// Depth writing state
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index eb87f1f0..94964556 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -160,6 +160,7 @@ void Batch::growVertices() {
+ void Batch::setState(const State& st) {
+     WaitingState s;
+     s.st = st;
++    facing = float(st.facing);
+     const Texture* tex = st.texture;
+     s.textured = tex && (tex->texels || (tex->indices && tex->palette)) &&
+                  tex->width > 0 && tex->height > 0;
+@@ -626,7 +627,7 @@ bool Batch::mayCover(const Point& v0, const Point& v1, const Point& v2) const {
+     }
+     const float area =
+         (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
+-    return std::fabs(area) >= 1e-6f;
++    return std::fabs(area) >= 1e-6f && area * facing >= 0.f;
+ }
+ 
+ void Batch::add(uint16_t v0, uint16_t v1, uint16_t v2) {
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index 220416ee..6c6e4145 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -45,6 +45,9 @@ struct State {
+     bool depthWrite = true;
+     bool alphaOnly = false;  ///< take only the texture's alpha (text)
+     float fogR = 0.f, fogG = 0.f, fogB = 0.f;  ///< 0..255
++    /// 1 or -1: only triangles whose corners go round this way on the screen
++    /// are drawn (the sign of their area, y down); 0: all.
++    int8_t facing = 0;
+ };
+ 
+ /// A place on the screen.
+@@ -141,6 +144,7 @@ private:
+     std::unique_ptr<Point[]> points;  ///< of the vertices; not cleared
+     std::unique_ptr<Shade[]> shades;
+     std::size_t vertexCount = 0, vertexCapacity = 0;
++    float facing = 0.f;  ///< of the last state
+     std::vector<WaitingState> states;
+     std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
+ };
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index de97baf5..76da46a4 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -295,6 +295,12 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
+     }
+     st.depthTest = p.depthMode != DepthMode::OFF;
+     st.depthWrite = p.depthWrite;
++    if (p.oneSided) {
++        // Seen from the front, the corners go round with a negative area on
++        // the screen, y down. A mirrored model turns them round.
++        static const int facing = std::getenv("RW_FACING") ? std::atoi(std::getenv("RW_FACING")) : -1;
++        st.facing = int8_t(glm::determinant(glm::mat3(model)) < 0.f ? -facing : facing);
++    }
+     st.fogR = scene.fogColour.r * 255.f;
+     st.fogG = scene.fogColour.g * 255.f;
+     st.fogB = scene.fogColour.b * 255.f;
+-- 
+2.56.1
+

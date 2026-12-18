@@ -1,7 +1,7 @@
 From f58d2920cf98ef4a73c07c093dafe72b12bf2dd0 Mon Sep 17 00:00:00 2001
 From: Anne Jan Brouwer <brouwer@annejan.com>
 Date: Thu, 17 Dec 2026 04:24:26 +0100
-Subject: [PATCH 42/52] Fix the badge build: picolibc has aligned_alloc()
+Subject: [PATCH 42/53] Fix the badge build: picolibc has aligned_alloc()
  outside std
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
