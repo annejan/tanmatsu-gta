@@ -1,0 +1,80 @@
+From a504214ef0da3e6f8155dbb79313f82cc5e60015 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Fri, 18 Dec 2026 10:23:45 +0100
+Subject: [PATCH] RW_COMPARE: two ways in one run; vertex rounds of 16 parts
+
+soft::compareWay switches every 16 frames with RW_COMPARE set, and the
+game logs the time of a frame for each way, so a change in the renderer
+can be measured on the same scenes in one run on the badge, where two
+runs differ. First use: 16 parts of 512 indices a round against 8 gave
+2.2% shorter frames (22 windows, 16 better), 32 against 16 nothing
+(1.006). Fewer rounds let about 3% more triangles past the depth culling,
+but fewer jobs end with one core waiting for the other.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/SoftCompare.hpp  | 13 +++++++++++++
+ rwengine/src/render/SoftRenderer.hpp |  4 +++-
+ rwgame/RWGame.cpp                    |  4 ++++
+ 3 files changed, 20 insertions(+), 1 deletion(-)
+ create mode 100644 rwengine/src/render/SoftCompare.hpp
+
+diff --git a/rwengine/src/render/SoftCompare.hpp b/rwengine/src/render/SoftCompare.hpp
+new file mode 100644
+index 00000000..2f45afe4
+--- /dev/null
++++ b/rwengine/src/render/SoftCompare.hpp
+@@ -0,0 +1,13 @@
++#ifndef _RWENGINE_SOFTCOMPARE_HPP_
++#define _RWENGINE_SOFTCOMPARE_HPP_
++
++namespace soft {
++
++/// RW_COMPARE=1: the game sets this by turns of 16 frames (CompareFrames in
++/// RWGame.cpp) and logs the time of a frame for each way, so the renderer
++/// can try two ways on the same scenes in one run.
++inline bool compareWay = false;
++
++}  // namespace soft
++
++#endif
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index 0739214e..ace1b4a2 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -177,7 +177,9 @@ private:
+     /// drawList() cuts the list into parts of about this many triangles and
+     /// draws the pixels after every kParts of them.
+     static constexpr std::size_t kPartTriangles = 512;
+-    static constexpr std::size_t kParts = 8;
++    /// 16 against 8 a round: 2.2% shorter frames on the badge, as fewer
++    /// jobs end with one core waiting for the other; 32: the same as 16.
++    static constexpr std::size_t kParts = 16;
+     struct Part {
+         std::unique_ptr<soft::Batch> batch;
+         const Renderer::RenderInstruction* first = nullptr;
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index 68e95730..36df1318 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -17,6 +17,7 @@
+ #include "states/MenuState.hpp"
+ 
+ #include <core/Profiler.hpp>
++#include <render/SoftCompare.hpp>
+ #include <render/SoftCrew.hpp>
+ 
+ #include <engine/Payphone.hpp>
+@@ -558,6 +559,9 @@ int RWGame::run() {
+         // The second core draws the world while this one ticks: the picture
+         // is the world of one tick ago, with the HUD of now. RW_AHEAD=0: tick,
+         // then draw on both cores. RW_AHEAD=ab: by turns, to compare them.
++        // RW_COMPARE=1: soft::compareWay by turns, for a test in the renderer.
++        static const bool compareSoft = std::getenv("RW_COMPARE") != nullptr;
++        if (compareSoft) soft::compareWay = gCompare.next(log, frameTime0);
+         static const char* ahead = std::getenv("RW_AHEAD");
+         static const bool compare = ahead && ahead[0] == 'a';
+         const bool drawAhead =
+-- 
+2.56.1
+

@@ -2,6 +2,8 @@
 # Build OpenRW for the host (Linux), with Bullet and glm from source.
 # Usage: host/build.sh            (configure if needed, then build)
 #        host/build.sh nogl       (build/host-nogl: RW_NO_GL, RW_SOFT_AUDIO, RW_NO_BOOST: no OpenGL, OpenAL, FFmpeg or Boost)
+#        host/build.sh asan       (build/host-asan: nogl with AddressSanitizer and UBSan; run with ASAN_OPTIONS=detect_leaks=0)
+#        host/build.sh tsan       (build/host-tsan: nogl with ThreadSanitizer)
 set -eu
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
 DEPS="$ROOT/build/host-deps"
@@ -25,13 +27,21 @@ fi
 
 B="$ROOT/build/host"
 EXTRA=""
-if [ "${1:-}" = nogl ]; then
-    B="$ROOT/build/host-nogl"
+FLAGS=""
+case "${1:-}" in
+nogl|asan|tsan)
+    B="$ROOT/build/host-$1"
     EXTRA="-DRW_NO_GL=ON -DRW_SOFT_AUDIO=ON -DRW_NO_BOOST=ON"
-fi
+    ;;
+esac
+case "${1:-}" in
+asan) FLAGS="-fsanitize=address,undefined -fno-sanitize=vptr,alignment -fno-omit-frame-pointer -g1" ;;
+tsan) FLAGS="-fsanitize=thread -fno-omit-frame-pointer -g1" ;;
+esac
 # Configure every time, so a new option in EXTRA reaches an old build folder.
 if true; then
     cmake -S "$ROOT/engine/openrw" -B "$B" -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-        -DCMAKE_PREFIX_PATH="$DEPS" -DBULLET_ROOT="$DEPS" -DBUILD_VIEWER=OFF -DBUILD_TESTS=OFF $EXTRA >/dev/null
+        -DCMAKE_PREFIX_PATH="$DEPS" -DBULLET_ROOT="$DEPS" -DBUILD_VIEWER=OFF -DBUILD_TESTS=OFF $EXTRA \
+        -DCMAKE_C_FLAGS="$FLAGS" -DCMAKE_CXX_FLAGS="$FLAGS" -DCMAKE_EXE_LINKER_FLAGS="$FLAGS" >/dev/null
 fi
 ninja -C "$B"

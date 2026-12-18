@@ -1,0 +1,50 @@
+From 0b4150b1e34db154f821cfec7fa68fc5f8a0b5ec Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Fri, 18 Dec 2026 08:47:32 +0100
+Subject: [PATCH] Soft rasteriser: blockAt without a signed division,
+ integerPlanes without an initializer list
+
+blockAt() clamps to the screen with fmin/fmax and shifts: about 15 to 5
+instructions, two calls for each triangle in a band. The largest of four
+light steps is taken with std::max of two, not through a list in memory.
+The same pictures in the RISC-V simulator, 1.6 to 1.9% fewer instructions
+in the pixel stage on five captured frames.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/render/SoftRasterizer.cpp | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 8f406804..510a2462 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -297,8 +297,11 @@ void Rasterizer::drawBands() {
+     pixelsDrawn += drawn;
+ }
+ 
+-int Rasterizer::blockAt(float x) const {
+-    return x <= 0.f ? 0 : std::min(blocksPerBand - 1, int(std::min(x, float(w))) / kBlock);
++RW_ALWAYS_INLINE inline int Rasterizer::blockAt(float x) const {
++    // Between 0 and the last pixel: no sign to divide, no test for the last
++    // block. Gives what x <= 0 ? 0 : min(blocks - 1, int(min(x, w)) / kBlock)
++    // gives.
++    return int(unsigned(int(most(least(x, float(w - 1)), 0.f))) / unsigned(kBlock));
+ }
+ 
+ // The farthest depth in a block, or a value at or below `enough` as soon as
+@@ -720,8 +723,9 @@ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
+     t.i0[6] = int32_t(255.f * (1.f - fogMost) * kOne);
+     // Light and fog stand still for a run of pixels, as long as that makes a
+     // step of less than half a level of RGB565's 32.
+-    const int32_t steepest = std::max(
+-        {std::abs(t.didx[3]), std::abs(t.didx[4]), std::abs(t.didx[5]), std::abs(t.didx[7])});
++    const int32_t steepest =
++        std::max(std::max(std::abs(t.didx[3]), std::abs(t.didx[4])),
++                 std::max(std::abs(t.didx[5]), std::abs(t.didx[7])));
+     constexpr int32_t kStep = (1 << 20) / 64;
+     t.lightRun = steepest * 16 <= kStep ? 16 : steepest * 8 <= kStep ? 8 : 4;
+ 
+-- 
+2.56.1
+

@@ -12,6 +12,8 @@
 #include <cstring>
 #include <string>
 
+#include <sys/stat.h>
+
 #include "bsp/device.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
@@ -24,6 +26,7 @@
 #include "tpk_profiler.h"
 #include "tpk_sdlog.h"
 
+#include "engine/SaveGame.hpp"
 #include "render/SoftCrew.hpp"
 #include "rw_perf.h"
 
@@ -168,15 +171,26 @@ void game_task(void*) {
         }
         std::fclose(f);
         setenv("RW_AUTOPLAY", "1", 0);
+        // Never over the player's own saves.
+        setenv("RW_SAVEDIR", "/sd/openrw/robot", 0);
         ESP_LOGI(TAG, "autoplay");
     }
+    setenv("RW_SAVEDIR", "/sd/openrw/saves", 0);
+    mkdir("/sd/openrw", 0777);
+    mkdir(std::getenv("RW_SAVEDIR"), 0777);
     start_profile();
+
+    // With a save on the card the game opens with its menu, else with the
+    // intro. The robot starts a new game unless RW_MENU is set.
+    const bool hasMenu = std::getenv("RW_AUTOPLAY")
+                             ? std::getenv("RW_MENU") != nullptr
+                             : !SaveGame::getAllSaveGameInfo().empty();
 
     const char* argv[] = {
         "rwgame", "--noconfig", "--gamedata", gGameDir.c_str(),
         "-w", "800", "-h", "480", "-n",
     };
-    const int argc = sizeof(argv) / sizeof(argv[0]);
+    const int argc = int(sizeof(argv) / sizeof(argv[0])) - (hasMenu ? 1 : 0);
     ESP_LOGI(TAG, "rwgame_main: game data in %s", gGameDir.c_str());
     tpk_sdlog_flush();
     int rc = rwgame_main(argc, argv);

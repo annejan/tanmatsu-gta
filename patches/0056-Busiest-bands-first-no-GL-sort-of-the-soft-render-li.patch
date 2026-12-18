@@ -1,0 +1,168 @@
+From 84db17583784e82fab9dd3a3efd122390e28d3a6 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Fri, 18 Dec 2026 09:17:44 +0100
+Subject: [PATCH] Busiest bands first, no GL sort of the soft render list,
+ Bullet's kinematic loop over moving bodies only
+
+The pixel stage hands out its bands in the order of their number of
+triangles, most first, so the core that takes the last band waits less
+for the other (insertion sort: std::stable_sort would allocate). The
+software path sorts the render list by small records already; the GL
+sort of whole instructions before it is skipped. Bullet's
+saveKinematicState() visited all of the 390 to 446 collision objects in
+each step and, in OpenRW, never found a kinematic rigid body (counted over
+2,400 steps): it now visits the 9 to 44 that are not static.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/engine/GameWorld.cpp      | 23 ++++++++++++++++++++++-
+ rwengine/src/render/GameRenderer.cpp   |  7 +++++--
+ rwengine/src/render/GameRenderer.hpp   |  4 +++-
+ rwengine/src/render/SoftRasterizer.cpp | 22 +++++++++++++++++++---
+ rwengine/src/render/SoftRasterizer.hpp |  2 ++
+ 5 files changed, 51 insertions(+), 7 deletions(-)
+
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index ac4235bd..9fb7df04 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -102,6 +102,27 @@ private:
+     }
+ };
+ 
++/// Bullet's saveKinematicState() visits every collision object in each step,
++/// the static map pieces too, to find the kinematic rigid bodies. OpenRW makes
++/// only ghost objects kinematic (characters, pickups, projectiles), and those
++/// are no rigid bodies, so it finds none. Only the rigid bodies that are not
++/// static are looked at here: those that Bullet's loop could still find, as
++/// long as no body that went into the world static is made kinematic later.
++class WorldDynamics : public btDiscreteDynamicsWorld {
++public:
++    using btDiscreteDynamicsWorld::btDiscreteDynamicsWorld;
++
++protected:
++    void saveKinematicState(btScalar timeStep) override {
++        for (int i = 0; i < m_nonStaticRigidBodies.size(); i++) {
++            btRigidBody* body = m_nonStaticRigidBodies[i];
++            if (body->getActivationState() != ISLAND_SLEEPING && body->isKinematicObject()) {
++                body->saveKinematicState(timeStep);
++            }
++        }
++    }
++};
++
+ GameWorld::GameWorld(Logger* log, GameData* dat)
+     : logger(log), data(dat), sound(this) {
+     data->engine = this;
+@@ -118,7 +139,7 @@ GameWorld::GameWorld(Logger* log, GameData* dat)
+         std::make_unique<WorldCollisionDispatcher>(collisionConfig.get());
+     broadphase = std::make_unique<btDbvtBroadphase>();
+     solver = std::make_unique<btSequentialImpulseConstraintSolver>();
+-    dynamicsWorld = std::make_unique<btDiscreteDynamicsWorld>(
++    dynamicsWorld = std::make_unique<WorldDynamics>(
+         collisionDispatcher.get(), broadphase.get(), solver.get(),
+         collisionConfig.get());
+ 
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index d9f21263..69d60642 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -268,7 +268,7 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
+ 
+     if (softRenderer) {
+         const auto t0 = std::chrono::steady_clock::now();
+-        RenderList unsorted = createObjectRenderList(world);
++        RenderList unsorted = createObjectRenderList(world, false);
+         // GL draws opaque far to near. Near to far lets the depth test
+         // reject hidden pixels before their texel is read. Things with holes
+         // come after the solid ones, so where both lie in one plane (a fence
+@@ -435,7 +435,7 @@ void GameRenderer::renderObjects(const GameWorld *world) {
+     profObjects = renderer->popDebugGroup();
+ }
+ 
+-RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
++RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sorted) {
+     RW_PROFILE_SCOPE(__func__);
+     // This is sequential at the moment, it should be easy to make it
+     // run in parallel with a good threading system.
+@@ -500,6 +500,9 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
+         objectRenderer.renderClump(arrowModel.get(), model, nullptr, renderList);
+     }
+     culled += objectRenderer.culled;
++    if (!sorted) {
++        return renderList;
++    }
+ 
+     RW_PROFILE_SCOPE("sortRenderList");
+     // Also parallelizable
+diff --git a/rwengine/src/render/GameRenderer.hpp b/rwengine/src/render/GameRenderer.hpp
+index b7934d48..68b44e84 100644
+--- a/rwengine/src/render/GameRenderer.hpp
++++ b/rwengine/src/render/GameRenderer.hpp
+@@ -183,7 +183,9 @@ private:
+ 
+     void renderObjects(const GameWorld *world);
+ 
+-    RenderList createObjectRenderList(const GameWorld *world);
++    /// Sorted for GL (opaque first, far to near), unless `sorted` is false:
++    /// the software renderer sorts it in its own way.
++    RenderList createObjectRenderList(const GameWorld *world, bool sorted = true);
+ };
+ 
+ #endif
+diff --git a/rwengine/src/render/SoftRasterizer.cpp b/rwengine/src/render/SoftRasterizer.cpp
+index 510a2462..af021218 100644
+--- a/rwengine/src/render/SoftRasterizer.cpp
++++ b/rwengine/src/render/SoftRasterizer.cpp
+@@ -264,6 +264,22 @@ void Rasterizer::draw(Batch* const* batches, std::size_t n) {
+         return;
+     }
+     const auto start = std::chrono::steady_clock::now();
++    // The bands with the most triangles first: the core that takes the
++    // last one then waits less for the other.
++    const int bands = (h + kBandRows - 1) / kBandRows;
++    bandOrder.resize(size_t(bands));
++    bandWork.resize(size_t(bands));
++    for (int band = 0; band < bands; ++band) {
++        uint32_t work = 0;
++        for (const Batch* batch : drawing) work += uint32_t(batch->bins[size_t(band)].size());
++        bandWork[size_t(band)] = work;
++        // Insertion, stable: std::stable_sort would allocate.
++        int at = band;
++        for (; at > 0 && bandWork[bandOrder[size_t(at - 1)]] < work; --at) {
++            bandOrder[size_t(at)] = bandOrder[size_t(at - 1)];
++        }
++        bandOrder[size_t(at)] = uint8_t(band);
++    }
+     nextBand = 0;
+     pixelsDrawn = 0;
+     auto job = [](void* self) { static_cast<Rasterizer*>(self)->drawBands(); };
+@@ -290,9 +306,9 @@ void Rasterizer::drawBands() {
+     own.clear();  // a palette may have changed since the last picture
+     uint32_t drawn = 0;
+     for (;;) {
+-        const int band = nextBand.fetch_add(1);
+-        if (band * kBandRows >= h) break;
+-        drawn += uint32_t(drawBand(band, own));
++        const int next = nextBand.fetch_add(1);
++        if (next >= int(bandOrder.size())) break;
++        drawn += uint32_t(drawBand(bandOrder[size_t(next)], own));
+     }
+     pixelsDrawn += drawn;
+ }
+diff --git a/rwengine/src/render/SoftRasterizer.hpp b/rwengine/src/render/SoftRasterizer.hpp
+index 6c6e4145..988ea4b3 100644
+--- a/rwengine/src/render/SoftRasterizer.hpp
++++ b/rwengine/src/render/SoftRasterizer.hpp
+@@ -315,6 +315,8 @@ private:
+     float farthestOf(int block, int band, float enough) const;
+     int blocksPerBand;
+     mutable std::vector<Block> blocks;
++    std::vector<uint8_t> bandOrder;  ///< the order in which the bands are drawn
++    std::vector<uint32_t> bandWork;  ///< triangles in each band
+     Batch own;
+     std::vector<Batch*> drawing;         ///< what drawBands() draws
+     std::vector<uint16_t> clearColours;  ///< per row
+-- 
+2.56.1
+

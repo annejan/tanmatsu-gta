@@ -17,7 +17,8 @@ SECTIONS
     .rw_psram rw_psram_area :
     {
         _rw_psram_start = ABSOLUTE(.);
-        *libopenrw.a:*(.text .text.* .rodata .rodata.* .srodata .srodata.*)
+        /* Saving and the menus stay in flash: they run once in a while. */
+        *libopenrw.a:*(EXCLUDE_FILE(*libopenrw.a:SaveGame.cpp.obj *libopenrw.a:SaveState.cpp.obj *libopenrw.a:SaveMenuState.cpp.obj *libopenrw.a:MenuState.cpp.obj) .text EXCLUDE_FILE(*libopenrw.a:SaveGame.cpp.obj *libopenrw.a:SaveState.cpp.obj *libopenrw.a:SaveMenuState.cpp.obj *libopenrw.a:MenuState.cpp.obj) .text.* EXCLUDE_FILE(*libopenrw.a:SaveGame.cpp.obj *libopenrw.a:SaveState.cpp.obj *libopenrw.a:SaveMenuState.cpp.obj *libopenrw.a:MenuState.cpp.obj) .rodata EXCLUDE_FILE(*libopenrw.a:SaveGame.cpp.obj *libopenrw.a:SaveState.cpp.obj *libopenrw.a:SaveMenuState.cpp.obj *libopenrw.a:MenuState.cpp.obj) .rodata.* EXCLUDE_FILE(*libopenrw.a:SaveGame.cpp.obj *libopenrw.a:SaveState.cpp.obj *libopenrw.a:SaveMenuState.cpp.obj *libopenrw.a:MenuState.cpp.obj) .srodata EXCLUDE_FILE(*libopenrw.a:SaveGame.cpp.obj *libopenrw.a:SaveState.cpp.obj *libopenrw.a:SaveMenuState.cpp.obj *libopenrw.a:MenuState.cpp.obj) .srodata.*)
         *libbullet.a:*(.text .text.* .rodata .rodata.* .srodata .srodata.*)
         *libc.a:libm_*(.text .text.* .rodata .rodata.* .srodata .srodata.*)
         . = ALIGN(128);

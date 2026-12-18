@@ -1,0 +1,1721 @@
+From c29d2f9806521e4f945bf13a72b5fa2a9d5e6472 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Fri, 18 Dec 2026 18:37:36 +0100
+Subject: [PATCH] Saving and loading: at the hideout, in eight slots, with a
+ format of our own
+
+OpenRW had no saving: the script's command for it did nothing. The file holds
+the script with its variables and threads, and what it has made of the world
+under the handles that it keeps: garages, pickups, objects, blips, zones,
+roads. The menu to choose a slot opens when the script asks for it, and after
+loading the script goes on from there.
+
+Also: new script threads start with all fields set, and loading from a running
+game no longer frees the script machine twice. The robot can save
+(RW_AUTOPLAY=3) and go on from a save.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/CMakeLists.txt                       |   2 +
+ rwengine/src/engine/GameState.hpp             |   3 +
+ rwengine/src/engine/GameWorld.cpp             |  14 +-
+ rwengine/src/engine/GameWorld.hpp             |  16 +-
+ rwengine/src/engine/Garage.hpp                |   2 +
+ rwengine/src/engine/Payphone.cpp              |   2 +-
+ rwengine/src/engine/Payphone.hpp              |   3 +
+ rwengine/src/engine/SaveGame.cpp              | 142 ++++-
+ rwengine/src/engine/SaveGame.hpp              |  26 +-
+ rwengine/src/engine/SaveState.cpp             | 577 ++++++++++++++++++
+ rwengine/src/engine/SaveState.hpp             |  47 ++
+ rwengine/src/objects/CharacterObject.cpp      |   2 +
+ rwengine/src/objects/CharacterObject.hpp      |   6 +
+ rwengine/src/objects/PickupObject.hpp         |   6 +
+ rwengine/src/script/ScriptMachine.cpp         |   5 +-
+ .../src/script/modules/GTA3ModuleImpl.inl     |  16 +-
+ rwgame/AutoPlay.cpp                           |  62 +-
+ rwgame/AutoPlay.hpp                           |  15 +
+ rwgame/CMakeLists.txt                         |   2 +
+ rwgame/RWGame.cpp                             |  63 +-
+ rwgame/RWGame.hpp                             |   6 +-
+ rwgame/states/MenuState.cpp                   |  39 +-
+ rwgame/states/SaveMenuState.cpp               |  63 ++
+ rwgame/states/SaveMenuState.hpp               |  36 ++
+ 24 files changed, 1084 insertions(+), 71 deletions(-)
+ create mode 100644 rwengine/src/engine/SaveState.cpp
+ create mode 100644 rwengine/src/engine/SaveState.hpp
+ create mode 100644 rwgame/states/SaveMenuState.cpp
+ create mode 100644 rwgame/states/SaveMenuState.hpp
+
+diff --git a/rwengine/CMakeLists.txt b/rwengine/CMakeLists.txt
+index 2983c86a..2c6f98b6 100644
+--- a/rwengine/CMakeLists.txt
++++ b/rwengine/CMakeLists.txt
+@@ -71,6 +71,8 @@ set(RWENGINE_SOURCES
+     src/engine/Payphone.hpp
+     src/engine/SaveGame.cpp
+     src/engine/SaveGame.hpp
++    src/engine/SaveState.cpp
++    src/engine/SaveState.hpp
+     src/engine/ScreenText.cpp
+     src/engine/ScreenText.hpp
+ 
+diff --git a/rwengine/src/engine/GameState.hpp b/rwengine/src/engine/GameState.hpp
+index 99013b32..85848fbe 100644
+--- a/rwengine/src/engine/GameState.hpp
++++ b/rwengine/src/engine/GameState.hpp
+@@ -329,6 +329,9 @@ public:
+ 
+     std::string lastMissionName;
+ 
++    /// The script waits at a save point until the player has saved or not.
++    bool isSaveRequested = false;
++
+     /// Stores the "special" character and cutscene model indices.
+     std::map<unsigned short, std::string> specialCharacters;
+     std::map<unsigned short, std::string> specialModels;
+diff --git a/rwengine/src/engine/GameWorld.cpp b/rwengine/src/engine/GameWorld.cpp
+index 9fb7df04..9f00773d 100644
+--- a/rwengine/src/engine/GameWorld.cpp
++++ b/rwengine/src/engine/GameWorld.cpp
+@@ -192,7 +192,7 @@ bool GameWorld::placeItems(const std::string& name) {
+ InstanceObject* GameWorld::createInstance(const uint16_t id,
+                                           const glm::vec3& pos,
+                                           const glm::quat& rot,
+-                                          bool streamed) {
++                                          bool streamed, GameObjectID gid) {
+     auto oi = data->findModelInfo<SimpleModelInfo>(id);
+     if (oi) {
+         streamed = streamed && streamer;
+@@ -220,6 +220,7 @@ InstanceObject* GameWorld::createInstance(const uint16_t id,
+             std::make_unique<InstanceObject>(this, pos, rot, glm::vec3(1.f), oi, dydata, streamed);
+ 
+         auto ptr = instance.get();
++        instance->setGameObjectID(gid);
+ 
+         instancePool.insert(std::move(instance));
+         addObject(ptr);
+@@ -440,7 +441,15 @@ CharacterObject* GameWorld::createPlayer(const glm::vec3& pos,
+     return ptr;
+ }
+ 
+-PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type) {
++void GameWorld::changeInstanceModel(InstanceObject* instance,
++                                    SimpleModelInfo* model) {
++    if (!streamer || !streamer->changeModel(instance, model)) {
++        instance->changeModel(model);
++    }
++}
++
++PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type,
++                                      GameObjectID gid) {
+     auto modelInfo = data->modelinfo[id].get();
+ 
+     RW_CHECK(modelInfo != nullptr, "Pickup Object Data is not found");
+@@ -486,6 +495,7 @@ PickupObject* GameWorld::createPickup(const glm::vec3& pos, int id, int type) {
+     }
+ 
+     auto ptr = pickup.get();
++    pickup->setGameObjectID(gid);
+ 
+     pickupPool.insert(std::move(pickup));
+     addObject(ptr);
+diff --git a/rwengine/src/engine/GameWorld.hpp b/rwengine/src/engine/GameWorld.hpp
+index c050f0e1..1e4901b9 100644
+--- a/rwengine/src/engine/GameWorld.hpp
++++ b/rwengine/src/engine/GameWorld.hpp
+@@ -116,7 +116,13 @@ public:
+     InstanceObject* createInstance(const uint16_t id, const glm::vec3& pos,
+                                    const glm::quat& rot = glm::quat{
+                                        1.0f, 0.0f, 0.0f, 0.0f},
+-                                   bool streamed = false);
++                                   bool streamed = false,
++                                   GameObjectID gid = 0);
++
++    /**
++     * Gives an instance another model, also when it is streamed out
++     */
++    void changeInstanceModel(InstanceObject* instance, SimpleModelInfo* model);
+ 
+     /**
+      * @brief Creates an InstanceObject for use in the current Cutscene.
+@@ -153,7 +159,8 @@ public:
+     /**
+      * Creates a pickup
+      */
+-    PickupObject* createPickup(const glm::vec3& pos, int id, int type);
++    PickupObject* createPickup(const glm::vec3& pos, int id, int type,
++                               GameObjectID gid = 0);
+ 
+     /**
+      * Creates a garage
+@@ -306,6 +313,11 @@ public:
+ 
+     ObjectPool pedestrianPool;
+     ObjectPool instancePool;
++    /// The last instance that came with the map; the script made those after
++    /// it. A saved game needs to know.
++    GameObjectID lastMapInstance = 0;
++    /// Instances of the map that the script gave another model or has hidden.
++    std::set<GameObjectID> changedInstances;
+     ObjectPool vehiclePool;
+     ObjectPool pickupPool;
+     ObjectPool cutscenePool;
+diff --git a/rwengine/src/engine/Garage.hpp b/rwengine/src/engine/Garage.hpp
+index 69a5c2f0..19060c16 100644
+--- a/rwengine/src/engine/Garage.hpp
++++ b/rwengine/src/engine/Garage.hpp
+@@ -38,6 +38,8 @@ enum class GarageState { Closed, Closing, Opening, Opened };
+ 
+ class Garage {
+ private:
++    friend class SaveState;
++
+     InstanceObject* doorObject = nullptr;
+     InstanceObject* secondDoorObject = nullptr;
+ 
+diff --git a/rwengine/src/engine/Payphone.cpp b/rwengine/src/engine/Payphone.cpp
+index d0308d61..9560713d 100644
+--- a/rwengine/src/engine/Payphone.cpp
++++ b/rwengine/src/engine/Payphone.cpp
+@@ -12,7 +12,7 @@
+ #include "objects/InstanceObject.hpp"
+ 
+ Payphone::Payphone(GameWorld* engine_, size_t id_, const glm::vec2& coord)
+-    : engine(engine_), id(id_) {
++    : coord(coord), engine(engine_), id(id_) {
+     // Find payphone object, original game does this differently
+     for (const auto& p : engine->instancePool.objects) {
+         auto o = p.second.get();
+diff --git a/rwengine/src/engine/Payphone.hpp b/rwengine/src/engine/Payphone.hpp
+index d334e0ff..2b3cf00e 100644
+--- a/rwengine/src/engine/Payphone.hpp
++++ b/rwengine/src/engine/Payphone.hpp
+@@ -19,6 +19,9 @@ class CharacterObject;
+ 
+ class Payphone {
+ private:
++    friend class SaveState;
++
++    glm::vec2 coord;  ///< where the script put it
+     InstanceObject* object = nullptr;
+     glm::vec3 position;
+     GameWorld* engine;
+diff --git a/rwengine/src/engine/SaveGame.cpp b/rwengine/src/engine/SaveGame.cpp
+index f5dae2a7..81911df5 100644
+--- a/rwengine/src/engine/SaveGame.cpp
++++ b/rwengine/src/engine/SaveGame.cpp
+@@ -4,6 +4,8 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <cstdio>
++#include <algorithm>
++#include <ctime>
+ #include <filesystem>
+ #include <iostream>
+ 
+@@ -17,6 +19,7 @@
+ #include "engine/GameData.hpp"
+ #include "engine/GameState.hpp"
+ #include "engine/GameWorld.hpp"
++#include "engine/SaveState.hpp"
+ #include "objects/CharacterObject.hpp"
+ #include "objects/GameObject.hpp"
+ #include "objects/InstanceObject.hpp"
+@@ -496,10 +499,74 @@ struct Block19Data {
+     std::array<Block19PedType, kNrOfPedTypes> types;
+ };
+ 
+-void SaveGame::writeGame(GameState& state, const std::string& file) {
+-    RW_UNUSED(state);
+-    RW_UNUSED(file);
+-    RW_UNIMPLEMENTED("Saving the game is not implemented yet.");
++namespace {
++/// Empty if the file cannot be read.
++std::vector<std::uint8_t> readAll(const std::string& path) {
++    std::vector<std::uint8_t> bytes;
++    std::FILE* f = std::fopen(path.c_str(), "rb");
++    if (!f) return bytes;
++    std::fseek(f, 0, SEEK_END);
++    const long size = std::ftell(f);
++    std::fseek(f, 0, SEEK_SET);
++    // A save is about 100 KB; one of GTA III about 200.
++    if (size > 0 && size < 4 * 1024 * 1024) {
++        bytes.resize(std::size_t(size));
++        if (std::fread(bytes.data(), 1, bytes.size(), f) != bytes.size()) {
++            bytes.clear();
++        }
++    }
++    std::fclose(f);
++    return bytes;
++}
++
++/// A save of GTA III has the size of the next block and "SCR" after the
++/// BasicState. The badge has no room for the code that reads those.
++bool isOriginalSave(const std::vector<std::uint8_t>& bytes) {
++#ifdef RW_TANMATSU
++    return false;
++#endif
++    constexpr std::size_t at = 4 + sizeof(BasicState) + 4;
++    return bytes.size() > at + 4 &&
++           std::memcmp(bytes.data() + at, "SCR", 4) == 0;
++}
++}  // namespace
++
++bool SaveGame::writeGame(GameState& state, const std::string& file) {
++    auto& basic = state.basic;
++    const auto& texts = state.world->data->texts;
++    auto name = texts.text(state.lastMissionName.empty() ? "CITYZON"
++                                                         : state.lastMissionName);
++    const std::size_t length = std::size(basic.saveName) - 1;
++    std::fill(std::begin(basic.saveName), std::end(basic.saveName), 0);
++    std::copy_n(name.begin(), std::min(name.size(), length), basic.saveName);
++
++    const auto now = std::time(nullptr);
++    if (const auto t = std::localtime(&now)) {
++        basic.saveTime = {uint16_t(t->tm_year + 1900), uint16_t(t->tm_mon + 1),
++                          uint16_t(t->tm_wday), uint16_t(t->tm_mday),
++                          uint16_t(t->tm_hour), uint16_t(t->tm_min),
++                          uint16_t(t->tm_sec), 0};
++    }
++
++    const auto bytes = SaveState::write(state);
++    if (bytes.empty()) return false;
++
++    // Under another name first: a full card or an empty battery must not take
++    // the older save along.
++    const std::string part = file + ".new";
++    std::error_code error;
++    std::filesystem::create_directories(
++        std::filesystem::path(file).parent_path(), error);
++    std::FILE* f = std::fopen(part.c_str(), "wb");
++    if (!f) return false;
++    bool isWritten = std::fwrite(bytes.data(), 1, bytes.size(), f) == bytes.size();
++    isWritten = std::fclose(f) == 0 && isWritten;
++    if (!isWritten || readAll(part) != bytes) {
++        std::remove(part.c_str());
++        return false;
++    }
++    std::remove(file.c_str());  // FAT does not rename over a file
++    return std::rename(part.c_str(), file.c_str()) == 0;
+ }
+ 
+ template <class T>
+@@ -535,6 +602,12 @@ bool readBlock(std::FILE* str, T& out) {
+     nextBlock += sizeof(sizevar) + sizevar;
+ 
+ bool SaveGame::loadGame(GameState& state, const std::string& file) {
++    {
++        const auto bytes = readAll(file);
++        if (!isOriginalSave(bytes)) return SaveState::read(state, bytes);
++    }
++
++#ifndef RW_TANMATSU
+     std::FILE* loadFile = std::fopen(file.c_str(), "rb");
+     if (loadFile == nullptr) {
+         RW_ERROR("Failed to open save file");
+@@ -1297,29 +1370,15 @@ bool SaveGame::loadGame(GameState& state, const std::string& file) {
+     state.importExportUnused = garageData.bfImportExportUnused;
+ 
+     std::fclose(loadFile);
++#endif
+ 
+     return true;
+ }
+ 
+ bool SaveGame::getSaveInfo(const std::string& file, BasicState* basicState) {
+-    std::FILE* loadFile = std::fopen(file.c_str(), "rb");
+-
+-    SaveGameInfo info;
+-    info.savePath = file;
+-
+-    // BLOCK 0
+-    BlockDword blockSize;
+-    if (fread(&blockSize, sizeof(BlockDword), 1, loadFile) == 0) {
+-        return false;
+-    }
+-
+-    // Read block 0 into state
+-    if (fread(basicState, sizeof(BasicState), 1, loadFile) == 0) {
+-        return false;
+-    }
+-
+-    std::fclose(loadFile);
+-
++    const auto bytes = readAll(file);
++    if (!isOriginalSave(bytes) && !SaveState::isValid(bytes)) return false;
++    std::memcpy(basicState, bytes.data() + 4, sizeof(BasicState));
+     return true;
+ }
+ 
+@@ -1346,7 +1405,8 @@ char* readUserPath() {
+ }
+ #endif
+ 
+-std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
++std::string SaveGame::getSaveDirectory() {
++    if (const char* folder = std::getenv("RW_SAVEDIR")) return folder;
+ #ifdef RW_WINDOWS
+     auto homedir = readUserPath(); // already includes MyDocuments/Documents
+ #else
+@@ -1356,15 +1416,38 @@ std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
+         std::cerr << "Unable to determine home directory" << '\n';
+         return {};
+     }
+-    const char gameDir[] = "GTA3 User Files";
++    return (std::filesystem::path(homedir) / "GTA3 User Files").string();
++}
+ 
+-    std::filesystem::path gamePath(homedir);
+-    gamePath /= gameDir;
++std::string SaveGame::getSlotPath(int slot) {
++    return (std::filesystem::path(getSaveDirectory()) /
++            ("GTA3sf" + std::to_string(slot) + ".b"))
++        .string();
++}
+ 
+-    if (!std::filesystem::exists(gamePath) || !std::filesystem::is_directory(gamePath)) return {};
++GameString SaveGame::getSlotName(int slot, const GameTexts& texts) {
++    const auto path = getSlotPath(slot);
++    std::error_code error;
++    if (!std::filesystem::exists(path, error)) {
++        return texts.text("FEM_SL" + std::to_string(slot));
++    }
++    BasicState basic;
++    auto name = GameStringUtil::fromString(std::to_string(slot) + "  ",
++                                           FONT_PRICEDOWN);
++    if (!getSaveInfo(path, &basic)) return name + texts.text("FEC_SLC");
++    basic.saveName[std::size(basic.saveName) - 1] = 0;
++    return name + basic.saveName;
++}
++
++std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
++    const std::filesystem::path folder = getSaveDirectory();
++    std::error_code error;
++    if (folder.empty() || !std::filesystem::is_directory(folder, error)) {
++        return {};
++    }
+ 
+     std::vector<SaveGameInfo> infos;
+-    for (const std::filesystem::path& save_path : listFiles(gamePath, false)) {
++    for (const std::filesystem::path& save_path : listFiles(folder, false)) {
+         if (save_path.extension() == ".b") {
+             infos.emplace_back(
+                 SaveGameInfo{save_path.string(), false, BasicState()});
+@@ -1372,6 +1455,9 @@ std::vector<SaveGameInfo> SaveGame::getAllSaveGameInfo() {
+                 getSaveInfo(infos.back().savePath, &infos.back().basicState);
+         }
+     }
++    std::sort(infos.begin(), infos.end(), [](const auto& a, const auto& b) {
++        return a.savePath < b.savePath;
++    });
+ 
+     return infos;
+ }
+diff --git a/rwengine/src/engine/SaveGame.hpp b/rwengine/src/engine/SaveGame.hpp
+index 14aef5fc..37c5c14c 100644
+--- a/rwengine/src/engine/SaveGame.hpp
++++ b/rwengine/src/engine/SaveGame.hpp
+@@ -17,15 +17,18 @@ struct SaveGameInfo {
+  */
+ class SaveGame {
+ public:
++    static constexpr int kSlots = 8;
++
+     /**
+-     * Writes the entire game state to a file format that closely approximates
+-     * the format used in GTA III
++     * Writes the game state (see SaveState), under the name of the last
++     * mission and the time of now.
++     * @return false if it was not written; an older file is still there then.
+      */
+-    static void writeGame(GameState& state, const std::string& file);
++    static bool writeGame(GameState& state, const std::string& file);
+ 
+     /**
+-     * Loads an entire Game State from a file, using a format similar to the
+-     * format used by GTA III.
++     * Loads an entire Game State from a file that writeGame() made, or from
++     * one of GTA III. From the latter not all is restored yet.
+      *
+      * It assumes that the state already has a world and script that have been
+      * initalized to the same state as the game being loaded.
+@@ -33,6 +36,19 @@ public:
+      */
+     static bool loadGame(GameState& state, const std::string& file);
+ 
++    /**
++     * The folder of the saves: RW_SAVEDIR, or that of GTA III in the home
++     * folder. Empty if there is none.
++     */
++    static std::string getSaveDirectory();
++
++    static std::string getSlotPath(int slot);
++
++    /**
++     * What a menu shows for a slot: the name of the save or that it is free
++     */
++    static GameString getSlotName(int slot, const GameTexts& texts);
++
+     static bool getSaveInfo(const std::string& file, BasicState* outState);
+ 
+     /**
+diff --git a/rwengine/src/engine/SaveState.cpp b/rwengine/src/engine/SaveState.cpp
+new file mode 100644
+index 00000000..2b983cee
+--- /dev/null
++++ b/rwengine/src/engine/SaveState.cpp
+@@ -0,0 +1,577 @@
++#include "engine/SaveState.hpp"
++
++#include <algorithm>
++#include <cstring>
++#include <type_traits>
++
++#include "ai/AIGraphNode.hpp"
++#include "ai/PlayerController.hpp"
++#include "core/Logger.hpp"
++#include "data/ModelData.hpp"
++#include "data/ZoneData.hpp"
++#include "engine/Garage.hpp"
++#include "engine/GameData.hpp"
++#include "engine/GameState.hpp"
++#include "engine/GameWorld.hpp"
++#include "engine/Payphone.hpp"
++#include "engine/Streamer.hpp"
++#include "objects/CharacterObject.hpp"
++#include "objects/InstanceObject.hpp"
++#include "objects/PickupObject.hpp"
++#include "objects/VehicleObject.hpp"
++#include "script/SCMFile.hpp"
++#include "script/ScriptMachine.hpp"
++
++namespace {
++constexpr std::uint32_t kMagic = 0x5357524f;  // "ORWS"
++/// Raise it when the contents change: an older file is then refused.
++constexpr std::uint32_t kVersion = 1;
++constexpr std::size_t kHeader = 4 + sizeof(BasicState) + 4 + 4;
++static_assert(sizeof(BasicState) == 0xBC, "BasicState is not the right size");
++
++std::uint32_t crc32(const std::uint8_t* data, std::size_t size) {
++    std::uint32_t crc = ~0u;
++    for (std::size_t i = 0; i < size; ++i) {
++        crc ^= data[i];
++        for (int bit = 0; bit < 8; ++bit) {
++            crc = (crc >> 1) ^ (0xedb88320u & (0u - (crc & 1u)));
++        }
++    }
++    return ~crc;
++}
++
++/// No script has a handle to a car that the player left in a hideout, but it
++/// is still there after a save.
++bool isInHideout(const GameWorld& world, GameObject* vehicle) {
++    return std::any_of(
++        world.garages.begin(), world.garages.end(), [&](const auto& garage) {
++            return (garage->type == GarageType::Hideout1 ||
++                    garage->type == GarageType::Hideout2 ||
++                    garage->type == GarageType::Hideout3) &&
++                   garage->isObjectInsideGarage(vehicle);
++        });
++}
++}  // namespace
++
++/// Reads or writes, in the byte order of the PC and the badge. Sizes are the
++/// same on both: no size_t, long or pointer goes in here.
++class SaveState::Archive {
++public:
++    /// Writes to the end of the file.
++    explicit Archive(std::vector<std::uint8_t>& file)
++        : isWriting(true), out(&file) {
++    }
++    /// Reads from begin to end.
++    Archive(const std::uint8_t* begin, const std::uint8_t* end)
++        : isWriting(false), in(begin), end(end) {
++    }
++
++    const bool isWriting;
++
++    bool isGood() const {
++        return good;
++    }
++    void fail() {
++        good = false;
++    }
++    bool isAtEnd() const {
++        return in == end;
++    }
++
++    void bytes(void* data, std::size_t size) {
++        if (isWriting) {
++            const auto from = static_cast<const std::uint8_t*>(data);
++            out->insert(out->end(), from, from + size);
++        } else if (good && size <= std::size_t(end - in)) {
++            std::memcpy(data, in, size);
++            in += size;
++        } else {
++            good = false;
++            std::memset(data, 0, size);
++        }
++    }
++
++    template <class T>
++    void operator()(T& value) {
++        static_assert(std::is_trivially_copyable_v<T> &&
++                          !std::is_pointer_v<T> &&
++                          (sizeof(std::size_t) == 4 ||
++                           !std::is_same_v<T, std::size_t>),
++                      "give it a type that is as large on the PC as on the badge");
++        bytes(&value, sizeof(T));
++    }
++    void operator()(std::string& text) {
++        text.resize(count(text.size()));
++        bytes(text.data(), text.size());
++    }
++    template <class A, class B, class... More>
++    void operator()(A& a, B& b, More&... more) {
++        (*this)(a);
++        (*this)(b, more...);
++    }
++
++    /// A value that has another type or place in the game.
++    template <class T>
++    T value(T now) {
++        (*this)(now);
++        return now;
++    }
++
++    /// The number of things that follow. Each takes a byte or more, so a
++    /// number beyond the rest of the file is wrong.
++    std::uint32_t count(std::size_t now) {
++        const auto n = value(std::uint32_t(now));
++        if (!isWriting && n > std::size_t(end - in)) {
++            good = false;
++            return 0;
++        }
++        return n;
++    }
++
++    /// Something that has to be the same when the save is read.
++    void same(std::uint32_t now) {
++        if (value(now) != now) good = false;
++    }
++
++private:
++    bool good = true;
++    std::vector<std::uint8_t>* out = nullptr;
++    const std::uint8_t* in = nullptr;
++    const std::uint8_t* end = nullptr;
++};
++
++namespace {
++/// The place in the script's globals that a pointer points to.
++template <class Archive>
++void global(Archive& a, ScriptMachine& vm, ScriptInt*& pointer) {
++    const auto size = vm.getGlobalData().size();
++    const auto offset =
++        a.value(pointer ? vm.getGlobalOffset(*pointer) : ~std::uint32_t(0));
++    if (a.isWriting) return;
++    pointer = offset <= size - sizeof(ScriptInt)
++                  ? reinterpret_cast<ScriptInt*>(vm.getGlobals() + offset)
++                  : nullptr;
++}
++
++template <class Archive, class Map>
++void names(Archive& a, Map& map) {
++    auto n = a.count(map.size());
++    if (a.isWriting) {
++        for (auto& [index, name] : map) {
++            a.value(index);
++            a(name);
++        }
++        return;
++    }
++    while (n-- > 0 && a.isGood()) {
++        const auto index = a.value(typename Map::key_type{});
++        a(map[index]);
++    }
++}
++}  // namespace
++
++void SaveState::serializeScript(Archive& a, GameState& state) {
++    auto& vm = *state.script;
++    auto& globals = vm.getGlobalData();
++    // Another main.scm has its variables and instructions in other places.
++    a.same(std::uint32_t(globals.size()));
++    a.same(vm.getFile().getMainSize());
++    if (!a.isGood()) return;
++    a.bytes(globals.data(), globals.size());
++    global(a, vm, state.scriptOnMissionFlag);
++    global(a, vm, state.scriptTimerVariable);
++    a(state.scriptTimerPaused);
++
++    auto& threads = vm.getThreads();
++    auto n = a.count(threads.size());
++    auto thread = threads.begin();
++    while (n-- > 0 && a.isGood()) {
++        if (!a.isWriting) {
++            vm.startThread(0);
++            thread = std::prev(threads.end());
++        }
++        auto& t = *thread++;
++        a(t.name, t.baseAddress, t.programCounter, t.conditionCount,
++          t.conditionResult, t.conditionMask, t.conditionAND, t.wakeCounter,
++          t.isMission, t.finished, t.stackDepth, t.calls, t.deathOrArrestCheck,
++          t.wastedOrBusted, t.allowWaitSkip);
++        // Only the first few of the 256 variables are ever used.
++        std::size_t used = t.locals.size();
++        while (used > 0 && t.locals[used - 1] == 0) --used;
++        used = a.count(used);
++        if (used > t.locals.size() || t.stackDepth > t.calls.size() ||
++            t.programCounter >= vm.getFile().getMainSize()) {
++            a.fail();
++            return;
++        }
++        a.bytes(t.locals.data(), used);
++        t.name[sizeof(t.name) - 1] = 0;
++    }
++}
++
++void SaveState::serializeState(Archive& a, GameState& state) {
++    a(state.gameTime, state.currentProgress, state.maxProgress,
++      state.maxWantedLevel);
++
++    auto& player = state.playerInfo;
++    a(player.money, player.displayedMoney, player.hiddenPackagesCollected,
++      player.hiddenPackageCount, player.neverTired, player.fastReload,
++      player.thaneOfLibertyCity, player.singlePayerHealthcare);
++    a(state.gameStats);
++
++    a(state.overrideNextRestart, state.nextRestartLocation,
++      state.hospitalIslandOverride, state.policeIslandOverride);
++    for (auto restarts : {&state.hospitalRestarts, &state.policeRestarts}) {
++        restarts->resize(a.count(restarts->size()));
++        for (auto& restart : *restarts) a(restart);
++    }
++
++    a(state.fadeIn, state.fadeStart, state.fadeTime, state.fadeSound,
++      state.fadeColour, state.currentSplash, state.isIntroPlaying,
++      state.isCinematic, state.hudFlash, state.lastMissionName);
++    a(state.bigNVeinyPickupsCollected, state.cameraNear, state.cameraFixed,
++      state.cameraPosition, state.cameraRotation);
++    a(state.scriptContacts);
++
++    for (auto list : {&state.importExportPortland, &state.importExportShoreside,
++                      &state.importExportUnused}) {
++        *list = a.value(std::uint32_t(list->to_ulong()));
++    }
++
++    names(a, state.specialCharacters);
++    names(a, state.specialModels);
++    if (!a.isWriting) {
++        // The models of these numbers are to be loaded from other files.
++        for (const auto& [index, name] : decltype(state.specialCharacters)(
++                 state.specialCharacters)) {
++            state.world->loadSpecialCharacter(index, name);
++        }
++        for (const auto& [index, name] :
++             decltype(state.specialModels)(state.specialModels)) {
++            state.world->loadSpecialModel(index, name);
++        }
++    }
++
++    auto n = a.count(state.radarBlips.size());
++    auto next = state.radarBlips.begin();
++    while (n-- > 0 && a.isGood()) {
++        BlipData read;
++        auto& blip = a.isWriting ? (next++)->second : read;
++        a(blip.id, blip.type, blip.target, blip.coord, blip.texture,
++          blip.colour, blip.dimmed, blip.size, blip.brightness, blip.display);
++        if (!a.isWriting) state.radarBlips[blip.id] = blip;
++    }
++
++    auto& generators = state.vehicleGenerators;
++    if (const auto count = a.count(generators.size()); !a.isWriting) {
++        generators.clear();
++        for (std::uint32_t i = 0; i < count; ++i) {
++            generators.emplace_back(i, glm::vec3(), 0.f, 0, 0, 0, false, 0, 0,
++                                    0, 0, 0, 0);
++        }
++    }
++    for (auto& g : generators) {
++        a(g.position, g.heading, g.vehicleID, g.colourFG, g.colourBG,
++          g.alwaysSpawn, g.alarmThreshold, g.lockedThreshold, g.minDelay,
++          g.maxDelay, g.lastSpawnTime, g.remainingSpawns);
++    }
++}
++
++void SaveState::serializeZones(Archive& a, GameState& state) {
++    auto& zones = state.world->data->gamezones;
++    a.same(std::uint32_t(zones.size()));
++    for (auto& zone : zones) {
++        if (!a.isGood()) return;
++        a(zone.gangDensityDay, zone.gangDensityNight, zone.gangCarDensityDay,
++          zone.gangCarDensityNight, zone.pedGroupDay, zone.pedGroupNight);
++    }
++
++    // The roads and pavements that the script has closed.
++    auto& nodes = state.world->aigraph.nodes;
++    a.same(std::uint32_t(nodes.size()));
++    if (!a.isGood()) return;
++    for (std::size_t i = 0; i < nodes.size(); i += 8) {
++        const auto last = std::min(nodes.size(), i + 8);
++        std::uint8_t closed = 0;
++        for (std::size_t k = i; k < last; ++k) {
++            closed |= std::uint8_t(nodes[k]->disabled << (k - i));
++        }
++        a(closed);
++        for (std::size_t k = i; k < last; ++k) {
++            nodes[k]->disabled = (closed >> (k - i)) & 1;
++        }
++    }
++}
++
++void SaveState::serializePlaces(Archive& a, GameState& state) {
++    auto& world = *state.world;
++
++    // Garages look for their doors among the objects of the map: read them
++    // while these are all that there is.
++    auto n = a.count(world.garages.size());
++    for (std::uint32_t i = 0; i < n && a.isGood(); ++i) {
++        glm::vec3 min{}, max{};
++        GarageType type{};
++        if (a.isWriting) {
++            const auto& g = *world.garages[i];
++            min = g.min;
++            max = g.max;
++            type = g.type;
++        }
++        a(min, max, type);
++        auto& g = a.isWriting ? *world.garages[i]
++                              : *world.createGarage(min, max, type);
++        a(g.active, g.garageTimer, g.swingType, g.needsToUpdate, g.fraction,
++          g.step, g.doorHeight, g.targetModel, g.state, g.resprayDone);
++        if (!a.isWriting && g.doorObject) g.updateDoor();
++    }
++
++    n = a.count(world.payphones.size());
++    for (std::uint32_t i = 0; i < n && a.isGood(); ++i) {
++        const auto coord =
++            a.value(a.isWriting ? world.payphones[i]->coord : glm::vec2());
++        auto& p =
++            a.isWriting ? *world.payphones[i] : *world.createPayphone(coord);
++        a(p.state, p.callTimer, p.message);
++    }
++}
++
++void SaveState::serializeInstances(Archive& a, GameState& state) {
++    auto& world = *state.world;
++    auto& pool = world.instancePool;
++    // The map's own objects get the same numbers in every new game. With
++    // another map the script's handles would point to something else.
++    a.same(world.lastMapInstance);
++    if (!a.isGood()) return;
++
++    const auto modelOf = [](const InstanceObject& object) {
++        const auto info = object.getModelInfo<BaseModelInfo>();
++        return info ? info->id() : ModelID(0);
++    };
++
++    // What the script has changed on the map.
++    auto n = a.count(world.changedInstances.size());
++    auto changed = world.changedInstances.begin();
++    while (n-- > 0 && a.isGood()) {
++        const auto id = a.value(a.isWriting ? *changed++ : GameObjectID(0));
++        auto object = static_cast<InstanceObject*>(pool.find(id));
++        if (!object) {
++            a.fail();
++            return;
++        }
++        const auto model = a.value(modelOf(*object));
++        const auto isVisible = a.value(object->isVisible());
++        if (a.isWriting) continue;
++        world.changedInstances.insert(id);
++        object->setVisible(isVisible);
++        if (model != modelOf(*object)) {
++            world.changeInstanceModel(
++                object, world.data->findModelInfo<SimpleModelInfo>(model));
++        }
++    }
++
++    // What the script has put there.
++    auto next = pool.objects.upper_bound(world.lastMapInstance);
++    n = a.count(std::distance(next, pool.objects.end()));
++    while (n-- > 0 && a.isGood()) {
++        GameObjectID id = 0;
++        ModelID model = 0;
++        glm::vec3 position{};
++        glm::quat rotation{1.f, 0.f, 0.f, 0.f};
++        bool isVisible = false, isStatic = false;
++        if (a.isWriting) {
++            const auto& object = static_cast<InstanceObject&>(*next->second);
++            id = next++->first;
++            model = modelOf(object);
++            position = object.getPosition();
++            rotation = object.getRotation();
++            isVisible = object.isVisible();
++            isStatic = object.isStatic();
++        }
++        a(id, model, position, rotation, isVisible, isStatic);
++        if (a.isWriting || !a.isGood()) continue;
++        auto object = world.createInstance(model, position, rotation, false, id);
++        if (!object) {
++            a.fail();
++            return;
++        }
++        object->setStatic(isStatic);
++        object->setVisible(isVisible);
++    }
++}
++
++void SaveState::serializePickups(Archive& a, GameState& state) {
++    auto& world = *state.world;
++    auto n = a.count(world.pickupPool.objects.size());
++    auto next = world.pickupPool.objects.begin();
++    while (n-- > 0 && a.isGood()) {
++        PickupObject* p = nullptr;
++        GameObjectID id = 0;
++        std::int32_t model = 0, type = 0;
++        glm::vec3 position{};
++        if (a.isWriting) {
++            p = static_cast<PickupObject*>(next->second.get());
++            id = next++->first;
++            model = p->getModelInfo<BaseModelInfo>()->id();
++            type = p->getPickupType();
++            position = p->getPosition();
++        }
++        a(id, model, type, position);
++        if (!a.isWriting) {
++            if (a.isGood() && world.data->modelinfo.count(model) > 0) {
++                p = world.createPickup(position, model, type, id);
++            }
++            if (!p) {
++                a.fail();
++                return;
++            }
++        }
++        const auto isEnabled = a.value(p->isEnabled());
++        if (!a.isWriting) p->setEnabled(isEnabled);
++        a(p->m_enableTimer, p->m_collected, p->respawn, p->respawnTime,
++          p->behaviourFlags);
++        std::uint32_t money = 0;
++        const auto cash = dynamic_cast<MoneyPickup*>(p);
++        if (cash) money = cash->getMoney();
++        a(money);
++        if (cash) cash->setMoney(money);
++    }
++}
++
++void SaveState::serializeVehicles(Archive& a, GameState& state) {
++    auto& world = *state.world;
++    std::vector<VehicleObject*> vehicles;
++    if (a.isWriting) {
++        for (const auto& [id, object] : world.vehiclePool.objects) {
++            auto vehicle = static_cast<VehicleObject*>(object.get());
++            if (!vehicle->isWrecked() &&
++                (vehicle->getLifetime() == GameObject::MissionLifetime ||
++                 isInHideout(world, vehicle))) {
++                vehicles.push_back(vehicle);
++            }
++        }
++    }
++    auto n = a.count(vehicles.size());
++    for (std::uint32_t i = 0; i < n && a.isGood(); ++i) {
++        VehicleObject* v = a.isWriting ? vehicles[i] : nullptr;
++        const auto id = a.value(v ? v->getGameObjectID() : GameObjectID(0));
++        const auto model =
++            a.value(v ? v->getModelInfo<BaseModelInfo>()->id() : ModelID(0));
++        const auto position = a.value(v ? v->getPosition() : glm::vec3());
++        const auto rotation =
++            a.value(v ? v->getRotation() : glm::quat{1.f, 0.f, 0.f, 0.f});
++        const auto lifetime =
++            a.value(v ? v->getLifetime() : GameObject::UnknownLifetime);
++        if (!v && a.isGood()) {
++            v = world.createVehicle(model, position, rotation, id);
++        }
++        if (!v) {
++            a.fail();
++            return;
++        }
++        a(v->colourPrimary, v->colourSecondary, v->health, v->mHasSpecial);
++        v->setLifetime(lifetime);
++    }
++}
++
++void SaveState::serializeCharacters(Archive& a, GameState& state) {
++    auto& world = *state.world;
++    std::vector<CharacterObject*> characters;
++    if (a.isWriting) {
++        for (const auto& [id, object] : world.pedestrianPool.objects) {
++            auto character = static_cast<CharacterObject*>(object.get());
++            if (character->isPlayer() ||
++                (character->isAlive() &&
++                 character->getLifetime() == GameObject::MissionLifetime)) {
++                characters.push_back(character);
++            }
++        }
++    }
++    a(state.playerObject);
++    auto n = a.count(characters.size());
++    for (std::uint32_t i = 0; i < n && a.isGood(); ++i) {
++        CharacterObject* c = a.isWriting ? characters[i] : nullptr;
++        const auto isPlayer = a.value(c && c->isPlayer());
++        const auto id = a.value(c ? c->getGameObjectID() : GameObjectID(0));
++        const auto model =
++            a.value(c ? c->getModelInfo<BaseModelInfo>()->id() : ModelID(0));
++        const auto position = a.value(c ? c->getPosition() : glm::vec3());
++        const auto rotation =
++            a.value(c ? c->getRotation() : glm::quat{1.f, 0.f, 0.f, 0.f});
++        const auto lifetime =
++            a.value(c ? c->getLifetime() : GameObject::UnknownLifetime);
++        if (!c && a.isGood()) {
++            if (isPlayer && world.streamer) {
++                // The ground first, so that nobody falls.
++                world.streamer->update(position, true);
++            }
++            c = isPlayer ? world.createPlayer(position, rotation, id)
++                         : world.createPedestrian(model, position, rotation, id);
++        }
++        if (!c) {
++            a.fail();
++            return;
++        }
++        c->setLifetime(lifetime);
++        auto skin = c->getSkin();
++        a(skin);
++        if (!a.isWriting && !skin.empty()) c->changeCharacterModel(skin);
++
++        auto& s = c->getCurrentState();
++        a(s.health, s.armour, s.weapons, s.currentWeapon, s.lastFireTimeMS);
++        auto look = c->getLook();
++        a(look);
++        c->setLook(look);
++        if (isPlayer) {
++            auto player = static_cast<ai::PlayerController*>(c->controller);
++            player->setInputEnabled(a.value(player->isInputEnabled()));
++        }
++    }
++}
++
++void SaveState::serialize(Archive& a, GameState& state) {
++    // The order matters: garages before the script's objects (their doors),
++    // the player before the cars (the ground below them).
++    constexpr void (*kParts[])(Archive&, GameState&) = {
++        serializeScript,  serializeState,      serializeZones,
++        serializePlaces,  serializeInstances,  serializePickups,
++        serializeCharacters, serializeVehicles};
++    std::uint32_t mark = 0;
++    for (auto part : kParts) {
++        if (!a.isGood()) return;
++        part(a, state);
++        // A part that reads more or less than was written shows here.
++        a.same(0x50415254 + mark++);
++    }
++}
++
++std::vector<std::uint8_t> SaveState::write(GameState& state) {
++    std::vector<std::uint8_t> file;
++    file.reserve(96 * 1024);
++    Archive a(file);
++    a.value(std::uint32_t(sizeof(BasicState)));
++    a(state.basic);
++    a.value(kMagic);
++    a.value(kVersion);
++    serialize(a, state);
++    if (!a.isGood()) return {};
++    a.value(crc32(file.data(), file.size()));
++    return file;
++}
++
++bool SaveState::isValid(const std::vector<std::uint8_t>& file) {
++    if (file.size() < kHeader + 4) return false;
++    Archive a(file.data() + 4 + sizeof(BasicState), file.data() + file.size());
++    if (a.value(0u) != kMagic || a.value(0u) != kVersion) return false;
++    std::uint32_t crc;
++    std::memcpy(&crc, file.data() + file.size() - 4, 4);
++    return crc == crc32(file.data(), file.size() - 4);
++}
++
++bool SaveState::read(GameState& state, const std::vector<std::uint8_t>& file) {
++    if (!isValid(file)) return false;
++    std::memcpy(&state.basic, file.data() + 4, sizeof(BasicState));
++    Archive a(file.data() + kHeader, file.data() + file.size() - 4);
++    serialize(a, state);
++    return a.isGood() && a.isAtEnd();
++}
+diff --git a/rwengine/src/engine/SaveState.hpp b/rwengine/src/engine/SaveState.hpp
+new file mode 100644
+index 00000000..6706889d
+--- /dev/null
++++ b/rwengine/src/engine/SaveState.hpp
+@@ -0,0 +1,47 @@
++#ifndef _RWENGINE_SAVESTATE_HPP_
++#define _RWENGINE_SAVESTATE_HPP_
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++class GameState;
++
++/**
++ * Our own save file.
++ *
++ * It begins as a save of GTA III does (a block size and the BasicState), so
++ * the menu can list both kinds. After that it holds what the game's script
++ * has made of the world, with the handles that the script keeps to it: a
++ * script goes on at the instruction after the one that asked for the save.
++ *
++ * One function, serialize(), both writes and reads each part, so the two
++ * cannot grow apart.
++ */
++class SaveState {
++public:
++    /// The whole file, made in memory. Not during a mission: what belongs to
++    /// a mission is not in it. Empty if it could not be made.
++    static std::vector<std::uint8_t> write(GameState& state);
++
++    /// True if the bytes are a save of this kind, of this version, whole.
++    static bool isValid(const std::vector<std::uint8_t>& file);
++
++    /// The state must have a new world and a script without threads.
++    static bool read(GameState& state, const std::vector<std::uint8_t>& file);
++
++private:
++    class Archive;
++
++    static void serialize(Archive& a, GameState& state);
++    static void serializeScript(Archive& a, GameState& state);
++    static void serializeState(Archive& a, GameState& state);
++    static void serializeZones(Archive& a, GameState& state);
++    static void serializePlaces(Archive& a, GameState& state);
++    static void serializeInstances(Archive& a, GameState& state);
++    static void serializePickups(Archive& a, GameState& state);
++    static void serializeVehicles(Archive& a, GameState& state);
++    static void serializeCharacters(Archive& a, GameState& state);
++};
++
++#endif
+diff --git a/rwengine/src/objects/CharacterObject.cpp b/rwengine/src/objects/CharacterObject.cpp
+index a5769f49..f16d0c18 100644
+--- a/rwengine/src/objects/CharacterObject.cpp
++++ b/rwengine/src/objects/CharacterObject.cpp
+@@ -442,6 +442,8 @@ void CharacterObject::changeCharacterModel(const std::string& name) {
+     std::transform(modelName.begin(), modelName.end(), modelName.begin(),
+                    ::tolower);
+ 
++    skin = modelName;
++
+     /// @todo don't model leak here
+ 
+     engine->data->loadTXD(modelName + ".txd");
+diff --git a/rwengine/src/objects/CharacterObject.hpp b/rwengine/src/objects/CharacterObject.hpp
+index b3c144c6..0402f758 100644
+--- a/rwengine/src/objects/CharacterObject.hpp
++++ b/rwengine/src/objects/CharacterObject.hpp
+@@ -84,6 +84,7 @@ private:
+     bool isRootYDue = false;
+     void dropRootY();
+     float airTime = 0.f;
++    std::string skin;
+     bool lastGroundKnown = false;
+     glm::vec3 lastGround{};  ///< where it last stood, or was put
+ 
+@@ -144,6 +145,11 @@ public:
+      */
+     void changeCharacterModel(const std::string& name);
+ 
++    /// The name that changeCharacterModel() got, empty without one.
++    const std::string& getSkin() const {
++        return skin;
++    }
++
+     /**
+      * @brief updateCharacter updates internall bullet Character.
+      */
+diff --git a/rwengine/src/objects/PickupObject.hpp b/rwengine/src/objects/PickupObject.hpp
+index b4190cbf..955125e4 100644
+--- a/rwengine/src/objects/PickupObject.hpp
++++ b/rwengine/src/objects/PickupObject.hpp
+@@ -121,6 +121,8 @@ public:
+     }
+ 
+ private:
++    friend class SaveState;
++
+     void updateGhost();
+ 
+     std::unique_ptr<btPairCachingGhostObject> m_ghost;
+@@ -236,6 +238,10 @@ public:
+     MoneyPickup(GameWorld* world, const glm::vec3& position,
+                 BaseModelInfo* modelinfo, PickupType type, uint32_t money);
+ 
++    uint32_t getMoney() const {
++        return money;
++    }
++
+     void setMoney(uint32_t m) {
+         money = m;
+     };
+diff --git a/rwengine/src/script/ScriptMachine.cpp b/rwengine/src/script/ScriptMachine.cpp
+index 0a3af8cf..1796e200 100644
+--- a/rwengine/src/script/ScriptMachine.cpp
++++ b/rwengine/src/script/ScriptMachine.cpp
+@@ -201,10 +201,7 @@ ScriptMachine::ScriptMachine(GameState* _state, SCMFile& file,
+ }
+ 
+ void ScriptMachine::startThread(SCMThread::pc_t start, bool mission) {
+-    SCMThread t;
+-    for (int i = 0; i < SCM_THREAD_LOCAL_SIZE * SCM_VARIABLE_SIZE; ++i) {
+-        t.locals[i] = 0;
+-    }
++    SCMThread t{};
+     strncpy(t.name, "THREAD", 16);
+     t.conditionResult = false;
+     t.conditionCount = 0;
+diff --git a/rwengine/src/script/modules/GTA3ModuleImpl.inl b/rwengine/src/script/modules/GTA3ModuleImpl.inl
+index e80ed89e..dd4d43aa 100644
+--- a/rwengine/src/script/modules/GTA3ModuleImpl.inl
++++ b/rwengine/src/script/modules/GTA3ModuleImpl.inl
+@@ -9691,6 +9691,9 @@ void opcode_0363(const ScriptArguments& args, ScriptVec3 coord, const ScriptFloa
+     // If an object was found, set its visibility
+     if (closestObject) {
+     closestObject->setVisible(visible);
++    if (closestObject->getGameObjectID() <= args.getWorld()->lastMapInstance) {
++    	args.getWorld()->changedInstances.insert(closestObject->getGameObjectID());
++    }
+     }
+ }
+ 
+@@ -10944,9 +10947,9 @@ void opcode_03b6(const ScriptArguments& args, ScriptVec3 coord, const ScriptFloa
+     	float d = glm::distance(coord, o->getPosition());
+     	if( d < radius ) {
+     		InstanceObject* inst = static_cast<InstanceObject*>(o);
+-    		auto& streamer = args.getWorld()->streamer;
+-    		if (!streamer || !streamer->changeModel(inst, nobj)) {
+-    			inst->changeModel(nobj);
++    		args.getWorld()->changeInstanceModel(inst, nobj);
++    		if (inst->getGameObjectID() <= args.getWorld()->lastMapInstance) {
++    			args.getWorld()->changedInstances.insert(inst->getGameObjectID());
+     		}
+     	}
+     }
+@@ -11398,8 +11401,7 @@ void opcode_03d7(const ScriptArguments& args, ScriptVec3 coord) {
+     opcode 03d8
+ */
+ void opcode_03d8(const ScriptArguments& args) {
+-    RW_UNIMPLEMENTED_OPCODE(0x03d8);
+-    RW_UNUSED(args);
++    args.getState()->isSaveRequested = true;
+ }
+ 
+ /**
+@@ -11408,9 +11410,7 @@ void opcode_03d8(const ScriptArguments& args) {
+     opcode 03d9
+ */
+ bool opcode_03d9(const ScriptArguments& args) {
+-    RW_UNIMPLEMENTED_OPCODE(0x03d9);
+-    RW_UNUSED(args);
+-    return true;
++    return !args.getState()->isSaveRequested;
+ }
+ 
+ /**
+diff --git a/rwgame/AutoPlay.cpp b/rwgame/AutoPlay.cpp
+index 1c062c36..c116ca64 100644
+--- a/rwgame/AutoPlay.cpp
++++ b/rwgame/AutoPlay.cpp
+@@ -11,6 +11,7 @@
+ #include <engine/GameWorld.hpp>
+ #include <objects/CharacterObject.hpp>
+ #include <objects/VehicleObject.hpp>
++#include <script/ScriptMachine.hpp>
+ 
+ const AutoPlay::Key AutoPlay::kRoute[] = {
+     {3.f, SDLK_f, true},     // into the car
+@@ -34,7 +35,8 @@ AutoPlay* AutoPlay::get() {
+         const char* mode = std::getenv("RW_AUTOPLAY");
+         auto play = mode ? new AutoPlay : nullptr;
+         if (play) {
+-            play->isRoaming = mode[0] == '2';
++            play->isRoaming = mode[0] == '2' || mode[0] == '3';
++            play->isSaving = mode[0] == '3';
+             play->seed = unsigned(std::atoi(mode));
+         }
+         return play;
+@@ -43,7 +45,14 @@ AutoPlay* AutoPlay::get() {
+ }
+ 
+ bool AutoPlay::poll(SDL_Event& event) {
+-    if (ready.empty()) return false;
++    if (ready.empty()) {
++        // Once a frame, also while the world stands still.
++        if (framesToConfirm > 0 && --framesToConfirm == 0) {
++            ready.push_back({0.f, SDLK_RETURN, true});
++            ready.push_back({0.f, SDLK_RETURN, false});
++        }
++        return false;
++    }
+     const Key k = ready.front();
+     ready.pop_front();
+     event = {};
+@@ -110,6 +119,47 @@ void AutoPlay::roam(float t, const glm::vec3& position, bool isDriving) {
+     }
+ }
+ 
++void AutoPlay::skipIntro() {
++    cutsceneSeen = true;
++    isSaving = false;
++    due = kStartKeys;  // the car of the route is not there
++    nextTurn = 22.f;
++}
++
++void AutoPlay::walkToSave(float t, GameWorld& world) {
++    auto& state = *world.state;
++    auto character = world.getPlayer()->getCharacter();
++    // This variable of main.scm says that the first mission was passed.
++    // Without it, it starts again at once, and there is no saving during one.
++    constexpr std::size_t kIsFirstMissionDone = 984;
++    auto& globals = state.script->getGlobalData();
++    if (globals.size() <= kIsFirstMissionDone) return;
++    if (hasDied) {
++        *reinterpret_cast<ScriptInt*>(&globals[kIsFirstMissionDone]) = 1;
++    }
++    if (!hasDied) {
++        if (t > 3.f) {
++            world.logger->info("AutoPlay", "ending the mission");
++            character->Die();
++            hasDied = true;
++        }
++    } else if (character->isAlive() && state.scriptOnMissionFlag &&
++               *state.scriptOnMissionFlag == 0 && t > 20.f) {
++        world.logger->info("AutoPlay", "to the first hideout");
++        character->setPosition({895.2f, -306.5f, 9.f});
++        // A car in its garage, to see that it is there after the save.
++        for (const auto& garage : world.garages) {
++            if (garage->type != GarageType::Hideout1) continue;
++            const auto middle = (garage->min + garage->max) * 0.5f;
++            world.createVehicle(90, {middle.x, middle.y, garage->min.z + 1.5f});
++        }
++        isSaving = false;
++        due = kStartKeys;  // the car of the route is far away
++        start = world.getGameTime();
++        nextTurn = 30.f;
++    }
++}
++
+ void AutoPlay::tick(GameWorld& world) {
+     auto& state = *world.state;
+     const float now = world.getGameTime();
+@@ -125,6 +175,10 @@ void AutoPlay::tick(GameWorld& world) {
+     }
+     inCutscene = false;
+     auto player = world.getPlayer();
++    if (isSaving && hasDied && player) {
++        walkToSave(now - start, world);
++        return;
++    }
+     if (!cutsceneSeen || !player || !player->getCharacter() ||
+         !player->isInputEnabled()) {
+         if (due == 0) start = -1.f;
+@@ -132,6 +186,10 @@ void AutoPlay::tick(GameWorld& world) {
+     }
+     if (start < 0.f) start = now;
+     const float t = now - start;
++    if (isSaving) {
++        walkToSave(t, world);
++        return;
++    }
+     const unsigned keys = isRoaming ? kStartKeys : kRouteKeys;
+     while (due < keys && t >= kRoute[due].time) {
+         ready.push_back(kRoute[due++]);
+diff --git a/rwgame/AutoPlay.hpp b/rwgame/AutoPlay.hpp
+index fbb2d239..947d6c01 100644
+--- a/rwgame/AutoPlay.hpp
++++ b/rwgame/AutoPlay.hpp
+@@ -18,6 +18,9 @@ class GameWorld;
+  * long as it runs: it turns now and then, backs out when it is stuck and
+  * looks for another car when it is on foot. Any number that begins with 2 is
+  * another way through the city.
++ *
++ * RW_AUTOPLAY=3 first saves the game at the first hideout (slot 1), then it
++ * roams. The same with -l and that save begins where it left off.
+  */
+ class AutoPlay {
+ public:
+@@ -30,7 +33,16 @@ public:
+     /// The next key that it presses or releases; false when there is none.
+     bool poll(SDL_Event& event);
+ 
++    /// A menu is open: takes the entry that it begins with, after 40 frames.
++    void confirmMenu() {
++        framesToConfirm = 40;
++    }
++
++    /// The game starts from a save.
++    void skipIntro();
++
+ private:
++    void walkToSave(float t, GameWorld& world);
+     /// Seconds after the player got control.
+     struct Key {
+         float time;
+@@ -45,6 +57,9 @@ private:
+     float random(float least, float most);
+ 
+     bool isRoaming = false;
++    bool isSaving = false;  ///< on the way to the first save point
++    bool hasDied = false;
++    int framesToConfirm = 0;
+     std::deque<Key> planned;  ///< keys of roam(), in order of time
+     glm::vec3 lastPlace{};
+     float lastMove = 0.f;
+diff --git a/rwgame/CMakeLists.txt b/rwgame/CMakeLists.txt
+index ed675e73..c93390a6 100644
+--- a/rwgame/CMakeLists.txt
++++ b/rwgame/CMakeLists.txt
+@@ -43,6 +43,8 @@ add_library(librwgame STATIC
+     states/PauseState.cpp
+     states/MenuState.hpp
+     states/MenuState.cpp
++    states/SaveMenuState.hpp
++    states/SaveMenuState.cpp
+     states/DebugState.hpp
+     states/DebugState.cpp
+     states/BenchmarkState.hpp
+diff --git a/rwgame/RWGame.cpp b/rwgame/RWGame.cpp
+index 36df1318..f197505e 100644
+--- a/rwgame/RWGame.cpp
++++ b/rwgame/RWGame.cpp
+@@ -15,6 +15,7 @@
+ #include "states/IngameState.hpp"
+ #include "states/LoadingState.hpp"
+ #include "states/MenuState.hpp"
++#include "states/SaveMenuState.hpp"
+ 
+ #include <core/Profiler.hpp>
+ #include <render/SoftCompare.hpp>
+@@ -254,6 +255,8 @@ void RWGame::newGame() {
+         world->data->loadZone(ipl.second);
+         world->placeItems(ipl.second);
+     }
++    const auto& instances = world->instancePool.objects;
++    world->lastMapInstance = instances.empty() ? 0 : instances.rbegin()->first;
+ }
+ 
+ bool RWGame::hitWorldRay(glm::vec3 &hit, glm::vec3 &normal, GameObject **object) {
+@@ -286,25 +289,64 @@ bool RWGame::hitWorldRay(const glm::vec3 &start, const glm::vec3 &direction, glm
+     return false;
+ }
+ 
+-void RWGame::saveGame(const std::string& savename) {
+-    RW_UNUSED(savename);
++bool RWGame::saveGame(const std::string& savename) {
++    // As the game says at the first hideout: "this will advance time six
++    // hours".
++    world->offsetGameTime(6 * 60);
++    const bool isSaved = SaveGame::writeGame(state, savename);
++    if (isSaved) {
++        log.info("Game", "Saved " + savename);
++    } else {
++        world->offsetGameTime(-6 * 60);
++        log.error("Game", "Could not save " + savename);
++    }
++    return isSaved;
+ }
+ 
+ void RWGame::loadGame(const std::string& savename) {
+-    delete state.script;
+-
+     log.info("Game", "Loading game " + savename);
+ 
+-    newGame();
+-
++    // The menu has a new world behind it already. Another one takes time,
++    // and for a moment the memory of two.
++    if (vm) {
++        newGame();
++    }
+     startScript("data/main.scm");
+ 
+     if (!SaveGame::loadGame(state, savename)) {
+-        log.error("Game", "Failed to load game");
++        log.error("Game", "Failed to load game " + savename);
++        // Half of it may be there: start a new game instead.
++        newGame();
++        startScript("data/main.scm");
++        vm->startThread(0);
++        return;
+     }
++    log.info("Game",
++             "Loaded: " + std::to_string(vm->getThreads().size()) +
++                 " script threads, " +
++                 std::to_string(world->pickupPool.objects.size()) +
++                 " pickups, " +
++                 std::to_string(world->vehiclePool.objects.size()) +
++                 " cars, " + std::to_string(world->garages.size()) +
++                 " garages, " + std::to_string(state.radarBlips.size()) +
++                 " blips");
++
++    // RW_RESAVE=path: write it again at once. The two files must be the same,
++    // but for the time in the first 0xC0 bytes and the checksum at the end.
++    if (const char* again = std::getenv("RW_RESAVE")) {
++        SaveGame::writeGame(state, again);
++    }
++    if (state.currentSplash.empty()) {
++        state.currentSplash = "splash1";
++    }
++    data.loadSplash(std::string(state.currentSplash));
+ 
+-    // Set fade splash
+-    state.world->data->loadSplash("SPLASH1");
++    if (auto play = AutoPlay::get()) {
++        play->skipIntro();
++    }
++
++    auto audioCityPath = data.index.findFilePath("audio/City.wav");
++    world->sound.playBackground(audioCityPath.string());
+ }
+ 
+ void RWGame::startScript(const std::string& name) {
+@@ -878,6 +920,9 @@ void RWGame::tick(float dt) {
+         if (vm) {
+             try {
+                 vm->execute(dt);
++                if (state.isSaveRequested) {
++                    stateManager.enter<SaveMenuState>(this);
++                }
+             } catch (SCMException& ex) {
+                 std::cerr << ex.what() << '\n';
+                 log.error("Script", ex.what());
+diff --git a/rwgame/RWGame.hpp b/rwgame/RWGame.hpp
+index fccb84f1..a309d933 100644
+--- a/rwgame/RWGame.hpp
++++ b/rwgame/RWGame.hpp
+@@ -71,6 +71,10 @@ public:
+         return stateManager;
+     }
+ 
++    const ViewCamera& getCamera() const {
++        return currentCam;
++    }
++
+     GameState* getState() {
+         return &state;
+     }
+@@ -112,7 +116,7 @@ public:
+         return inFocus;
+     }
+ 
+-    void saveGame(const std::string& savename);
++    bool saveGame(const std::string& savename);
+     void loadGame(const std::string& savename);
+ 
+ private:
+diff --git a/rwgame/states/MenuState.cpp b/rwgame/states/MenuState.cpp
+index 8fab467f..5b38d3e2 100644
+--- a/rwgame/states/MenuState.cpp
++++ b/rwgame/states/MenuState.cpp
+@@ -1,5 +1,6 @@
+ #include "MenuState.hpp"
+ 
++#include "AutoPlay.hpp"
+ #include "IngameState.hpp"
+ #include "RWGame.hpp"
+ #include "StateManager.hpp"
+@@ -9,6 +10,9 @@
+ #include <engine/SaveGame.hpp>
+ #include <rw/debug.hpp>
+ 
++#include <cstdio>
++#include <filesystem>
++
+ MenuState::MenuState(RWGame* game) : State(game) {
+     enterMainMenu();
+ }
+@@ -20,46 +24,63 @@ void MenuState::enterMainMenu() {
+         {{t.text(MenuDefaults::kStartGameId),
+           [=] { game->getStateManager().enter<IngameState>(game); }},
+          {t.text(MenuDefaults::kLoadGameId), [=] { enterLoadMenu(); }},
++#ifndef RW_TANMATSU
+          {t.text(MenuDefaults::kDebugId),
+           [=] { game->getStateManager().enter<IngameState>(game, true, "test"); }},
+          {t.text(MenuDefaults::kOptionsId),
+           [] { RW_UNIMPLEMENTED("Options Menu"); }},
++#endif
+          {t.text(MenuDefaults::kQuitGameId),
+           [=] { game->getStateManager().clear(); }}},
+         glm::vec2(200.f, 200.f)};
+ 
++    // With a save there, the player most likely wants to go on.
++    menu.activeEntry = SaveGame::getAllSaveGameInfo().empty() ? 0 : 1;
+     setNextMenu(std::move(menu));
+ }
+ 
+ void MenuState::enterLoadMenu() {
+-    Menu menu{{{"BACK", [=] { enterMainMenu(); }}}, glm::vec2(20.f, 30.f)};
++    auto& t = game->getGameData().texts;
++    Menu menu{{{t.text("FEDS_TB"), [=] { enterMainMenu(); }}},
++              glm::vec2(60.f, 110.f)};
+ 
+     auto saves = SaveGame::getAllSaveGameInfo();
+     for (SaveGameInfo& save : saves) {
+         if (save.valid) {
+-            std::stringstream ss;
+-            ss << save.basicState.saveTime.year << " "
+-               << save.basicState.saveTime.month << " "
+-               << save.basicState.saveTime.day << " "
+-               << save.basicState.saveTime.hour << ":"
+-               << save.basicState.saveTime.minute << "    ";
+-            auto name = GameStringUtil::fromString(ss.str(), FONT_ARIAL);
++            // The number in the name of the file: the slot.
++            const auto stem = std::filesystem::path(save.savePath).stem().string();
++            auto name = GameStringUtil::fromString(
++                stem.substr(stem.find_last_not_of("0123456789") + 1) + "  ",
++                FONT_PRICEDOWN);
++            save.basicState.saveName[std::size(save.basicState.saveName) - 1] = 0;
+             name += save.basicState.saveName;
++            const auto& time = save.basicState.saveTime;
++            char date[32];
++            std::snprintf(date, sizeof(date), "  %u-%02u-%02u %02u:%02u",
++                          time.year, time.month, time.day, time.hour, time.minute);
++            name += GameStringUtil::fromString(date, FONT_PRICEDOWN);
+             auto loadsave = [=] {
+                 game->getStateManager().enter<IngameState>(game, false);
+                 game->loadGame(save.savePath);
+             };
+             menu.lambda(name, loadsave);
+         } else {
+-            menu.lambda("CORRUPT", [=] {});
++            menu.lambda(t.text("FEC_SLC"), [=] {});
+         }
+     }
++    menu.activeEntry = saves.empty() ? 0 : 1;
+ 
+     setNextMenu(std::move(menu));
++    if (auto play = AutoPlay::get()) {
++        play->confirmMenu();
++    }
+ }
+ 
+ void MenuState::enter() {
+     getWindow().showCursor();
++    if (auto play = AutoPlay::get()) {
++        play->confirmMenu();
++    }
+ }
+ 
+ void MenuState::exit() {
+diff --git a/rwgame/states/SaveMenuState.cpp b/rwgame/states/SaveMenuState.cpp
+new file mode 100644
+index 00000000..68dad3af
+--- /dev/null
++++ b/rwgame/states/SaveMenuState.cpp
+@@ -0,0 +1,63 @@
++#include "SaveMenuState.hpp"
++
++#include "AutoPlay.hpp"
++#include "RWGame.hpp"
++
++#include <engine/SaveGame.hpp>
++
++SaveMenuState::SaveMenuState(RWGame* game)
++    : State(game), camera(game->getCamera()) {
++    auto& t = game->getGameData().texts;
++    title = t.text("FES_SCG");
++
++    Menu menu{{{t.text("FEDS_TB"), [=] { done(); }}}, glm::vec2(60.f, 110.f)};
++    for (int slot = 1; slot <= SaveGame::kSlots; ++slot) {
++        menu.lambda(SaveGame::getSlotName(slot, t), [=] { save(slot); });
++    }
++    menu.activeEntry = 1;
++    setNextMenu(std::move(menu));
++}
++
++void SaveMenuState::save(int slot) {
++    if (game->saveGame(SaveGame::getSlotPath(slot))) {
++        done();
++    } else {
++        title = game->getGameData().texts.text("FEC_SVU");
++    }
++}
++
++void SaveMenuState::enter() {
++    getWorld()->setPaused(true);
++    getWindow().showCursor();
++    if (auto play = AutoPlay::get()) {
++        play->confirmMenu();
++    }
++}
++
++void SaveMenuState::exit() {
++    getWorld()->setPaused(false);
++    // The script goes on, saved or not.
++    getWorld()->state->isSaveRequested = false;
++}
++
++void SaveMenuState::tick(float dt) {
++    RW_UNUSED(dt);
++}
++
++void SaveMenuState::draw(GameRenderer& r) {
++    TextRenderer::TextInfo ti;
++    ti.font = FONT_PRICEDOWN;
++    ti.screenPosition = glm::vec2(60.f, 50.f);
++    ti.text = title;
++    ti.size = 30.f;
++    ti.baseColour = glm::u8vec3(255);
++    r.text.renderText(ti);
++    State::draw(r);
++}
++
++void SaveMenuState::handleEvent(const SDL_Event& e) {
++    if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) {
++        done();
++    }
++    State::handleEvent(e);
++}
+diff --git a/rwgame/states/SaveMenuState.hpp b/rwgame/states/SaveMenuState.hpp
+new file mode 100644
+index 00000000..062f18f3
+--- /dev/null
++++ b/rwgame/states/SaveMenuState.hpp
+@@ -0,0 +1,36 @@
++#ifndef SAVEMENUSTATE_HPP
++#define SAVEMENUSTATE_HPP
++
++#include "State.hpp"
++
++#include <render/ViewCamera.hpp>
++
++/**
++ * The player chooses a slot at a save point. The world and the script wait.
++ */
++class SaveMenuState final : public State {
++public:
++    SaveMenuState(RWGame* game);
++
++    void enter() override;
++
++    void exit() override;
++
++    void tick(float dt) override;
++
++    void draw(GameRenderer& r) override;
++
++    void handleEvent(const SDL_Event& event) override;
++
++    const ViewCamera& getCamera(float) override {
++        return camera;
++    }
++
++private:
++    void save(int slot);
++
++    ViewCamera camera;  ///< where the script has put it
++    GameString title;
++};
++
++#endif  // SAVEMENUSTATE_HPP
+-- 
+2.56.1
+

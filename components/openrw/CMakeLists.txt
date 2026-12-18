@@ -89,6 +89,7 @@ list(FILTER cold_srcs INCLUDE REGEX "/states/|RWConfig|/main\\.cpp$")
 list(APPEND cold_srcs
     ${RW}/rwengine/src/script/modules/GTA3Module.cpp
     ${RW}/rwengine/src/engine/SaveGame.cpp
+    ${RW}/rwengine/src/engine/SaveState.cpp
     ${RW}/rwengine/src/loaders/LoaderIDE.cpp
     ${RW}/rwengine/src/loaders/LoaderIPL.cpp)
 foreach(src ${cold_srcs})

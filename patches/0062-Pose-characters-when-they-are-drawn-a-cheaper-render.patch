@@ -1,0 +1,745 @@
+From 06c8859d5205faa45a9f6db9f68c4910553e5177 Mon Sep 17 00:00:00 2001
+From: Anne Jan Brouwer <brouwer@annejan.com>
+Date: Fri, 18 Dec 2026 15:50:04 +0100
+Subject: [PATCH] Pose characters when they are drawn; a cheaper render list
+
+Animator::tick() is now advance() and pose(). A character only advances on a
+tick; whoever looks at the bones (the renderer, a shot from the hand) calls
+CharacterObject::pose() first. Most characters are out of view, and a frame
+can have several ticks. Playing the animation that plays already keeps its
+list of bones: a driver's starts again on every tick and looked up each bone
+by name. Keyframes are found with a binary search.
+
+The render list: a character or vehicle is tested against the view as a
+whole before its parts, no product with an identity matrix, the frustum test
+stops at the first plane, and the order of drawing is a list of indices in
+place of a second copy of the instructions (152 bytes each).
+
+On the badge, both ways by turns in one run: 3 to 4% shorter frames in
+traffic (93.3 against 96.7 ms). The list had the same entries both ways in
+14,400 frames on the host, and the pictures differ no more than those of two
+runs of one build.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ rwengine/src/engine/Animator.cpp         | 58 ++++++++++++------------
+ rwengine/src/engine/Animator.hpp         | 33 ++++++++++++--
+ rwengine/src/items/Weapon.cpp            |  1 +
+ rwengine/src/loaders/LoaderIFP.cpp       | 39 ++++++----------
+ rwengine/src/objects/CharacterObject.cpp | 30 ++++++++++--
+ rwengine/src/objects/CharacterObject.hpp |  8 ++++
+ rwengine/src/objects/VehicleObject.cpp   |  1 +
+ rwengine/src/objects/VehicleObject.hpp   |  1 +
+ rwengine/src/render/GameRenderer.cpp     | 26 ++++-------
+ rwengine/src/render/ObjectRenderer.cpp   | 54 +++++++++++++++++-----
+ rwengine/src/render/ObjectRenderer.hpp   |  9 ++--
+ rwengine/src/render/SoftRenderer.cpp     | 18 ++++----
+ rwengine/src/render/SoftRenderer.hpp     | 17 ++++---
+ rwengine/src/render/ViewFrustum.cpp      | 10 ++--
+ rwviewer/ViewerWidget.cpp                |  2 +-
+ 15 files changed, 194 insertions(+), 113 deletions(-)
+
+diff --git a/rwengine/src/engine/Animator.cpp b/rwengine/src/engine/Animator.cpp
+index a145fecc..61449e4f 100644
+--- a/rwengine/src/engine/Animator.cpp
++++ b/rwengine/src/engine/Animator.cpp
+@@ -14,50 +14,52 @@
+ Animator::Animator(const ClumpPtr& _model) : model(_model) {
+ }
+ 
+-void Animator::tick(float dt) {
+-    if (model == nullptr || animations.empty()) {
++void Animator::advance(float dt) {
++    if (model == nullptr) {
+         return;
+     }
+ 
+-    struct BoneTransform {
+-        glm::vec3 translation{};
+-        glm::quat rotation{1.0f,0.0f,0.0f,0.0f};
+-    };
+-
+     for (AnimationState& state : animations) {
+         if (state.animation == nullptr) continue;
+ 
++        state.time = state.time + dt;
++        state.poseTime =
++            state.repeat ? std::fmod(state.time, state.animation->duration)
++                         : std::min(state.time, state.animation->duration);
++        state.isDue = true;
++    }
++}
++
++bool Animator::isPoseDue() const {
++    return std::any_of(animations.begin(), animations.end(),
++                       [](const AnimationState& s) { return s.isDue; });
++}
++
++void Animator::pose() {
++    for (AnimationState& state : animations) {
++        if (!state.isDue) continue;
++        state.isDue = false;
++
+         if (state.boneInstances.empty()) {
++            state.boneInstances.reserve(state.animation->bones.size());
+             for (auto& [name, bone] : state.animation->bones) {
+                 auto frame = model->findFrame(name);
+-                if (!frame) {
++                if (!frame || bone.empty()) {
+                     continue;
+                 }
+-                state.boneInstances.emplace(&bone, frame);
++                state.boneInstances.emplace_back(&bone, frame);
+             }
+         }
+ 
+-        state.time = state.time + dt;
+-
+-        float animTime = state.time;
+-        if (!state.repeat) {
+-            animTime = std::min(animTime, state.animation->duration);
+-        } else {
+-            animTime = std::fmod(animTime, state.animation->duration);
+-        }
+-
+-        for (auto& [bonePtr, frame] : state.boneInstances) {
+-            if (bonePtr->empty()) continue;
+-            auto kf = bonePtr->getInterpolatedKeyframe(animTime);
++        for (auto& [bone, frame] : state.boneInstances) {
++            auto kf = bone->getInterpolatedKeyframe(state.poseTime);
+ 
+-            BoneTransform xform;
+-            xform.rotation = kf.rotation;
+-            if (bonePtr->type != AnimationBone::R00) {
+-                xform.translation = kf.position;
++            glm::vec3 translation{};
++            if (bone->type != AnimationBone::R00) {
++                translation = kf.position;
+             }
+-            frame->setTranslation(frame->getDefaultTranslation() +
+-                                     xform.translation);
+-            frame->setRotation(glm::mat3_cast(xform.rotation));
++            frame->setTranslation(frame->getDefaultTranslation() + translation);
++            frame->setRotation(glm::mat3_cast(kf.rotation));
+         }
+     }
+ }
+diff --git a/rwengine/src/engine/Animator.hpp b/rwengine/src/engine/Animator.hpp
+index 7c7c13d8..5b34800e 100644
+--- a/rwengine/src/engine/Animator.hpp
++++ b/rwengine/src/engine/Animator.hpp
+@@ -4,7 +4,7 @@
+ #include <rw/debug.hpp>
+ #include <rw/forward.hpp>
+ 
+-#include <map>
++#include <utility>
+ #include <vector>
+ 
+ struct AnimationBone;
+@@ -33,7 +33,10 @@ class Animator {
+         float speed;
+         /// Automatically restart
+         bool repeat;
+-        std::map<AnimationBone*, ModelFrame*> boneInstances;
++        std::vector<std::pair<AnimationBone*, ModelFrame*>> boneInstances;
++        /// The bones are still to be set to poseTime, by pose().
++        bool isDue = false;
++        float poseTime = 0.f;
+     };
+ 
+     /**
+@@ -61,7 +64,17 @@ public:
+         if (slot >= animations.size()) {
+             animations.resize(slot + 1);
+         }
+-        animations[slot] = {anim, 0.f, speed, repeat, {}};
++        AnimationState& state = animations[slot];
++        if (state.animation == anim) {
++            // From the start again, as a driver's is on every tick. The bones
++            // are the same.
++            state.time = 0.f;
++            state.speed = speed;
++            state.repeat = repeat;
++            return;
++        }
++        pose();  // the bones that only the old one moves stay as they are
++        state = {anim, 0.f, speed, repeat, {}};
+     }
+ 
+     void setAnimationSpeed(unsigned int slot, float speed) {
+@@ -75,7 +88,19 @@ public:
+      * @brief tick Update animation paramters for server-side data.
+      * @param dt
+      */
+-    void tick(float dt);
++    void tick(float dt) {
++        advance(dt);
++        pose();
++    }
++
++    /**
++     * The two halves of tick(): move the time on, and set the bones for the
++     * time of the last advance(). The second costs far more, and only who
++     * looks at the bones needs it.
++     */
++    void advance(float dt);
++    void pose();
++    bool isPoseDue() const;
+ 
+     /**
+      * Returns true if the animation has finished playing.
+diff --git a/rwengine/src/items/Weapon.cpp b/rwengine/src/items/Weapon.cpp
+index 310d390a..06aa2d14 100644
+--- a/rwengine/src/items/Weapon.cpp
++++ b/rwengine/src/items/Weapon.cpp
+@@ -18,6 +18,7 @@ bool WeaponScan::doesDamage(GameObject* target) const {
+ }
+ 
+ void Weapon::fireHitscan(WeaponData* weapon, CharacterObject* owner) {
++    owner->pose();
+     auto handFrame = owner->getClump()->findFrame("srhand");
+     glm::mat4 handMatrix = handFrame->getWorldTransform();
+ 
+diff --git a/rwengine/src/loaders/LoaderIFP.cpp b/rwengine/src/loaders/LoaderIFP.cpp
+index 5c19ebe6..fcbdfbc3 100644
+--- a/rwengine/src/loaders/LoaderIFP.cpp
++++ b/rwengine/src/loaders/LoaderIFP.cpp
+@@ -44,32 +44,23 @@ AnimationKeyframe AnimationBone::frameAt(std::size_t i) const {
+ 
+ bool findKeyframes(float t, AnimationBone* bone, AnimationKeyframe& f1,
+                    AnimationKeyframe& f2, float& alpha) {
+-    const auto count = bone->frameCount();
+-    for (size_t f = 0; f < count; ++f) {
+-        if (t <= bone->times[f]) {
+-            f2 = bone->frameAt(f);
+-
+-            if (f == 0) {
+-                if (count != 1) {
+-                    f1 = bone->frameAt(count - 1);
+-                } else {
+-                    f1 = f2;
+-                }
+-            } else {
+-                f1 = bone->frameAt(f - 1);
+-            }
++    // The first keyframe at t or later; none for a t that is no number.
++    const auto& times = bone->times;
++    if (times.empty() || !(t <= times.back())) {
++        return false;
++    }
++    const std::size_t f = static_cast<std::size_t>(
++        std::lower_bound(times.begin(), times.end(), t) - times.begin());
+ 
+-            float tdiff = (f2.starttime - f1.starttime);
+-            if (tdiff == 0.f) {
+-                alpha = 1.f;
+-            } else {
+-                alpha = glm::clamp((t - f1.starttime) / tdiff, 0.f, 1.f);
+-            }
++    f2 = bone->frameAt(f);
++    f1 = f > 0 ? bone->frameAt(f - 1)
++               : times.size() > 1 ? bone->frameAt(times.size() - 1) : f2;
+ 
+-            return true;
+-        }
+-    }
+-    return false;
++    const float tdiff = f2.starttime - f1.starttime;
++    alpha = tdiff == 0.f
++                ? 1.f
++                : glm::clamp((t - f1.starttime) / tdiff, 0.f, 1.f);
++    return true;
+ }
+ 
+ AnimationKeyframe AnimationBone::getInterpolatedKeyframe(float time) {
+diff --git a/rwengine/src/objects/CharacterObject.cpp b/rwengine/src/objects/CharacterObject.cpp
+index 474d4c71..a5769f49 100644
+--- a/rwengine/src/objects/CharacterObject.cpp
++++ b/rwengine/src/objects/CharacterObject.cpp
+@@ -347,16 +347,33 @@ glm::vec3 CharacterObject::updateMovementAnimation(float dt) {
+             glm::vec3 d = (b - a);
+             animTranslate.y += d.y;
+ 
+-            // Kludge: Drop y component of root bone
+-            auto t = glm::vec3(root->getTransform()[3]);
+-            t.y = 0.f;
+-            root->setTranslation(t);
++            if (animator->isPoseDue()) {
++                isRootYDue = true;  // once it has its pose
++            } else {
++                dropRootY();
++            }
+         }
+     }
+ 
+     return animTranslate;
+ }
+ 
++void CharacterObject::dropRootY() {
++    // Kludge: Drop y component of root bone
++    const auto& root = getClump()->getFrame()->getChildren()[0];
++    auto t = glm::vec3(root->getTransform()[3]);
++    t.y = 0.f;
++    root->setTranslation(t);
++}
++
++void CharacterObject::pose() {
++    animator->pose();
++    if (isRootYDue) {
++        isRootYDue = false;
++        dropRootY();
++    }
++}
++
+ void CharacterObject::tick(float dt) {
+     if (controller) {
+         controller->update(dt);
+@@ -367,7 +384,10 @@ void CharacterObject::tick(float dt) {
+         }
+     }
+ 
+-    animator->tick(dt);
++    // The bones wait until somebody looks: most characters are out of view,
++    // and a frame can have several ticks.
++    isRootYDue = false;
++    animator->advance(dt);
+     updateCharacter(dt);
+ 
+     holdWithoutGround(dt);
+diff --git a/rwengine/src/objects/CharacterObject.hpp b/rwengine/src/objects/CharacterObject.hpp
+index c80b445b..b3c144c6 100644
+--- a/rwengine/src/objects/CharacterObject.hpp
++++ b/rwengine/src/objects/CharacterObject.hpp
+@@ -79,6 +79,10 @@ private:
+     void holdWithoutGround(float dt);
+     bool held = false;
+     unsigned heldTicks = 0;
++
++    /// The root bone's y is to go once the animator has set the bones.
++    bool isRootYDue = false;
++    void dropRootY();
+     float airTime = 0.f;
+     bool lastGroundKnown = false;
+     glm::vec3 lastGround{};  ///< where it last stood, or was put
+@@ -120,6 +124,10 @@ public:
+ 
+     void tick(float dt) override;
+ 
++    /// Set the bones for the last tick. Call it before you look at them:
++    /// tick() leaves them as they were.
++    void pose();
++
+     void tickPhysics(float dt);
+ 
+     const CharacterState& getCurrentState() const {
+diff --git a/rwengine/src/objects/VehicleObject.cpp b/rwengine/src/objects/VehicleObject.cpp
+index 8f26fe25..842182dc 100644
+--- a/rwengine/src/objects/VehicleObject.cpp
++++ b/rwengine/src/objects/VehicleObject.cpp
+@@ -1,5 +1,6 @@
+ #include "objects/VehicleObject.hpp"
+ 
++#include <algorithm>
+ #include <algorithm>
+ #include <array>
+ #include <cmath>
+diff --git a/rwengine/src/objects/VehicleObject.hpp b/rwengine/src/objects/VehicleObject.hpp
+index 797d8794..f99a1dee 100644
+--- a/rwengine/src/objects/VehicleObject.hpp
++++ b/rwengine/src/objects/VehicleObject.hpp
+@@ -1,6 +1,7 @@
+ #ifndef _RWENGINE_VEHICLEOBJECT_HPP_
+ #define _RWENGINE_VEHICLEOBJECT_HPP_
+ 
++#include <map>
+ #include <cstddef>
+ #include <cstdint>
+ #include <memory>
+diff --git a/rwengine/src/render/GameRenderer.cpp b/rwengine/src/render/GameRenderer.cpp
+index 9d185615..9498af66 100644
+--- a/rwengine/src/render/GameRenderer.cpp
++++ b/rwengine/src/render/GameRenderer.cpp
+@@ -274,8 +274,8 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
+         // reject hidden pixels before their texel is read. Things with holes
+         // come after the solid ones, so where both lie in one plane (a fence
+         // on a wall) the solid one stays first; blended ones last, far to
+-        // near. The sort moves 16 bytes an entry, not the whole instruction,
+-        // which is about 140 (on the badge in slow memory).
++        // near. The instructions, of about 150 bytes each (on the badge in slow
++        // memory), stay where they are.
+         struct Order {
+             uint64_t key;
+             uint32_t group;  ///< solid, with holes, blended
+@@ -296,26 +296,20 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
+                              solid ? (ri.drawInfo.holes ? 1u : 0u) : 2u, i});
+         }
+         std::sort(order.begin(), order.end());
+-        RenderList renderList;
+-        renderList.reserve(unsorted.size());
++        SoftRenderer::World queued;
++        queued.order.reserve(order.size());
+         for (const Order& o : order) {
+-            renderList.push_back(std::move(unsorted[o.index]));
++            queued.order.push_back(
++                {o.index, uint32_t(unsorted[o.index].drawInfo.count)});
++            queued.opaque += o.group != 2;
+         }
+-        SoftRenderer::World queued;
+         queued.scene = sceneParams;
+         queued.skyTop = weather.skyTopColor;
+         queued.skyBottom = weather.skyBottomColor;
+         queued.listUs = static_cast<uint64_t>(
+             std::chrono::duration_cast<std::chrono::microseconds>(
+                 std::chrono::steady_clock::now() - t0).count());
+-        const auto* first = renderList.data();
+-        const auto* last = first + renderList.size();
+-        const auto* blended = std::find_if(
+-            first, last, [](const Renderer::RenderInstruction& ri) {
+-                return ri.drawInfo.blendMode != BlendMode::BLEND_NONE;
+-            });
+-        queued.opaque = std::size_t(blended - first);
+-        queued.list = std::move(renderList);
++        queued.list = std::move(unsorted);
+         if ((world->state->isCinematic || world->state->currentCutscene) &&
+             !world->isPaused()) {
+             queued.bars = cinematicExperienceSize;
+@@ -466,7 +460,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sor
+                 m, glm::vec3(i.radius +
+                              0.15f * rw::sinOfLarge(_renderWorld->getGameTime() * 5.f)));
+ 
+-        objectRenderer.renderClump(sphereModel.get(), m, nullptr, renderList);
++        objectRenderer.renderClump(sphereModel.get(), &m, nullptr, renderList);
+     }
+ 
+     // Render arrows above anything that isn't radar only (or hidden)
+@@ -498,7 +492,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sor
+                           glm::vec3(0.f, 0.f, 2.5f + sin(a) * 0.5f));
+         model = rotate(model, a, glm::vec3(0.f, 0.f, 1.f));
+         model = scale(model, glm::vec3(1.5f, 1.5f, 1.5f));
+-        objectRenderer.renderClump(arrowModel.get(), model, nullptr, renderList);
++        objectRenderer.renderClump(arrowModel.get(), &model, nullptr, renderList);
+     }
+     culled += objectRenderer.culled;
+     if (!sorted) {
+diff --git a/rwengine/src/render/ObjectRenderer.cpp b/rwengine/src/render/ObjectRenderer.cpp
+index 50e67580..153094cb 100644
+--- a/rwengine/src/render/ObjectRenderer.cpp
++++ b/rwengine/src/render/ObjectRenderer.cpp
+@@ -7,6 +7,7 @@
+ 
+ #include <data/Clump.hpp>
+ 
++#include "data/CollisionModel.hpp"
+ #include "data/CutsceneData.hpp"
+ #include "data/WeaponData.hpp"
+ #include "engine/GameData.hpp"
+@@ -142,7 +143,7 @@ void ObjectRenderer::renderGeometry(Geometry* geom,
+ }
+ 
+ void ObjectRenderer::renderAtomic(Atomic* atomic,
+-                                  const glm::mat4& worldtransform,
++                                  const glm::mat4* worldtransform,
+                                   GameObject* object, RenderList& render) {
+     RW_CHECK(atomic->getGeometry(), "Can't render an atomic without geometry");
+     RW_CHECK(atomic->getFrame(), "Can't render an atomic without a frame");
+@@ -152,7 +153,14 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
+ 
+     RW::BSGeometryBounds& bounds = geometry->geometryBounds;
+ 
+-    auto transform = worldtransform * frame->getWorldTransform();
++    // Most things have no transform but their frame's. No product then: this
++    // runs for every part of the world that is near, in view or not.
++    glm::mat4 product;
++    if (worldtransform) {
++        product = *worldtransform * frame->getWorldTransform();
++    }
++    const glm::mat4& transform =
++        worldtransform ? product : frame->getWorldTransform();
+ 
+     // The centre turns with the object: without that, a turned road or wall
+     // whose origin is far from its middle goes missing while it is in view.
+@@ -176,7 +184,12 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
+     }
+ }
+ 
+-void ObjectRenderer::renderClump(Clump* model, const glm::mat4& worldtransform,
++bool ObjectRenderer::isOutOfView(const Clump& clump, float reach) const {
++    const glm::vec3 middle(clump.getFrame()->getWorldTransform()[3]);
++    return !m_camera.frustum.intersects(middle, reach);
++}
++
++void ObjectRenderer::renderClump(Clump* model, const glm::mat4* worldtransform,
+                                  GameObject* object, RenderList& render) {
+     for (const auto& atomic : model->getAtomics()) {
+         const auto flags = atomic->getFlags();
+@@ -245,7 +258,7 @@ void ObjectRenderer::renderInstance(InstanceObject* instance,
+     }
+ 
+     // Render the atomic the instance thinks it should be
+-    renderAtomic(atomic.get(), glm::mat4(1.0f), instance, outList);
++    renderAtomic(atomic.get(), nullptr, instance, outList);
+ }
+ 
+ void ObjectRenderer::renderCharacter(CharacterObject* pedestrian,
+@@ -270,7 +283,15 @@ void ObjectRenderer::renderCharacter(CharacterObject* pedestrian,
+         }
+     }
+ 
+-    renderClump(pedestrian->getClump().get(), glm::mat4(1.0f), nullptr,
++    // A dozen parts and a weapon, all within this of the middle.
++    constexpr float kCharacterReach = 3.f;
++    if (isOutOfView(*clump, kCharacterReach)) {
++        culled++;
++        return;
++    }
++
++    pedestrian->pose();
++    renderClump(pedestrian->getClump().get(), nullptr, nullptr,
+                 outList);
+ 
+     auto item = pedestrian->getActiveItem();
+@@ -286,7 +307,7 @@ void ObjectRenderer::renderCharacter(CharacterObject* pedestrian,
+             m_world->data->findModelInfo<SimpleModelInfo>(weapon.modelID);
+         RW_CHECK(simple, "Failed to read modelinfo using " << weapon.modelID);
+         auto itematomic = simple->getAtomic(0);
+-        renderAtomic(itematomic, handFrame->getWorldTransform(), nullptr,
++        renderAtomic(itematomic, &handFrame->getWorldTransform(), nullptr,
+                      outList);
+     }
+ }
+@@ -306,13 +327,24 @@ void ObjectRenderer::renderVehicle(VehicleObject* vehicle,
+         return;
+     }
+ 
++    // The body, and what sticks out of it: wheels, open doors.
++    constexpr float kVehicleMargin = 2.f;
++    if (auto collision = vehicle->getVehicle()->getCollision()) {
++        const auto& sphere = collision->boundingSphere;
++        if (isOutOfView(*clump, glm::length(sphere.center) + sphere.radius +
++                                    kVehicleMargin)) {
++            culled++;
++            return;
++        }
++    }
++
+     if (vehicle->getLowLOD() && vehicle->getHighLOD()) {
+         const bool highLOD = mindist < kVehicleLODDistance;
+         vehicle->getHighLOD()->setFlag(Atomic::ATOMIC_RENDER, highLOD);
+         vehicle->getLowLOD()->setFlag(Atomic::ATOMIC_RENDER, !highLOD);
+     }
+ 
+-    renderClump(clump.get(), glm::mat4(1.0f), vehicle, outList);
++    renderClump(clump.get(), nullptr, vehicle, outList);
+ 
+     auto modelinfo = vehicle->getVehicle();
+     auto woi =
+@@ -347,14 +379,14 @@ void ObjectRenderer::renderVehicle(VehicleObject* vehicle,
+             wheelM = glm::scale(wheelM, glm::vec3(-1.f, 1.f, 1.f));
+         }
+ 
+-        renderAtomic(wheelatomic, wheelM, nullptr, outList);
++        renderAtomic(wheelatomic, &wheelM, nullptr, outList);
+     }
+ }
+ 
+ void ObjectRenderer::renderPickup(PickupObject* pickup, RenderList& outList) {
+     if (!pickup->isEnabled() || !pickup->isNear()) return;
+     const auto& atomic = pickup->getAtomic();
+-    renderAtomic(atomic.get(), glm::mat4(1.f), nullptr, outList);
++    renderAtomic(atomic.get(), nullptr, nullptr, outList);
+ }
+ 
+ void ObjectRenderer::renderCutsceneObject(CutsceneObject* cutscene,
+@@ -374,13 +406,13 @@ void ObjectRenderer::renderCutsceneObject(CutsceneObject* cutscene,
+             glm::rotate(cutscenespace, glm::half_pi<float>(), {0.f, 1.f, 0.f});
+     }
+ 
+-    renderClump(clump.get(), cutscenespace, nullptr, outList);
++    renderClump(clump.get(), &cutscenespace, nullptr, outList);
+ }
+ 
+ void ObjectRenderer::renderProjectile(ProjectileObject* projectile,
+                                       RenderList& outList) {
+     const auto& atomic = projectile->getAtomic();
+-    renderAtomic(atomic.get(), glm::mat4(1.0f), nullptr, outList);
++    renderAtomic(atomic.get(), nullptr, nullptr, outList);
+ }
+ 
+ void ObjectRenderer::buildRenderList(GameObject* object, RenderList& outList) {
+diff --git a/rwengine/src/render/ObjectRenderer.hpp b/rwengine/src/render/ObjectRenderer.hpp
+index e7b8e6a7..b4137d67 100644
+--- a/rwengine/src/render/ObjectRenderer.hpp
++++ b/rwengine/src/render/ObjectRenderer.hpp
+@@ -54,10 +54,10 @@ public:
+      * @brief renderAtomic renders an atomic with the given worldtransform
+      * @param model
+      * @param atomic
+-     * @param worldtransform
++     * @param worldtransform put before the frame's own; null: nothing is
+      * @param object
+      */
+-    void renderAtomic(Atomic* atomic, const glm::mat4& worldtransform, GameObject* object, RenderList& render);
++    void renderAtomic(Atomic* atomic, const glm::mat4* worldtransform, GameObject* object, RenderList& render);
+ 
+     /**
+      * @brief renderClump Renders all visible atomics in the clump
+@@ -65,12 +65,15 @@ public:
+      * @param worldtransform
+      * @param render
+      */
+-    void renderClump(Clump* model, const glm::mat4& worldtransform, GameObject* object, RenderList& render);
++    void renderClump(Clump* model, const glm::mat4* worldtransform, GameObject* object, RenderList& render);
+ private:
+     GameWorld* m_world;
+     const ViewCamera& m_camera;
+     float m_renderAlpha;
+ 
++    /// Nothing within `reach` of the clump's own frame is in view.
++    bool isOutOfView(const Clump& clump, float reach) const;
++
+     void renderInstance(InstanceObject* instance, RenderList& outList);
+     void renderCharacter(CharacterObject* pedestrian, RenderList& outList);
+     void renderVehicle(VehicleObject* vehicle, RenderList& outList);
+diff --git a/rwengine/src/render/SoftRenderer.cpp b/rwengine/src/render/SoftRenderer.cpp
+index 82d0faca..43ed6bbf 100644
+--- a/rwengine/src/render/SoftRenderer.cpp
++++ b/rwengine/src/render/SoftRenderer.cpp
+@@ -98,10 +98,10 @@ void SoftRenderer::finish() {
+ void SoftRenderer::drawWorld() {
+     beginFrame(world.scene, world.skyTop, world.skyBottom);
+     stats.listUs = world.listUs;
+-    const auto* const first = world.list.data();
++    const Turn* const first = world.order.data();
+     drawList(first, first + world.opaque);
+     drawWater(world.waterHeights, world.waterTiles, world.waterTexture);
+-    drawList(first + world.opaque, first + world.list.size());
++    drawList(first + world.opaque, first + world.order.size());
+     rasterizer.flush();
+ }
+ 
+@@ -185,8 +185,7 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
+     rasterizer.clearRows(skyRows.data(), covered);
+ }
+ 
+-void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
+-                            const Renderer::RenderInstruction* end) {
++void SoftRenderer::drawList(const Turn* next, const Turn* end) {
+     while (next != end) {
+         partCount = 0;
+         while (next != end && partCount < kParts) {
+@@ -199,10 +198,10 @@ void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
+             // Strips have about one triangle per index; lists a third.
+             std::size_t indices = 0;
+             do {
+-                indices += next->drawInfo.count;
++                indices += next->indices;
+                 ++next;
+             } while (next != end &&
+-                     indices + next->drawInfo.count <= kPartTriangles);
++                     indices + next->indices <= kPartTriangles);
+             part.last = next;
+         }
+         nextPart = 0;
+@@ -240,12 +239,13 @@ void SoftRenderer::drawParts() {
+         const unsigned i = nextPart.fetch_add(1);
+         if (i >= partCount) break;
+         worker.out = parts[i].batch.get();
+-        for (auto ri = parts[i].first; ri != parts[i].last; ++ri) {
+-            if (hidden(*ri)) {
++        for (const Turn* turn = parts[i].first; turn != parts[i].last; ++turn) {
++            const Renderer::RenderInstruction& ri = world.list[turn->index];
++            if (hidden(ri)) {
+                 worker.stats.hidden++;
+                 continue;
+             }
+-            draw(worker, ri->model, ri->dbuff, ri->drawInfo);
++            draw(worker, ri.model, ri.dbuff, ri.drawInfo);
+         }
+     }
+ }
+diff --git a/rwengine/src/render/SoftRenderer.hpp b/rwengine/src/render/SoftRenderer.hpp
+index ace1b4a2..df00ce4e 100644
+--- a/rwengine/src/render/SoftRenderer.hpp
++++ b/rwengine/src/render/SoftRenderer.hpp
+@@ -31,11 +31,17 @@ public:
+ 
+     /// All that a picture of the world is drawn from: the opaque objects, the
+     /// water, the blended objects. Meshes and textures stay where they are.
++    /// A place in the order of drawing.
++    struct Turn {
++        uint32_t index;    ///< in World::list
++        uint32_t indices;  ///< its DrawParameters::count
++    };
+     struct World {
+         Renderer::SceneUniformData scene{};
+         glm::vec3 skyTop{0.f}, skyBottom{0.f};
+         std::vector<Renderer::RenderInstruction> list;
+-        std::size_t opaque = 0;  ///< the first so many of the list
++        std::vector<Turn> order;  ///< of the list, which is not sorted
++        std::size_t opaque = 0;   ///< the first so many of the order
+         const float* waterHeights = nullptr;
+         const uint8_t* waterTiles = nullptr;
+         const TextureData* waterTexture = nullptr;
+@@ -68,10 +74,9 @@ public:
+     void drawWater(const float* heights, const uint8_t* tiles,
+                    const TextureData* texture);
+ 
+-    /// The list in its order. The vertices of different parts of it are
++    /// World::list in this order. The vertices of different parts of it are
+     /// worked out on all cores, then the pixels.
+-    void drawList(const Renderer::RenderInstruction* first,
+-                  const Renderer::RenderInstruction* end);
++    void drawList(const Turn* first, const Turn* end);
+ 
+     /// 2D on top of the frame, in window pixels (x right, y down), scaled
+     /// to the raster. Colour 0..1, times the texture (or its alpha only).
+@@ -182,8 +187,8 @@ private:
+     static constexpr std::size_t kParts = 16;
+     struct Part {
+         std::unique_ptr<soft::Batch> batch;
+-        const Renderer::RenderInstruction* first = nullptr;
+-        const Renderer::RenderInstruction* last = nullptr;
++        const Turn* first = nullptr;
++        const Turn* last = nullptr;
+     };
+     Part parts[kParts];
+     std::size_t partCount = 0;
+diff --git a/rwengine/src/render/ViewFrustum.cpp b/rwengine/src/render/ViewFrustum.cpp
+index ab6366b5..65d7a701 100644
+--- a/rwengine/src/render/ViewFrustum.cpp
++++ b/rwengine/src/render/ViewFrustum.cpp
+@@ -23,13 +23,11 @@ void ViewFrustum::update(const glm::mat4 &proj) {
+ }
+ 
+ bool ViewFrustum::intersects(glm::vec3 center, float radius) const {
+-    float d;
+-    bool result = true;
+-
+     for (const auto &plane : planes) {
+-        d = glm::dot(plane.normal, center) + plane.distance;
+-        if (d < -radius) result = false;
++        if (glm::dot(plane.normal, center) + plane.distance < -radius) {
++            return false;
++        }
+     }
+ 
+-    return result;
++    return true;
+ }
+diff --git a/rwviewer/ViewerWidget.cpp b/rwviewer/ViewerWidget.cpp
+index 952312fc..27a24a94 100644
+--- a/rwviewer/ViewerWidget.cpp
++++ b/rwviewer/ViewerWidget.cpp
+@@ -84,7 +84,7 @@ void ViewerWidget::drawModel(GameRenderer& r, ClumpPtr& model) {
+ 
+     ObjectRenderer _renderer(world(), vc, 1.f);
+     RenderList renders;
+-    _renderer.renderClump(model.get(), glm::mat4(1.0f), nullptr, renders);
++    _renderer.renderClump(model.get(), nullptr, nullptr, renders);
+     r.getRenderer().drawBatched(renders);
+ 
+     drawFrameWidget(model->getFrame().get());
+-- 
+2.56.1
+

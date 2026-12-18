@@ -7,9 +7,9 @@ with a software renderer written for this port: the badge has no GPU.
 
 > **Status: work in progress.** The start of the game plays on the Tanmatsu,
 > with sound: the first cutscenes at about 10 to 20 frames per second, and
-> walking and driving at about 8 to 13. Expect pauses when a new game starts,
-> things that appear late, and the missing features of OpenRW itself. Saved
-> games and later missions are not tested.
+> walking and driving at about 12 to 15. Expect pauses when a new game starts,
+> things that appear late, and the missing features of OpenRW itself. Later
+> missions are not tested.
 
 ## Game data
 
@@ -31,6 +31,16 @@ files are not needed.
 | C | Change the camera | Change the camera |
 | R | | Change the radio station |
 | Esc | Menu | Menu |
+
+## Saving
+
+Walk through the door of your hideout, as in the original game. It opens once
+the first mission is done, and not during a mission. Choose one of eight slots
+with the arrow keys and Enter; Esc leaves without saving. With a saved game on
+the card, the app starts with a menu to load it.
+
+The saves are in `/openrw/saves` on the SD card. They have a format of their
+own: the PC game cannot read them, nor the other way round.
 
 ## Build
 
