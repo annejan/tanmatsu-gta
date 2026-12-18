@@ -1,3 +1,4 @@
+#include <rw/sinoflarge.hpp>
 #include <cstdio>
 #include <cstdlib>
 #include "render/GameRenderer.hpp"
@@ -463,7 +464,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sor
         m = translate(m, i.position);
         m = scale(
                 m, glm::vec3(i.radius +
-                             0.15f * std::sin(_renderWorld->getGameTime() * 5.f)));
+                             0.15f * rw::sinOfLarge(_renderWorld->getGameTime() * 5.f)));
 
         objectRenderer.renderClump(sphereModel.get(), m, nullptr, renderList);
     }
@@ -492,7 +493,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sor
             model = translate(model, blip.second.coord);
         }
 
-        float a = world->getGameTime() * glm::pi<float>();
+        float a = rw::wrapAngle(world->getGameTime() * glm::pi<float>());
         model = translate(model,
                           glm::vec3(0.f, 0.f, 2.5f + sin(a) * 0.5f));
         model = rotate(model, a, glm::vec3(0.f, 0.f, 1.f));

@@ -1,3 +1,4 @@
+#include <rw/sinoflarge.hpp>
 #include "objects/PickupObject.hpp"
 
 #include <cmath>
@@ -320,7 +321,7 @@ void PickupObject::tick(float dt) {
     }
 
     float time = engine->getGameTime();
-    float colourValue = 0.5f * (std::sin(time * 3.0664064f) * 0.3f + 0.3f);
+    float colourValue = 0.5f * (rw::sinOfLarge(time * 3.0664064f) * 0.3f + 0.3f);
     uint32_t* colour = &colours[m_colourId];
     float red = static_cast<float>((*colour >> 16) & 0xFF);
     float green = static_cast<float>((*colour >> 8) & 0xFF);
@@ -332,7 +333,7 @@ void PickupObject::tick(float dt) {
         static constexpr float kRotationSpeedCoeff = 3.0f;
         updateTransform(
             getPosition(),
-            glm::angleAxis(engine->getGameTime() * kRotationSpeedCoeff,
+            glm::angleAxis(rw::wrapAngle(engine->getGameTime() * kRotationSpeedCoeff),
                            glm::vec3(0.f, 0.f, 1.f)));
 
         // Sort out interactions with things that may or may not be players.
