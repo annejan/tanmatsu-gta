@@ -297,8 +297,11 @@ void Rasterizer::drawBands() {
     pixelsDrawn += drawn;
 }
 
-int Rasterizer::blockAt(float x) const {
-    return x <= 0.f ? 0 : std::min(blocksPerBand - 1, int(std::min(x, float(w))) / kBlock);
+RW_ALWAYS_INLINE inline int Rasterizer::blockAt(float x) const {
+    // Between 0 and the last pixel: no sign to divide, no test for the last
+    // block. Gives what x <= 0 ? 0 : min(blocks - 1, int(min(x, w)) / kBlock)
+    // gives.
+    return int(unsigned(int(most(least(x, float(w - 1)), 0.f))) / unsigned(kBlock));
 }
 
 // The farthest depth in a block, or a value at or below `enough` as soon as
@@ -720,8 +723,9 @@ Rasterizer::Planes Rasterizer::integerPlanes(Triangle& t,
     t.i0[6] = int32_t(255.f * (1.f - fogMost) * kOne);
     // Light and fog stand still for a run of pixels, as long as that makes a
     // step of less than half a level of RGB565's 32.
-    const int32_t steepest = std::max(
-        {std::abs(t.didx[3]), std::abs(t.didx[4]), std::abs(t.didx[5]), std::abs(t.didx[7])});
+    const int32_t steepest =
+        std::max(std::max(std::abs(t.didx[3]), std::abs(t.didx[4])),
+                 std::max(std::abs(t.didx[5]), std::abs(t.didx[7])));
     constexpr int32_t kStep = (1 << 20) / 64;
     t.lightRun = steepest * 16 <= kStep ? 16 : steepest * 8 <= kStep ? 8 : 4;
 
