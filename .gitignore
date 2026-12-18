@@ -15,3 +15,6 @@ sdkconfig_*
 .vscode
 badgelink
 /gamedata
+
+# Pictures drawn from the game data (tools/rvsim replay and others): never commit them.
+*.ppm

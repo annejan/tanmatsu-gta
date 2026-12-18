@@ -117,16 +117,22 @@ void start_second_core() {
 
 // RW_PROFILE=<seconds> in the autoplay file: that long after the start, the
 // drawing task on the second core is sampled at every tick for 55 seconds,
-// into /sd/openrw/profile.bin (port-kit tools/profile_report.py).
+// into /sd/openrw/profile.bin (port-kit tools/profile_report.py). With
+// RW_PROFILE_CORE=0 it is the game task on the first core instead.
 void start_profile() {
     const char* setting = std::getenv("RW_PROFILE");
     if (!setting || !gRasterTask) return;
     static int wait;
+    static int core;
+    static TaskHandle_t task;
     wait = std::atoi(setting);
+    const char* which = std::getenv("RW_PROFILE_CORE");
+    core = which && std::atoi(which) == 0 ? 0 : 1;
+    task = core == 0 ? xTaskGetCurrentTaskHandle() : gRasterTask;
     auto profile = [](void*) {
         vTaskDelay(pdMS_TO_TICKS(1000 * wait));
-        ESP_LOGI(TAG, "profile: sampling the second core");
-        tpk_profiler_start(gRasterTask, 1);
+        ESP_LOGI(TAG, "profile: sampling core %d", core);
+        tpk_profiler_start(task, core);
         vTaskDelay(pdMS_TO_TICKS(55 * 1000));
         tpk_profiler_stop("/sd/openrw/profile.bin");
         vTaskDelete(nullptr);
