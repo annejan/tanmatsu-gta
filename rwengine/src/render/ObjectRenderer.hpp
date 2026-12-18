@@ -54,10 +54,10 @@ public:
      * @brief renderAtomic renders an atomic with the given worldtransform
      * @param model
      * @param atomic
-     * @param worldtransform
+     * @param worldtransform put before the frame's own; null: nothing is
      * @param object
      */
-    void renderAtomic(Atomic* atomic, const glm::mat4& worldtransform, GameObject* object, RenderList& render);
+    void renderAtomic(Atomic* atomic, const glm::mat4* worldtransform, GameObject* object, RenderList& render);
 
     /**
      * @brief renderClump Renders all visible atomics in the clump
@@ -65,11 +65,14 @@ public:
      * @param worldtransform
      * @param render
      */
-    void renderClump(Clump* model, const glm::mat4& worldtransform, GameObject* object, RenderList& render);
+    void renderClump(Clump* model, const glm::mat4* worldtransform, GameObject* object, RenderList& render);
 private:
     GameWorld* m_world;
     const ViewCamera& m_camera;
     float m_renderAlpha;
+
+    /// Nothing within `reach` of the clump's own frame is in view.
+    bool isOutOfView(const Clump& clump, float reach) const;
 
     void renderInstance(InstanceObject* instance, RenderList& outList);
     void renderCharacter(CharacterObject* pedestrian, RenderList& outList);

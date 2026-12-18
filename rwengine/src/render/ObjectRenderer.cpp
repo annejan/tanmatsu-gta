@@ -7,6 +7,7 @@
 
 #include <data/Clump.hpp>
 
+#include "data/CollisionModel.hpp"
 #include "data/CutsceneData.hpp"
 #include "data/WeaponData.hpp"
 #include "engine/GameData.hpp"
@@ -142,7 +143,7 @@ void ObjectRenderer::renderGeometry(Geometry* geom,
 }
 
 void ObjectRenderer::renderAtomic(Atomic* atomic,
-                                  const glm::mat4& worldtransform,
+                                  const glm::mat4* worldtransform,
                                   GameObject* object, RenderList& render) {
     RW_CHECK(atomic->getGeometry(), "Can't render an atomic without geometry");
     RW_CHECK(atomic->getFrame(), "Can't render an atomic without a frame");
@@ -152,7 +153,14 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
 
     RW::BSGeometryBounds& bounds = geometry->geometryBounds;
 
-    auto transform = worldtransform * frame->getWorldTransform();
+    // Most things have no transform but their frame's. No product then: this
+    // runs for every part of the world that is near, in view or not.
+    glm::mat4 product;
+    if (worldtransform) {
+        product = *worldtransform * frame->getWorldTransform();
+    }
+    const glm::mat4& transform =
+        worldtransform ? product : frame->getWorldTransform();
 
     // The centre turns with the object: without that, a turned road or wall
     // whose origin is far from its middle goes missing while it is in view.
@@ -176,7 +184,12 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
     }
 }
 
-void ObjectRenderer::renderClump(Clump* model, const glm::mat4& worldtransform,
+bool ObjectRenderer::isOutOfView(const Clump& clump, float reach) const {
+    const glm::vec3 middle(clump.getFrame()->getWorldTransform()[3]);
+    return !m_camera.frustum.intersects(middle, reach);
+}
+
+void ObjectRenderer::renderClump(Clump* model, const glm::mat4* worldtransform,
                                  GameObject* object, RenderList& render) {
     for (const auto& atomic : model->getAtomics()) {
         const auto flags = atomic->getFlags();
@@ -245,7 +258,7 @@ void ObjectRenderer::renderInstance(InstanceObject* instance,
     }
 
     // Render the atomic the instance thinks it should be
-    renderAtomic(atomic.get(), glm::mat4(1.0f), instance, outList);
+    renderAtomic(atomic.get(), nullptr, instance, outList);
 }
 
 void ObjectRenderer::renderCharacter(CharacterObject* pedestrian,
@@ -270,7 +283,15 @@ void ObjectRenderer::renderCharacter(CharacterObject* pedestrian,
         }
     }
 
-    renderClump(pedestrian->getClump().get(), glm::mat4(1.0f), nullptr,
+    // A dozen parts and a weapon, all within this of the middle.
+    constexpr float kCharacterReach = 3.f;
+    if (isOutOfView(*clump, kCharacterReach)) {
+        culled++;
+        return;
+    }
+
+    pedestrian->pose();
+    renderClump(pedestrian->getClump().get(), nullptr, nullptr,
                 outList);
 
     auto item = pedestrian->getActiveItem();
@@ -286,7 +307,7 @@ void ObjectRenderer::renderCharacter(CharacterObject* pedestrian,
             m_world->data->findModelInfo<SimpleModelInfo>(weapon.modelID);
         RW_CHECK(simple, "Failed to read modelinfo using " << weapon.modelID);
         auto itematomic = simple->getAtomic(0);
-        renderAtomic(itematomic, handFrame->getWorldTransform(), nullptr,
+        renderAtomic(itematomic, &handFrame->getWorldTransform(), nullptr,
                      outList);
     }
 }
@@ -306,13 +327,24 @@ void ObjectRenderer::renderVehicle(VehicleObject* vehicle,
         return;
     }
 
+    // The body, and what sticks out of it: wheels, open doors.
+    constexpr float kVehicleMargin = 2.f;
+    if (auto collision = vehicle->getVehicle()->getCollision()) {
+        const auto& sphere = collision->boundingSphere;
+        if (isOutOfView(*clump, glm::length(sphere.center) + sphere.radius +
+                                    kVehicleMargin)) {
+            culled++;
+            return;
+        }
+    }
+
     if (vehicle->getLowLOD() && vehicle->getHighLOD()) {
         const bool highLOD = mindist < kVehicleLODDistance;
         vehicle->getHighLOD()->setFlag(Atomic::ATOMIC_RENDER, highLOD);
         vehicle->getLowLOD()->setFlag(Atomic::ATOMIC_RENDER, !highLOD);
     }
 
-    renderClump(clump.get(), glm::mat4(1.0f), vehicle, outList);
+    renderClump(clump.get(), nullptr, vehicle, outList);
 
     auto modelinfo = vehicle->getVehicle();
     auto woi =
@@ -347,14 +379,14 @@ void ObjectRenderer::renderVehicle(VehicleObject* vehicle,
             wheelM = glm::scale(wheelM, glm::vec3(-1.f, 1.f, 1.f));
         }
 
-        renderAtomic(wheelatomic, wheelM, nullptr, outList);
+        renderAtomic(wheelatomic, &wheelM, nullptr, outList);
     }
 }
 
 void ObjectRenderer::renderPickup(PickupObject* pickup, RenderList& outList) {
     if (!pickup->isEnabled() || !pickup->isNear()) return;
     const auto& atomic = pickup->getAtomic();
-    renderAtomic(atomic.get(), glm::mat4(1.f), nullptr, outList);
+    renderAtomic(atomic.get(), nullptr, nullptr, outList);
 }
 
 void ObjectRenderer::renderCutsceneObject(CutsceneObject* cutscene,
@@ -374,13 +406,13 @@ void ObjectRenderer::renderCutsceneObject(CutsceneObject* cutscene,
             glm::rotate(cutscenespace, glm::half_pi<float>(), {0.f, 1.f, 0.f});
     }
 
-    renderClump(clump.get(), cutscenespace, nullptr, outList);
+    renderClump(clump.get(), &cutscenespace, nullptr, outList);
 }
 
 void ObjectRenderer::renderProjectile(ProjectileObject* projectile,
                                       RenderList& outList) {
     const auto& atomic = projectile->getAtomic();
-    renderAtomic(atomic.get(), glm::mat4(1.0f), nullptr, outList);
+    renderAtomic(atomic.get(), nullptr, nullptr, outList);
 }
 
 void ObjectRenderer::buildRenderList(GameObject* object, RenderList& outList) {

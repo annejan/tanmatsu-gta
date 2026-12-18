@@ -4,7 +4,7 @@
 #include <rw/debug.hpp>
 #include <rw/forward.hpp>
 
-#include <map>
+#include <utility>
 #include <vector>
 
 struct AnimationBone;
@@ -33,7 +33,10 @@ class Animator {
         float speed;
         /// Automatically restart
         bool repeat;
-        std::map<AnimationBone*, ModelFrame*> boneInstances;
+        std::vector<std::pair<AnimationBone*, ModelFrame*>> boneInstances;
+        /// The bones are still to be set to poseTime, by pose().
+        bool isDue = false;
+        float poseTime = 0.f;
     };
 
     /**
@@ -61,7 +64,17 @@ public:
         if (slot >= animations.size()) {
             animations.resize(slot + 1);
         }
-        animations[slot] = {anim, 0.f, speed, repeat, {}};
+        AnimationState& state = animations[slot];
+        if (state.animation == anim) {
+            // From the start again, as a driver's is on every tick. The bones
+            // are the same.
+            state.time = 0.f;
+            state.speed = speed;
+            state.repeat = repeat;
+            return;
+        }
+        pose();  // the bones that only the old one moves stay as they are
+        state = {anim, 0.f, speed, repeat, {}};
     }
 
     void setAnimationSpeed(unsigned int slot, float speed) {
@@ -75,7 +88,19 @@ public:
      * @brief tick Update animation paramters for server-side data.
      * @param dt
      */
-    void tick(float dt);
+    void tick(float dt) {
+        advance(dt);
+        pose();
+    }
+
+    /**
+     * The two halves of tick(): move the time on, and set the bones for the
+     * time of the last advance(). The second costs far more, and only who
+     * looks at the bones needs it.
+     */
+    void advance(float dt);
+    void pose();
+    bool isPoseDue() const;
 
     /**
      * Returns true if the animation has finished playing.

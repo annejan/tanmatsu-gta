@@ -1,6 +1,7 @@
 #ifndef _RWENGINE_VEHICLEOBJECT_HPP_
 #define _RWENGINE_VEHICLEOBJECT_HPP_
 
+#include <map>
 #include <cstddef>
 #include <cstdint>
 #include <memory>

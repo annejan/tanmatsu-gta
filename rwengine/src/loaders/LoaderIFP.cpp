@@ -44,32 +44,23 @@ AnimationKeyframe AnimationBone::frameAt(std::size_t i) const {
 
 bool findKeyframes(float t, AnimationBone* bone, AnimationKeyframe& f1,
                    AnimationKeyframe& f2, float& alpha) {
-    const auto count = bone->frameCount();
-    for (size_t f = 0; f < count; ++f) {
-        if (t <= bone->times[f]) {
-            f2 = bone->frameAt(f);
-
-            if (f == 0) {
-                if (count != 1) {
-                    f1 = bone->frameAt(count - 1);
-                } else {
-                    f1 = f2;
-                }
-            } else {
-                f1 = bone->frameAt(f - 1);
-            }
-
-            float tdiff = (f2.starttime - f1.starttime);
-            if (tdiff == 0.f) {
-                alpha = 1.f;
-            } else {
-                alpha = glm::clamp((t - f1.starttime) / tdiff, 0.f, 1.f);
-            }
-
-            return true;
-        }
+    // The first keyframe at t or later; none for a t that is no number.
+    const auto& times = bone->times;
+    if (times.empty() || !(t <= times.back())) {
+        return false;
     }
-    return false;
+    const std::size_t f = static_cast<std::size_t>(
+        std::lower_bound(times.begin(), times.end(), t) - times.begin());
+
+    f2 = bone->frameAt(f);
+    f1 = f > 0 ? bone->frameAt(f - 1)
+               : times.size() > 1 ? bone->frameAt(times.size() - 1) : f2;
+
+    const float tdiff = f2.starttime - f1.starttime;
+    alpha = tdiff == 0.f
+                ? 1.f
+                : glm::clamp((t - f1.starttime) / tdiff, 0.f, 1.f);
+    return true;
 }
 
 AnimationKeyframe AnimationBone::getInterpolatedKeyframe(float time) {

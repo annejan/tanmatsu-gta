@@ -18,6 +18,7 @@ bool WeaponScan::doesDamage(GameObject* target) const {
 }
 
 void Weapon::fireHitscan(WeaponData* weapon, CharacterObject* owner) {
+    owner->pose();
     auto handFrame = owner->getClump()->findFrame("srhand");
     glm::mat4 handMatrix = handFrame->getWorldTransform();
 

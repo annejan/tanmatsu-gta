@@ -14,50 +14,52 @@
 Animator::Animator(const ClumpPtr& _model) : model(_model) {
 }
 
-void Animator::tick(float dt) {
-    if (model == nullptr || animations.empty()) {
+void Animator::advance(float dt) {
+    if (model == nullptr) {
         return;
     }
-
-    struct BoneTransform {
-        glm::vec3 translation{};
-        glm::quat rotation{1.0f,0.0f,0.0f,0.0f};
-    };
 
     for (AnimationState& state : animations) {
         if (state.animation == nullptr) continue;
 
+        state.time = state.time + dt;
+        state.poseTime =
+            state.repeat ? std::fmod(state.time, state.animation->duration)
+                         : std::min(state.time, state.animation->duration);
+        state.isDue = true;
+    }
+}
+
+bool Animator::isPoseDue() const {
+    return std::any_of(animations.begin(), animations.end(),
+                       [](const AnimationState& s) { return s.isDue; });
+}
+
+void Animator::pose() {
+    for (AnimationState& state : animations) {
+        if (!state.isDue) continue;
+        state.isDue = false;
+
         if (state.boneInstances.empty()) {
+            state.boneInstances.reserve(state.animation->bones.size());
             for (auto& [name, bone] : state.animation->bones) {
                 auto frame = model->findFrame(name);
-                if (!frame) {
+                if (!frame || bone.empty()) {
                     continue;
                 }
-                state.boneInstances.emplace(&bone, frame);
+                state.boneInstances.emplace_back(&bone, frame);
             }
         }
 
-        state.time = state.time + dt;
+        for (auto& [bone, frame] : state.boneInstances) {
+            auto kf = bone->getInterpolatedKeyframe(state.poseTime);
 
-        float animTime = state.time;
-        if (!state.repeat) {
-            animTime = std::min(animTime, state.animation->duration);
-        } else {
-            animTime = std::fmod(animTime, state.animation->duration);
-        }
-
-        for (auto& [bonePtr, frame] : state.boneInstances) {
-            if (bonePtr->empty()) continue;
-            auto kf = bonePtr->getInterpolatedKeyframe(animTime);
-
-            BoneTransform xform;
-            xform.rotation = kf.rotation;
-            if (bonePtr->type != AnimationBone::R00) {
-                xform.translation = kf.position;
+            glm::vec3 translation{};
+            if (bone->type != AnimationBone::R00) {
+                translation = kf.position;
             }
-            frame->setTranslation(frame->getDefaultTranslation() +
-                                     xform.translation);
-            frame->setRotation(glm::mat3_cast(xform.rotation));
+            frame->setTranslation(frame->getDefaultTranslation() + translation);
+            frame->setRotation(glm::mat3_cast(kf.rotation));
         }
     }
 }

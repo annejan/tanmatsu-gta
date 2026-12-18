@@ -347,14 +347,31 @@ glm::vec3 CharacterObject::updateMovementAnimation(float dt) {
             glm::vec3 d = (b - a);
             animTranslate.y += d.y;
 
-            // Kludge: Drop y component of root bone
-            auto t = glm::vec3(root->getTransform()[3]);
-            t.y = 0.f;
-            root->setTranslation(t);
+            if (animator->isPoseDue()) {
+                isRootYDue = true;  // once it has its pose
+            } else {
+                dropRootY();
+            }
         }
     }
 
     return animTranslate;
+}
+
+void CharacterObject::dropRootY() {
+    // Kludge: Drop y component of root bone
+    const auto& root = getClump()->getFrame()->getChildren()[0];
+    auto t = glm::vec3(root->getTransform()[3]);
+    t.y = 0.f;
+    root->setTranslation(t);
+}
+
+void CharacterObject::pose() {
+    animator->pose();
+    if (isRootYDue) {
+        isRootYDue = false;
+        dropRootY();
+    }
 }
 
 void CharacterObject::tick(float dt) {
@@ -367,7 +384,10 @@ void CharacterObject::tick(float dt) {
         }
     }
 
-    animator->tick(dt);
+    // The bones wait until somebody looks: most characters are out of view,
+    // and a frame can have several ticks.
+    isRootYDue = false;
+    animator->advance(dt);
     updateCharacter(dt);
 
     holdWithoutGround(dt);

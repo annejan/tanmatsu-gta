@@ -98,10 +98,10 @@ void SoftRenderer::finish() {
 void SoftRenderer::drawWorld() {
     beginFrame(world.scene, world.skyTop, world.skyBottom);
     stats.listUs = world.listUs;
-    const auto* const first = world.list.data();
+    const Turn* const first = world.order.data();
     drawList(first, first + world.opaque);
     drawWater(world.waterHeights, world.waterTiles, world.waterTexture);
-    drawList(first + world.opaque, first + world.list.size());
+    drawList(first + world.opaque, first + world.order.size());
     rasterizer.flush();
 }
 
@@ -185,8 +185,7 @@ void SoftRenderer::beginFrame(const Renderer::SceneUniformData& sceneData,
     rasterizer.clearRows(skyRows.data(), covered);
 }
 
-void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
-                            const Renderer::RenderInstruction* end) {
+void SoftRenderer::drawList(const Turn* next, const Turn* end) {
     while (next != end) {
         partCount = 0;
         while (next != end && partCount < kParts) {
@@ -199,10 +198,10 @@ void SoftRenderer::drawList(const Renderer::RenderInstruction* next,
             // Strips have about one triangle per index; lists a third.
             std::size_t indices = 0;
             do {
-                indices += next->drawInfo.count;
+                indices += next->indices;
                 ++next;
             } while (next != end &&
-                     indices + next->drawInfo.count <= kPartTriangles);
+                     indices + next->indices <= kPartTriangles);
             part.last = next;
         }
         nextPart = 0;
@@ -240,12 +239,13 @@ void SoftRenderer::drawParts() {
         const unsigned i = nextPart.fetch_add(1);
         if (i >= partCount) break;
         worker.out = parts[i].batch.get();
-        for (auto ri = parts[i].first; ri != parts[i].last; ++ri) {
-            if (hidden(*ri)) {
+        for (const Turn* turn = parts[i].first; turn != parts[i].last; ++turn) {
+            const Renderer::RenderInstruction& ri = world.list[turn->index];
+            if (hidden(ri)) {
                 worker.stats.hidden++;
                 continue;
             }
-            draw(worker, ri->model, ri->dbuff, ri->drawInfo);
+            draw(worker, ri.model, ri.dbuff, ri.drawInfo);
         }
     }
 }

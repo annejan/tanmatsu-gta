@@ -23,13 +23,11 @@ void ViewFrustum::update(const glm::mat4 &proj) {
 }
 
 bool ViewFrustum::intersects(glm::vec3 center, float radius) const {
-    float d;
-    bool result = true;
-
     for (const auto &plane : planes) {
-        d = glm::dot(plane.normal, center) + plane.distance;
-        if (d < -radius) result = false;
+        if (glm::dot(plane.normal, center) + plane.distance < -radius) {
+            return false;
+        }
     }
 
-    return result;
+    return true;
 }

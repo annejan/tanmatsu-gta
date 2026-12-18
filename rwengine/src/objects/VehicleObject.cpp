@@ -1,6 +1,7 @@
 #include "objects/VehicleObject.hpp"
 
 #include <algorithm>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdlib>

@@ -274,8 +274,8 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
         // reject hidden pixels before their texel is read. Things with holes
         // come after the solid ones, so where both lie in one plane (a fence
         // on a wall) the solid one stays first; blended ones last, far to
-        // near. The sort moves 16 bytes an entry, not the whole instruction,
-        // which is about 140 (on the badge in slow memory).
+        // near. The instructions, of about 150 bytes each (on the badge in slow
+        // memory), stay where they are.
         struct Order {
             uint64_t key;
             uint32_t group;  ///< solid, with holes, blended
@@ -296,26 +296,20 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
                              solid ? (ri.drawInfo.holes ? 1u : 0u) : 2u, i});
         }
         std::sort(order.begin(), order.end());
-        RenderList renderList;
-        renderList.reserve(unsorted.size());
-        for (const Order& o : order) {
-            renderList.push_back(std::move(unsorted[o.index]));
-        }
         SoftRenderer::World queued;
+        queued.order.reserve(order.size());
+        for (const Order& o : order) {
+            queued.order.push_back(
+                {o.index, uint32_t(unsorted[o.index].drawInfo.count)});
+            queued.opaque += o.group != 2;
+        }
         queued.scene = sceneParams;
         queued.skyTop = weather.skyTopColor;
         queued.skyBottom = weather.skyBottomColor;
         queued.listUs = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(
                 std::chrono::steady_clock::now() - t0).count());
-        const auto* first = renderList.data();
-        const auto* last = first + renderList.size();
-        const auto* blended = std::find_if(
-            first, last, [](const Renderer::RenderInstruction& ri) {
-                return ri.drawInfo.blendMode != BlendMode::BLEND_NONE;
-            });
-        queued.opaque = std::size_t(blended - first);
-        queued.list = std::move(renderList);
+        queued.list = std::move(unsorted);
         if ((world->state->isCinematic || world->state->currentCutscene) &&
             !world->isPaused()) {
             queued.bars = cinematicExperienceSize;
@@ -466,7 +460,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sor
                 m, glm::vec3(i.radius +
                              0.15f * rw::sinOfLarge(_renderWorld->getGameTime() * 5.f)));
 
-        objectRenderer.renderClump(sphereModel.get(), m, nullptr, renderList);
+        objectRenderer.renderClump(sphereModel.get(), &m, nullptr, renderList);
     }
 
     // Render arrows above anything that isn't radar only (or hidden)
@@ -498,7 +492,7 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sor
                           glm::vec3(0.f, 0.f, 2.5f + sin(a) * 0.5f));
         model = rotate(model, a, glm::vec3(0.f, 0.f, 1.f));
         model = scale(model, glm::vec3(1.5f, 1.5f, 1.5f));
-        objectRenderer.renderClump(arrowModel.get(), model, nullptr, renderList);
+        objectRenderer.renderClump(arrowModel.get(), &model, nullptr, renderList);
     }
     culled += objectRenderer.culled;
     if (!sorted) {

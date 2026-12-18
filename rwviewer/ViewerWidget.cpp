@@ -84,7 +84,7 @@ void ViewerWidget::drawModel(GameRenderer& r, ClumpPtr& model) {
 
     ObjectRenderer _renderer(world(), vc, 1.f);
     RenderList renders;
-    _renderer.renderClump(model.get(), glm::mat4(1.0f), nullptr, renders);
+    _renderer.renderClump(model.get(), nullptr, nullptr, renders);
     r.getRenderer().drawBatched(renders);
 
     drawFrameWidget(model->getFrame().get());

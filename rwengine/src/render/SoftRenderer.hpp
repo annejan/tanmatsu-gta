@@ -31,11 +31,17 @@ public:
 
     /// All that a picture of the world is drawn from: the opaque objects, the
     /// water, the blended objects. Meshes and textures stay where they are.
+    /// A place in the order of drawing.
+    struct Turn {
+        uint32_t index;    ///< in World::list
+        uint32_t indices;  ///< its DrawParameters::count
+    };
     struct World {
         Renderer::SceneUniformData scene{};
         glm::vec3 skyTop{0.f}, skyBottom{0.f};
         std::vector<Renderer::RenderInstruction> list;
-        std::size_t opaque = 0;  ///< the first so many of the list
+        std::vector<Turn> order;  ///< of the list, which is not sorted
+        std::size_t opaque = 0;   ///< the first so many of the order
         const float* waterHeights = nullptr;
         const uint8_t* waterTiles = nullptr;
         const TextureData* waterTexture = nullptr;
@@ -68,10 +74,9 @@ public:
     void drawWater(const float* heights, const uint8_t* tiles,
                    const TextureData* texture);
 
-    /// The list in its order. The vertices of different parts of it are
+    /// World::list in this order. The vertices of different parts of it are
     /// worked out on all cores, then the pixels.
-    void drawList(const Renderer::RenderInstruction* first,
-                  const Renderer::RenderInstruction* end);
+    void drawList(const Turn* first, const Turn* end);
 
     /// 2D on top of the frame, in window pixels (x right, y down), scaled
     /// to the raster. Colour 0..1, times the texture (or its alpha only).
@@ -182,8 +187,8 @@ private:
     static constexpr std::size_t kParts = 16;
     struct Part {
         std::unique_ptr<soft::Batch> batch;
-        const Renderer::RenderInstruction* first = nullptr;
-        const Renderer::RenderInstruction* last = nullptr;
+        const Turn* first = nullptr;
+        const Turn* last = nullptr;
     };
     Part parts[kParts];
     std::size_t partCount = 0;

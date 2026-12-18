@@ -79,6 +79,10 @@ private:
     void holdWithoutGround(float dt);
     bool held = false;
     unsigned heldTicks = 0;
+
+    /// The root bone's y is to go once the animator has set the bones.
+    bool isRootYDue = false;
+    void dropRootY();
     float airTime = 0.f;
     bool lastGroundKnown = false;
     glm::vec3 lastGround{};  ///< where it last stood, or was put
@@ -119,6 +123,10 @@ public:
     }
 
     void tick(float dt) override;
+
+    /// Set the bones for the last tick. Call it before you look at them:
+    /// tick() leaves them as they were.
+    void pose();
 
     void tickPhysics(float dt);
 
