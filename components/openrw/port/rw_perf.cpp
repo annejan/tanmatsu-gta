@@ -31,7 +31,7 @@ struct Phase {
     uint64_t lines[kLines];
 };
 // Only its own core touches a row.
-Phase gPhase[2][4];
+Phase gPhase[2][8];
 int64_t gLast[2];
 
 const char* const kName[kLines] = {"L1 code", "L1 data", "written",
@@ -49,7 +49,7 @@ Phase& phaseOf(int core, void (*job)(void*)) {
         if (!p.job) p.job = job;
         if (p.job == job) return p;
     }
-    return gPhase[core][3];
+    return gPhase[core][7];
 }
 
 void report(int core) {

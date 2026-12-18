@@ -97,3 +97,9 @@ foreach(src ${cold_srcs})
     endif()
 endforeach()
 set_property(SOURCE ${cold_srcs} APPEND PROPERTY COMPILE_OPTIONS -Os)
+
+# rwengine/src/dynamics/TriangleSweep.cpp takes the place of this function of
+# Bullet (OpenRW's own CMakeLists.txt does the same for the PC).
+set(TRIANGLE_SWEEP "_ZN28btTriangleConvexcastCallback15processTriangleEP9btVector3ii")
+target_link_libraries(${COMPONENT_LIB} INTERFACE
+    "-Wl,--wrap=${TRIANGLE_SWEEP}" "-Wl,-u,__wrap_${TRIANGLE_SWEEP}")
