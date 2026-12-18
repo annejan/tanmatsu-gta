@@ -6,6 +6,7 @@
 - GTA 3 data: the user's own Steam install, `~/.local/share/Steam/steamapps/common/Grand Theft Auto 3`.
 - GTA 1, London 1969, London 1961 and GTA 2: later, with data that the user supplies.
 - Never commit game data.
+- 2026-12-18: GTA 1 and 2 engines surveyed. GTA 1: Carnage3D (github.com/codenamecpp/carnage3d, MIT, C++17, OpenGL 3.3, Box2D) is the only clean engine; free roam, no missions. OpenGTA (github.com/emdzej/opengta) has missions and a software renderer but is ported function by function from the original exe, so not publishable (the re3 rule). The human chose to wait with GTA 1. GTA 2: every playable engine comes from the original binary (gta2_re and ports of it, recompilations); the clean ones (opengta2, havoc2) are a walk-around or a viewer. The human chose to park GTA 2; check opengta2 and havoc2 again later. A new GTA 1 or 2 engine of our own is out: that would be a recreation of the game.
 
 ## Decisions
 
