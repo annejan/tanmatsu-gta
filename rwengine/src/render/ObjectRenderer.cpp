@@ -37,6 +37,16 @@ float ObjectRenderer::drawDistanceFactor() {
     return factor;
 }
 float ObjectRenderer::minApparentSize = 0.f;
+// RW_MINSIZE: objects whose bounding sphere has a radius below this many
+// times its distance are left out (radians; a pixel of 320 is about 0.003).
+// Read at the first use, like RW_DRAWSCALE.
+static float minimumSize() {
+    static const float size = [] {
+        const char* s = std::getenv("RW_MINSIZE");
+        return s ? static_cast<float>(std::atof(s)) : ObjectRenderer::minApparentSize;
+    }();
+    return size;
+}
 #define kDrawDistanceFactor (ObjectRenderer::drawDistanceFactor())
 #define kVehicleDrawDistanceFactor kDrawDistanceFactor
 constexpr float kMagicLODDistance = 330.f;
@@ -154,7 +164,7 @@ void ObjectRenderer::renderAtomic(Atomic* atomic,
         culled++;
         return;
     }
-    if (radius < glm::length(boundpos - m_camera.position) * minApparentSize) {
+    if (radius < glm::length(boundpos - m_camera.position) * minimumSize()) {
         culled++;
         return;
     }
