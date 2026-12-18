@@ -117,6 +117,10 @@ void ObjectRenderer::renderGeometry(Geometry* geom,
         }
 
         dp.blendMode = isTransparent ? BlendMode::BLEND_ALPHA : BlendMode::BLEND_NONE;
+        // The solid parts of the map show one side; leaves and fences, whose
+        // textures have holes, show both, and so do vehicles and characters.
+        dp.oneSided = object && object->type() == GameObject::Instance &&
+                      !isTransparent && !dp.holes;
 
         glm::vec3 position(modelMatrix[3]);
         float distance = glm::length(m_camera.position - position);

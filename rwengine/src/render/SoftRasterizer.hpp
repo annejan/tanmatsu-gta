@@ -45,6 +45,9 @@ struct State {
     bool depthWrite = true;
     bool alphaOnly = false;  ///< take only the texture's alpha (text)
     float fogR = 0.f, fogG = 0.f, fogB = 0.f;  ///< 0..255
+    /// 1 or -1: only triangles whose corners go round this way on the screen
+    /// are drawn (the sign of their area, y down); 0: all.
+    int8_t facing = 0;
 };
 
 /// A place on the screen.
@@ -141,6 +144,7 @@ private:
     std::unique_ptr<Point[]> points;  ///< of the vertices; not cleared
     std::unique_ptr<Shade[]> shades;
     std::size_t vertexCount = 0, vertexCapacity = 0;
+    float facing = 0.f;  ///< of the last state
     std::vector<WaitingState> states;
     std::vector<std::vector<uint16_t>> bins;  ///< per band: indices in waiting
 };

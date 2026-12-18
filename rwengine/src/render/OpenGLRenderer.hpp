@@ -96,6 +96,9 @@ public:
         BlendMode blendMode = BlendMode::BLEND_NONE;
         /// Solid but for the holes in its texture (software renderer).
         bool holes = false;
+        /// Only the side that faces the camera is drawn (software renderer):
+        /// the buildings and things of the map. Vehicles show both sides.
+        bool oneSided = false;
         /// Depth
         DepthMode depthMode = DepthMode::LESS;
         /// Depth writing state

@@ -160,6 +160,7 @@ void Batch::growVertices() {
 void Batch::setState(const State& st) {
     WaitingState s;
     s.st = st;
+    facing = float(st.facing);
     const Texture* tex = st.texture;
     s.textured = tex && (tex->texels || (tex->indices && tex->palette)) &&
                  tex->width > 0 && tex->height > 0;
@@ -626,7 +627,7 @@ bool Batch::mayCover(const Point& v0, const Point& v1, const Point& v2) const {
     }
     const float area =
         (v1.x - v0.x) * (v2.y - v0.y) - (v2.x - v0.x) * (v1.y - v0.y);
-    return std::fabs(area) >= 1e-6f;
+    return std::fabs(area) >= 1e-6f && area * facing >= 0.f;
 }
 
 void Batch::add(uint16_t v0, uint16_t v1, uint16_t v2) {

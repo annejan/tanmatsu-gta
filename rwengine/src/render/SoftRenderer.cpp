@@ -295,6 +295,12 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
     }
     st.depthTest = p.depthMode != DepthMode::OFF;
     st.depthWrite = p.depthWrite;
+    if (p.oneSided) {
+        // Seen from the front, the corners go round with a negative area on
+        // the screen, y down. A mirrored model turns them round.
+        static const int facing = std::getenv("RW_FACING") ? std::atoi(std::getenv("RW_FACING")) : -1;
+        st.facing = int8_t(glm::determinant(glm::mat3(model)) < 0.f ? -facing : facing);
+    }
     st.fogR = scene.fogColour.r * 255.f;
     st.fogG = scene.fogColour.g * 255.f;
     st.fogB = scene.fogColour.b * 255.f;
