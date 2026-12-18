@@ -177,7 +177,9 @@ private:
     /// drawList() cuts the list into parts of about this many triangles and
     /// draws the pixels after every kParts of them.
     static constexpr std::size_t kPartTriangles = 512;
-    static constexpr std::size_t kParts = 8;
+    /// 16 against 8 a round: 2.2% shorter frames on the badge, as fewer
+    /// jobs end with one core waiting for the other; 32: the same as 16.
+    static constexpr std::size_t kParts = 16;
     struct Part {
         std::unique_ptr<soft::Batch> batch;
         const Renderer::RenderInstruction* first = nullptr;

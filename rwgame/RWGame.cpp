@@ -17,6 +17,7 @@
 #include "states/MenuState.hpp"
 
 #include <core/Profiler.hpp>
+#include <render/SoftCompare.hpp>
 #include <render/SoftCrew.hpp>
 
 #include <engine/Payphone.hpp>
@@ -558,6 +559,9 @@ int RWGame::run() {
         // The second core draws the world while this one ticks: the picture
         // is the world of one tick ago, with the HUD of now. RW_AHEAD=0: tick,
         // then draw on both cores. RW_AHEAD=ab: by turns, to compare them.
+        // RW_COMPARE=1: soft::compareWay by turns, for a test in the renderer.
+        static const bool compareSoft = std::getenv("RW_COMPARE") != nullptr;
+        if (compareSoft) soft::compareWay = gCompare.next(log, frameTime0);
         static const char* ahead = std::getenv("RW_AHEAD");
         static const bool compare = ahead && ahead[0] == 'a';
         const bool drawAhead =
