@@ -1,0 +1,51 @@
+# SPDX-FileCopyrightText: 2026 Anne Jan Brouwer
+# SPDX-License-Identifier: CC0-1.0
+#
+# tanmatsu-dethrace's workflow without its REUSE job: the release build of
+# the app for the Tanmatsu, and on a tag like v0.1.0 a GitHub release with
+# the binary attached.
+name: Build
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: espressif/idf:v6.0.2
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # engine/openrw, engine/bullet3, engine/glm and port-kit.
+          submodules: recursive
+      - name: Build
+        shell: bash
+        run: |
+          git config --global --add safe.directory '*'
+          # The release build: no log or console; the crash record stays.
+          make build DEVICE=tanmatsu RELEASE=1 IDF_PATH="$IDF_PATH" IDF_SOURCE="$IDF_PATH/export.sh"
+          cp build/tanmatsu-release/application.bin openrw-tanmatsu.bin
+      - uses: actions/upload-artifact@v7
+        with:
+          name: openrw-tanmatsu
+          path: openrw-tanmatsu.bin
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          merge-multiple: true
+      - name: Attach the binary to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 ||
+            gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --generate-notes
+          gh release upload "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --clobber openrw-tanmatsu.bin
