@@ -105,6 +105,14 @@ void SoftRenderer::drawWorld() {
     rasterizer.flush();
 }
 
+// The lambdas of draw() that run for each vertex or triangle: GCC left them
+// as functions, so each call loaded the matrix again from the closure.
+#if defined(__GNUC__)
+#define RW_LAMBDA_INLINE __attribute__((always_inline))
+#else
+#define RW_LAMBDA_INLINE
+#endif
+
 namespace {
 // One instruction each on the badge, where std::max() of a list goes through
 // memory and branches.
@@ -348,7 +356,7 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
         };
         return glm::vec4(row(0), row(1), row(2), row(3));
     };
-    auto place = [&](uint32_t i) -> const Placed& {
+    auto place = [&](uint32_t i) RW_LAMBDA_INLINE -> const Placed& {
         const uint32_t slot = i % VertexCache::kSize;
         Placed& m = cache.placed[slot];
         if ((m.key & ~kOutside) == (drawKey | i)) {
@@ -369,7 +377,7 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
         }
         return m;
     };
-    auto shade = [&](soft::Shade& out, float invW, uint32_t i) {
+    auto shade = [&](soft::Shade& out, float invW, uint32_t i) RW_LAMBDA_INLINE {
         const DrawBuffer::SoftVertex& v = vertices[i];
         out.uOverW = float(v.u) * mesh.uvScale * invW;
         out.vOverW = float(v.v) * mesh.uvScale * invW;
@@ -387,13 +395,13 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
         const float fog = 1.f - (scene.fogEnd - std::sqrt(square)) * perFog;
         out.fog = fog < 0.f ? 0.f : (fog > 1.f ? 1.f : fog);
     };
-    auto addVertex = [&](const Placed& m) {
+    auto addVertex = [&](const Placed& m) RW_LAMBDA_INLINE {
         soft::Shade* look;
         const uint16_t index = worker.out->vertex(m.screen, look);
         shade(*look, m.screen.invW, m.key & 0xFFFF);
         return index;
     };
-    auto inBatch = [&](const Placed& m) {
+    auto inBatch = [&](const Placed& m) RW_LAMBDA_INLINE {
         uint16_t& index = cache.inBatch[&m - cache.placed];
         if (index == kNotYet) {
             index = addVertex(m);
@@ -419,7 +427,7 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
             most3(a.invW, b.invW, c.invW));
     };
     // True when the triangle itself is to be added.
-    auto isSeen = [&](const Placed& a, const Placed& b, const Placed& c) {
+    auto isSeen = [&](const Placed& a, const Placed& b, const Placed& c) RW_LAMBDA_INLINE {
         if (a.key & b.key & c.key & kOutside) {
             return false;
         }
