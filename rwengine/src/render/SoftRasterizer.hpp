@@ -315,6 +315,8 @@ private:
     float farthestOf(int block, int band, float enough) const;
     int blocksPerBand;
     mutable std::vector<Block> blocks;
+    std::vector<uint8_t> bandOrder;  ///< the order in which the bands are drawn
+    std::vector<uint32_t> bandWork;  ///< triangles in each band
     Batch own;
     std::vector<Batch*> drawing;         ///< what drawBands() draws
     std::vector<uint16_t> clearColours;  ///< per row

@@ -268,7 +268,7 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
 
     if (softRenderer) {
         const auto t0 = std::chrono::steady_clock::now();
-        RenderList unsorted = createObjectRenderList(world);
+        RenderList unsorted = createObjectRenderList(world, false);
         // GL draws opaque far to near. Near to far lets the depth test
         // reject hidden pixels before their texel is read. Things with holes
         // come after the solid ones, so where both lie in one plane (a fence
@@ -435,7 +435,7 @@ void GameRenderer::renderObjects(const GameWorld *world) {
     profObjects = renderer->popDebugGroup();
 }
 
-RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
+RenderList GameRenderer::createObjectRenderList(const GameWorld *world, bool sorted) {
     RW_PROFILE_SCOPE(__func__);
     // This is sequential at the moment, it should be easy to make it
     // run in parallel with a good threading system.
@@ -500,6 +500,9 @@ RenderList GameRenderer::createObjectRenderList(const GameWorld *world) {
         objectRenderer.renderClump(arrowModel.get(), model, nullptr, renderList);
     }
     culled += objectRenderer.culled;
+    if (!sorted) {
+        return renderList;
+    }
 
     RW_PROFILE_SCOPE("sortRenderList");
     // Also parallelizable

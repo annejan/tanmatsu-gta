@@ -102,6 +102,27 @@ private:
     }
 };
 
+/// Bullet's saveKinematicState() visits every collision object in each step,
+/// the static map pieces too, to find the kinematic rigid bodies. OpenRW makes
+/// only ghost objects kinematic (characters, pickups, projectiles), and those
+/// are no rigid bodies, so it finds none. Only the rigid bodies that are not
+/// static are looked at here: those that Bullet's loop could still find, as
+/// long as no body that went into the world static is made kinematic later.
+class WorldDynamics : public btDiscreteDynamicsWorld {
+public:
+    using btDiscreteDynamicsWorld::btDiscreteDynamicsWorld;
+
+protected:
+    void saveKinematicState(btScalar timeStep) override {
+        for (int i = 0; i < m_nonStaticRigidBodies.size(); i++) {
+            btRigidBody* body = m_nonStaticRigidBodies[i];
+            if (body->getActivationState() != ISLAND_SLEEPING && body->isKinematicObject()) {
+                body->saveKinematicState(timeStep);
+            }
+        }
+    }
+};
+
 GameWorld::GameWorld(Logger* log, GameData* dat)
     : logger(log), data(dat), sound(this) {
     data->engine = this;
@@ -118,7 +139,7 @@ GameWorld::GameWorld(Logger* log, GameData* dat)
         std::make_unique<WorldCollisionDispatcher>(collisionConfig.get());
     broadphase = std::make_unique<btDbvtBroadphase>();
     solver = std::make_unique<btSequentialImpulseConstraintSolver>();
-    dynamicsWorld = std::make_unique<btDiscreteDynamicsWorld>(
+    dynamicsWorld = std::make_unique<WorldDynamics>(
         collisionDispatcher.get(), broadphase.get(), solver.get(),
         collisionConfig.get());
 

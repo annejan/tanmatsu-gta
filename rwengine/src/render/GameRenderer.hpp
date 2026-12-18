@@ -183,7 +183,9 @@ private:
 
     void renderObjects(const GameWorld *world);
 
-    RenderList createObjectRenderList(const GameWorld *world);
+    /// Sorted for GL (opaque first, far to near), unless `sorted` is false:
+    /// the software renderer sorts it in its own way.
+    RenderList createObjectRenderList(const GameWorld *world, bool sorted = true);
 };
 
 #endif

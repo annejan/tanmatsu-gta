@@ -264,6 +264,22 @@ void Rasterizer::draw(Batch* const* batches, std::size_t n) {
         return;
     }
     const auto start = std::chrono::steady_clock::now();
+    // The bands with the most triangles first: the core that takes the
+    // last one then waits less for the other.
+    const int bands = (h + kBandRows - 1) / kBandRows;
+    bandOrder.resize(size_t(bands));
+    bandWork.resize(size_t(bands));
+    for (int band = 0; band < bands; ++band) {
+        uint32_t work = 0;
+        for (const Batch* batch : drawing) work += uint32_t(batch->bins[size_t(band)].size());
+        bandWork[size_t(band)] = work;
+        // Insertion, stable: std::stable_sort would allocate.
+        int at = band;
+        for (; at > 0 && bandWork[bandOrder[size_t(at - 1)]] < work; --at) {
+            bandOrder[size_t(at)] = bandOrder[size_t(at - 1)];
+        }
+        bandOrder[size_t(at)] = uint8_t(band);
+    }
     nextBand = 0;
     pixelsDrawn = 0;
     auto job = [](void* self) { static_cast<Rasterizer*>(self)->drawBands(); };
@@ -290,9 +306,9 @@ void Rasterizer::drawBands() {
     own.clear();  // a palette may have changed since the last picture
     uint32_t drawn = 0;
     for (;;) {
-        const int band = nextBand.fetch_add(1);
-        if (band * kBandRows >= h) break;
-        drawn += uint32_t(drawBand(band, own));
+        const int next = nextBand.fetch_add(1);
+        if (next >= int(bandOrder.size())) break;
+        drawn += uint32_t(drawBand(bandOrder[size_t(next)], own));
     }
     pixelsDrawn += drawn;
 }
