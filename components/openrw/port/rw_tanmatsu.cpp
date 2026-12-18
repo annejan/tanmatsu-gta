@@ -149,6 +149,9 @@ void game_task(void*) {
     setenv("RW_TEXHALF", "1", 0);
     setenv("RW_SOFT", "1", 0);
     setenv("RW_SOFTSIZE", "320x192", 0);  // the panel shows it 2.5 times as large
+    // Objects smaller than about a pixel are left out: 13% fewer triangles
+    // into the vertex stage, a few pixels of a picture change (NOTES build 42).
+    setenv("RW_MINSIZE", "0.003", 0);
 
     // A file "autoplay" in the folder of the logs: the game plays its start
     // itself, to measure a build with nobody at the badge.
