@@ -614,13 +614,13 @@ uint64_t Rasterizer::span(const WaitingState& state, const float* f,
 }
 
 bool Batch::mayCover(const Point& v0, const Point& v1, const Point& v2) const {
-    const float top = std::min({v0.y, v1.y, v2.y});
-    const float bottom = std::max({v0.y, v1.y, v2.y});
+    const float top = least(v0.y, v1.y, v2.y);
+    const float bottom = most(v0.y, v1.y, v2.y);
     if (firstRow(top) >= firstRow(bottom) || bottom <= 0.5f || top > float(h) - 0.5f) {
         return false;
     }
-    const float left = std::min({v0.x, v1.x, v2.x});
-    const float right = std::max({v0.x, v1.x, v2.x});
+    const float left = least(v0.x, v1.x, v2.x);
+    const float right = most(v0.x, v1.x, v2.x);
     if (ceilInt(left - 0.5f) >= ceilInt(right - 0.5f) || right <= 0.f ||
         left >= float(w)) {
         return false;

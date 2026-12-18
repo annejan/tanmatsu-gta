@@ -268,20 +268,38 @@ void GameRenderer::queueWorld(GameWorld* world, const ViewCamera& camera,
 
     if (softRenderer) {
         const auto t0 = std::chrono::steady_clock::now();
-        RenderList renderList = createObjectRenderList(world);
+        RenderList unsorted = createObjectRenderList(world);
         // GL draws opaque far to near. Near to far lets the depth test
         // reject hidden pixels before their texel is read. Things with holes
         // come after the solid ones, so where both lie in one plane (a fence
-        // on a wall) the solid one stays first.
-        std::sort(renderList.begin(), renderList.end(),
-                  [](const Renderer::RenderInstruction& a,
-                     const Renderer::RenderInstruction& b) {
-                      const bool ao = a.drawInfo.blendMode == BlendMode::BLEND_NONE;
-                      const bool bo = b.drawInfo.blendMode == BlendMode::BLEND_NONE;
-                      if (ao != bo) return ao;
-                      if (ao && a.drawInfo.holes != b.drawInfo.holes) return b.drawInfo.holes;
-                      return ao ? a.sortKey < b.sortKey : a.sortKey > b.sortKey;
-                  });
+        // on a wall) the solid one stays first; blended ones last, far to
+        // near. The sort moves 16 bytes an entry, not the whole instruction,
+        // which is about 140 (on the badge in slow memory).
+        struct Order {
+            uint64_t key;
+            uint32_t group;  ///< solid, with holes, blended
+            uint32_t index;
+            bool operator<(const Order& o) const {
+                return group != o.group ? group < o.group
+                       : key != o.key   ? key < o.key
+                                        : index < o.index;
+            }
+        };
+        static std::vector<Order> order;
+        order.clear();
+        order.reserve(unsorted.size());
+        for (uint32_t i = 0; i < uint32_t(unsorted.size()); ++i) {
+            const auto& ri = unsorted[i];
+            const bool solid = ri.drawInfo.blendMode == BlendMode::BLEND_NONE;
+            order.push_back({solid ? ri.sortKey : ~ri.sortKey,
+                             solid ? (ri.drawInfo.holes ? 1u : 0u) : 2u, i});
+        }
+        std::sort(order.begin(), order.end());
+        RenderList renderList;
+        renderList.reserve(unsorted.size());
+        for (const Order& o : order) {
+            renderList.push_back(std::move(unsorted[o.index]));
+        }
         SoftRenderer::World queued;
         queued.scene = sceneParams;
         queued.skyTop = weather.skyTopColor;

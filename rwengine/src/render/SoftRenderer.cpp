@@ -106,6 +106,23 @@ void SoftRenderer::drawWorld() {
 }
 
 namespace {
+// One instruction each on the badge, where std::max() of a list goes through
+// memory and branches.
+inline float least3(float a, float b, float c) {
+#if defined(__riscv_flen)
+    return __builtin_fminf(__builtin_fminf(a, b), c);
+#else
+    return std::min(std::min(a, b), c);
+#endif
+}
+inline float most3(float a, float b, float c) {
+#if defined(__riscv_flen)
+    return __builtin_fmaxf(__builtin_fmaxf(a, b), c);
+#else
+    return std::max(std::max(a, b), c);
+#endif
+}
+
 // What drawParts() hands out. Static, so they sit in internal RAM on the
 // badge; only one drawList() runs at a time.
 std::atomic<unsigned> nextPart;
@@ -397,9 +414,9 @@ void SoftRenderer::draw(Worker& worker, const glm::mat4& model,
     // Behind what the earlier parts of the list drew.
     auto behind = [&](const soft::Point& a, const soft::Point& b, const soft::Point& c) {
         return !rasterizer.maybeVisible(
-            int(std::min({a.x, b.x, c.x})), int(std::min({a.y, b.y, c.y})),
-            int(std::max({a.x, b.x, c.x})) + 1, int(std::max({a.y, b.y, c.y})) + 1,
-            std::max({a.invW, b.invW, c.invW}));
+            int(least3(a.x, b.x, c.x)), int(least3(a.y, b.y, c.y)),
+            int(most3(a.x, b.x, c.x)) + 1, int(most3(a.y, b.y, c.y)) + 1,
+            most3(a.invW, b.invW, c.invW));
     };
     // True when the triangle itself is to be added.
     auto isSeen = [&](const Placed& a, const Placed& b, const Placed& c) {
