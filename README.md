@@ -11,6 +11,8 @@ with a software renderer written for this port: the badge has no GPU.
 > things that appear late, and the missing features of OpenRW itself. Later
 > missions are not tested.
 
+The app is on the [releases page](https://github.com/annejan/tanmatsu-gta/releases).
+
 ## Game data
 
 This repository and the app do not include game data. You need your own copy
