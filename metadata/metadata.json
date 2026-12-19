@@ -12,7 +12,7 @@
     "64x64": "icon64.png"
   },
   "author": "OpenRW team (OpenRW) - Tanmatsu port by Anne Jan Brouwer",
-  "license_type": "GPL-3.0-or-later AND Zlib AND MIT AND BSD-2-Clause AND CC0-1.0",
+  "license_type": "GPL-3.0-or-later AND Zlib AND MIT AND BSD-2-Clause AND BSD-3-Clause AND Apache-2.0 AND CC0-1.0",
   "license_file": "LICENSE",
   "application": [
     {
